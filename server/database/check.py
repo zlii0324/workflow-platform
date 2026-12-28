@@ -4,7 +4,7 @@ import argparse
 import sqlite3
 from pathlib import Path
 
-from server.database.models import initialize
+from shared.database import initialize
 
 
 def verify(path, side):
@@ -32,8 +32,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description="检查 SQLite 本地库和服务端库")
     p.add_argument("path", type=Path, help="含 client.db 与 server.db 的目录")
     p.add_argument("--create", action="store_true", help="仅允许在无同名文件时建空库")
+    p.add_argument("--side", choices=("client", "server"), help="仅检查指定一端")
     args = p.parse_args()
-    for side in ("client", "server"):
+    for side in ([args.side] if args.side else ("client", "server")):
         dbfile = args.path / (side + ".db")
         if args.create:
             if dbfile.exists():

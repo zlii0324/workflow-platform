@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from client.demos.title import examples
 from server.app import create_app
 from server.repository.unit import Unit
-from shared.demo import examples
 
 
 class DepartmentTests(unittest.TestCase):

@@ -4,10 +4,9 @@ from pathlib import Path
 import psutil
 from flask import Blueprint, Response, current_app, g, jsonify, request
 
-from server.database.models import uid
 from server.repository.unit import Unit
-from server.service.distribution import permit, prepare, redeem
 from server.service import departments, exchange, prompts
+from server.service.distribution import permit, prepare, redeem
 from server.service.platform import (
     Platform,
     allow,
@@ -18,6 +17,7 @@ from server.service.platform import (
     public,
     reset_password,
 )
+from shared.database import uid
 
 api = Blueprint("api", __name__)
 

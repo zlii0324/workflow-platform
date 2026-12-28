@@ -2,15 +2,14 @@
 
 from sqlalchemy import or_, select, update
 
-from server.database.models import models, now, uid
-from server.repository.resources import Resources
+from shared.database import now, uid
 
 
 class Unit:
     def __init__(self, db, s):
         self.s = s
-        self.t = models(s)
-        self.resources = Resources(s, db.root, True)
+        self.t = db.tables
+        self.resources = db.resources(s)
 
     def get(self, table_name, pk):
         r = self.s.get(self.t["t_" + table_name], pk)

@@ -12,11 +12,11 @@ from unittest.mock import patch
 
 from werkzeug.serving import WSGIRequestHandler, make_server
 
-from client.cli import Local
-from client.exchange import summary
-from client.sync import Remote
+from client.demos.title import examples
+from client.engine.cli import Local
+from client.engine.exchange import summary
+from client.engine.sync import Remote
 from server.app import create_app
-from shared.demo import examples
 from shared.protocol import key
 
 
@@ -314,9 +314,10 @@ class ExchangeTests(unittest.TestCase):
         raw = self.admin.call("download", {"ticket": ticket["ticket"]})
         for path in ("../outside", "0/requirements.txt"):
             target = io.BytesIO()
-            with zipfile.ZipFile(io.BytesIO(raw)) as original, zipfile.ZipFile(
-                target, "w"
-            ) as altered:
+            with (
+                zipfile.ZipFile(io.BytesIO(raw)) as original,
+                zipfile.ZipFile(target, "w") as altered,
+            ):
                 for file in original.namelist():
                     if file != path:
                         altered.writestr(file, original.read(file))

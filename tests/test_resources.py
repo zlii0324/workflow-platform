@@ -8,8 +8,9 @@ from unittest.mock import patch
 
 from sqlalchemy import func, select
 
-from server.database.models import Database, now, uid
-from server.repository.resources import Resources
+from client.engine.storage import ClientDatabase
+from server.database.models import ServerDatabase
+from shared.database import now, uid
 from shared.protocol import digest, validate
 
 
@@ -64,7 +65,8 @@ class ClientResources(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.db = Database(Path(folder.name), self.side)
+        database = ClientDatabase if self.side == "client" else ServerDatabase
+        self.db = database(Path(folder.name))
         self.addCleanup(self.db.engine.dispose)
         self.owner = uid()
         if self.side == "server":
@@ -83,7 +85,17 @@ class ClientResources(unittest.TestCase):
                 )
 
     def repo(self, session):
-        return Resources(session, self.db.root, server=self.side == "server")
+        return self.db.resources(session)
+
+    def test_refuse_session_from_other_library(self):
+        with TemporaryDirectory() as directory:
+            other = ClientDatabase(directory)
+            try:
+                with other.session() as session:
+                    with self.assertRaisesRegex(ValueError, "文件库和数据库会话不匹配"):
+                        self.repo(session)
+            finally:
+                other.engine.dispose()
 
     def test_full_graph_and_normalization(self):
         step = sample(

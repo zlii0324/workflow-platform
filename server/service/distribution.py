@@ -7,8 +7,8 @@ import zipfile
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from server.database.models import now, uid
 from server.service.platform import allow
+from shared.database import now, uid
 from shared.files import publish
 from shared.protocol import canonical, digest, ensure, key
 

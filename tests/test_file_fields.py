@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from client.cli import Local
-from client.runner import Runner, RunnerError
-from shared.demo import examples
+from client.demos.title import examples
+from client.engine.cli import Local
+from client.engine.runner import Runner, RunnerError
 from shared.protocol import validate
 
 

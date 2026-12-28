@@ -1,17 +1,17 @@
 """Exercise debug controls against real worker processes and immutable versions."""
-import sys
 
 import json
+import sys
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from client.cli import Local
-from client.debug import Control, preview
-from client.runner import Runner, RunnerError
-from shared.demo import examples
+from client.demos.title import examples
+from client.engine.cli import Local
+from client.engine.debug import Control, preview
+from client.engine.runner import Runner, RunnerError
 
 
 class DebugTests(unittest.TestCase):
@@ -114,7 +114,7 @@ class DebugTests(unittest.TestCase):
                 inputs={"text": "private-value"},
                 confirmed=True,
                 _on_event=self.events.append,
-                **request
+                **request,
             )
         )
         self.assertEqual(result["result"], "private-value")

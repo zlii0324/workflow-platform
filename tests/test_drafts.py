@@ -2,8 +2,8 @@ import tempfile
 import unittest
 from uuid import uuid4
 
-from client.cli import Local
-from shared.demo import examples
+from client.engine.cli import Local
+from client.demos.title import examples
 
 
 class DraftTests(unittest.TestCase):

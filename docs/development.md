@@ -1,9 +1,12 @@
 # 数据、协议与服务接口
 
+[拉取源码](../README.md#拉取源码)后，从根目录分别[启动服务端](../server/README.md)和[运行客户端](../client/README.md#开发环境)。
+
 ## 存储分工
 
 - `server/router` 分派 HTTP 请求并管理会话，`server/service` 实现授权与分发，`server/repository` 通过 SQLAlchemy ORM 写入资源、关系和业务记录。`server/schema` 包含账号变更检查。`shared/protocol.py` 在两端校验资源定义。
-- `server/database/models.py` 通过对应端的迁移 SQL 初始化 SQLite，再映射 ORM。默认启用外键、WAL 和事务。建库不使用 ORM create_all。两端数据库独立，主键无须跨库一致。跨端按 UUID、版本和内容摘要比对。
+- `shared/database.py` 和 `shared/resources.py` 提供两端共用的存储实现。`client/engine/storage.py` 与 `server/database/models.py` 分别选择本端迁移 SQL 初始化 SQLite，再映射 ORM。默认启用外键、WAL 和事务。建库不使用 ORM create_all。两端数据库独立，主键无须跨库一致。跨端按 UUID、版本和内容摘要比对。
+- 每个客户端账号工作区和服务端必须使用不同的数据目录。初始化时 `.workflow-init.lock` 仅用于跨进程互斥，初始化完成后自动释放锁，备份时可保留该文件，运行中请勿删除。
 - `client.db` 和 `server.db` 存元数据、引用和映射。步骤脚本位于各自工作目录的 `steps/<本地版本主键>/main.py`。同目录的 `manifest.json` 保存可还原的资源定义，排除 Python 代码。流程和助手仅保存版本引用、编排及参数定义。写入时先生成完整临时目录，再原子重命名并提交索引。事务失败时清理未提交目录。异常断电可能留下孤立文件。
 - 客户端另有 `owner.uuid`、`proofs`、`temp` 和 `logs`。日志按执行 ID 记录节点路径、状态、耗时和错误码，不记录原始业务参数。备份应在应用停止后保存整个工作目录。服务端备份还须包括独立的签名密钥。
 - `docs/database` 中的 HTML 描述完整规划。部分表仅完成建表和 ORM 映射，当前界面能力以根目录说明为准。两份空库使用普通回滚日志便于只读查看，业务程序打开实际工作库时启用 WAL。
@@ -11,7 +14,7 @@
 
 ## 资源格式
 
-可运行的声明在 [shared/demo.py](../shared/demo.py)。传输层使用扁平对象，名称以代码为准。
+可运行的声明在 [client/demos/title.py](../client/demos/title.py)。传输层使用扁平对象，名称以代码为准。
 
 | 字段 | 语义 |
 |---|---|
@@ -34,16 +37,21 @@
 | GET | /api/health | 版本、表数量和健康状态 |
 | GET | /api/me | 校验会话，返回当前用户 user |
 | POST | /api/logout | 撤销本次登录的会话 |
-| GET, POST | /api/users | 管理员查询和创建普通用户 |
-| POST | /api/users/{id} | 管理员修改普通用户的 login、display_name、employee_no、is_active |
+| GET, POST | /api/departments | 管理员查询、创建一二级部门 |
+| POST, DELETE | /api/departments/{id} | 管理员编辑或删除部门 |
+| GET, POST | /api/users | 管理员查询和创建账号，查询可按 department_id 筛选 |
+| POST | /api/users/{id} | 管理员修改普通用户的 login、display_name、employee_no、department_id、is_active |
 | POST | /api/users/{id}/password | 管理员提交 password，重置普通用户密码或修改本人密码 |
 | DELETE | /api/users/{id} | 管理员删除普通用户，释放账号和工号，保留资源归属和审计历史 |
-| GET | /api/metrics | CPU、内存和存储占用 |
+| GET | /api/prompts | 已登录用户获取当前非空补充提示词 |
+| GET | /api/prompts/{kind}/versions | 管理员查看 step、workflow 或 assistant 的发布历史 |
+| POST | /api/prompts/{kind} | 管理员发布 content，提交空字符串可恢复内置规则 |
+| GET | /api/metrics | 管理员查看 CPU、内存和存储占用 |
 | GET | /api/library | 共享库元数据、使用场景、输入输出、审核与风险状态 |
 | POST | /api/resources/preflight | 仅接收 uuid、version、kind 和 hash 清单，返回缺失、复用、冲突或无权分发 |
 | GET, POST | /api/resources | 当前用户可见资源。桌面提交完整 manifest 和缺失项 items，按闭包原子校验，失败回滚 |
 | GET | /api/resources/{id}/access | 返回本账号可以管理的共享对象及依赖路径 |
-| POST | /api/resources/{id}/recipients | 已审核资源所有者提交 query，精确匹配账号、姓名或工号 |
+| POST | /api/resources/{id}/recipients | 已审核资源所有者提交 query，匹配账号、姓名或工号，也可按部门筛选和分页 |
 | GET | /api/resources/{id} | 仅所有者与管理员可查看版本原始定义 |
 | POST | /api/resources/{id}/review | 管理员提交 approved 和 high_risk |
 | POST | /api/resources/{id}/share | 指定 user_id 或由所有者批量提交 user_ids，revoke 为 true 时撤销，对该资源的已审核版本生效 |

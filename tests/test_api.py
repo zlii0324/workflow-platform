@@ -6,10 +6,10 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from client.cli import Local
-from client.sync import Remote
+from client.demos.title import examples
+from client.engine.cli import Local
+from client.engine.sync import Remote
 from server.app import create_app
-from shared.demo import examples
 
 
 class ServiceTests(unittest.TestCase):
@@ -274,14 +274,14 @@ class ServiceTests(unittest.TestCase):
         )
 
     def test_v12_user_upgrade_is_idempotent(self):
-        from server.database.models import initialize
+        from server.database.models import ServerDatabase
 
         self.app.db.engine.dispose()
         path = self.app.db.file
         with closing(sqlite3.connect(path)) as db:
             db.execute("ALTER TABLE t_user DROP COLUMN deleted_at")
-        initialize(path, "server")
-        initialize(path, "server")
+        for _ in range(2):
+            ServerDatabase(path.parent).engine.dispose()
         self.assertEqual(self.call("me", token=self.member)["user"], self.actor)
         self.assertEqual(len(self.call("resources", token=self.admin)["items"]), 4)
 

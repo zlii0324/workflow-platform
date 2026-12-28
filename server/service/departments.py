@@ -1,6 +1,6 @@
 """Two-level department directory; membership is independent of resource grants."""
 
-from server.database.models import uid
+from shared.database import uid
 from shared.protocol import ensure, text
 
 

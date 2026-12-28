@@ -8,7 +8,7 @@ import threading
 from waitress import create_server
 
 from server.app import create_app
-from server.database.models import Database
+from server.database.models import ServerDatabase
 from server.repository.unit import Unit
 
 
@@ -21,7 +21,7 @@ def main():
     if not 1024 <= port <= 65535:
         raise ValueError("无效的本地端口")
     home = os.environ["WF_SERVER_HOME"]
-    db = Database(home, "server")
+    db = ServerDatabase(home)
     with db.session() as s:
         first = not Unit(db, s).one("user_role", role_id="admin")
     db.engine.dispose()

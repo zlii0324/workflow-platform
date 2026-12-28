@@ -10,10 +10,10 @@ from unittest.mock import patch
 
 from werkzeug.serving import make_server
 
-from client.cli import Local
-from client.sync import Remote
+from client.demos.title import examples
+from client.engine.cli import Local
+from client.engine.sync import Remote
 from server.app import create_app
-from shared.demo import examples
 from shared.protocol import key
 
 

@@ -1,27 +1,29 @@
 import os
 import secrets
+from pathlib import Path
 
 from dotenv import load_dotenv
 from flask import Flask, jsonify
 from itsdangerous import BadData, URLSafeTimedSerializer
 from sqlalchemy.exc import IntegrityError
 
-from server.database.models import Database, now
+from server.database.models import ServerDatabase
 from server.repository.unit import Unit
 from server.router.api import api
 from server.service.distribution import signing_key
 from server.service.platform import bootstrap
+from shared.database import now
 
 
 def create_app(home=None, password=None):
-    load_dotenv()
+    load_dotenv(Path(__file__).with_name(".env"))
     if os.getenv("WF_ENV", "dev") != "dev":
         raise RuntimeError("仅提供 SQLite 开发实现，禁止测试/生产环境静默回退")
     if os.getenv("WF_HOST", "127.0.0.1") not in {"127.0.0.1", "localhost", "::1"}:
         if (password or os.getenv("WF_ADMIN_PASSWORD")) == "Admin123":
             raise RuntimeError("开发默认口令仅限回环地址")
     app = Flask(__name__, static_folder=None)
-    app.db = Database(home or os.getenv("WF_SERVER_HOME", "var/server"), "server")
+    app.db = ServerDatabase(home or os.getenv("WF_SERVER_HOME", "var/server"))
     app.config.update(
         MAX_CONTENT_LENGTH=100 * 1024 * 1024,
         TICKET_TTL=int(os.getenv("WF_TICKET_TTL", "300")),

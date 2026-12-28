@@ -3,8 +3,8 @@ import unittest
 
 from sqlalchemy import select
 
-from client.cli import Local
-from shared.demo import examples
+from client.demos.title import examples
+from client.engine.cli import Local
 from shared.protocol import validate
 
 

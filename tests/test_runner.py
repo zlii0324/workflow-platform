@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from client.runner import Runner, RunnerError
+from client.engine.runner import Runner, RunnerError
 
 
 def schema(name="x", dtype="integer", **kwargs):
@@ -75,8 +75,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, code)
 
     def test_native_execution_from_local_catalog(self):
-        from client.cli import Local
-        from shared.demo import examples
+        from client.engine.cli import Local
+        from client.demos.title import examples
 
         app = Local(self.work)
         self.addCleanup(app.db.engine.dispose)

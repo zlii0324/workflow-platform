@@ -4,7 +4,7 @@
 
 ## 配置
 
-开发版读取项目根目录 `.env`。打包版默认读取系统应用数据目录下的 `WorkflowStudio/settings.env`。可用 `WF_CONFIG` 指定文件。进程环境变量优先。修改后重启桌面端。
+开发版将 [client/settings.example.env](../client/settings.example.env) 复制为 `client/.env`，只在客户端配置模型。打包版默认读取系统应用数据目录下的 `WorkflowStudio/settings.env`。可用 `WF_CONFIG` 指定文件。进程环境变量优先。修改后重启桌面端。
 
 | 变量 | 用途 |
 |---|---|
@@ -26,7 +26,7 @@ WF_LLM_PROFILE=auto
 ```
 
 - 识别为 Flash 时，生成请求使用 `response_format={"type":"json_object"}` 和 `max_tokens=16384`，思考模式沿用网关设置。连接测试只要求回复 OK，会关闭该次请求的思考模式。兼容模式不发送上述扩展设置，仍要求模型返回 JSON。
-- [内置模板](../desktop/prompts.cjs)分别给出步骤代码和输入输出定义、串行流程、并行后汇合的助手示例。候选编号与执行序号分开，显式绑定只引用直接前驱。模型可以只返回一个澄清问题，运行当次的文本和路径留给参数表单。
+- [内置模板](../client/prompts.cjs)分别给出步骤代码和输入输出定义、串行流程、并行后汇合的助手示例。候选编号与执行序号分开，显式绑定只引用直接前驱。模型可以只返回一个澄清问题，运行当次的文本和路径留给参数表单。
 - 如果能连通却没有生成结果，先核对预览中的模型 ID 和请求参数。文件处理需求可写“从运行时选择的 Excel 首表读取数据，移除空行并另存为新工作簿”。实际文件由本机运行时选择。遇到空回复时补充具体的输入、输出和处理规则。遇到截断时缩小单次任务范围。HTTP 400 时检查网关支持的参数及上限。
 
 接口参考可在联网环境查阅 [模型名称](https://api-docs.deepseek.com/quick_start/pricing/)、[JSON 输出](https://api-docs.deepseek.com/zh-cn/guides/json_mode/) 和 [思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。内网测试无需访问这些地址。
@@ -59,4 +59,4 @@ WF_LLM_PROFILE=auto
 
 ## 验证
 
-在 `desktop` 目录运行 `node --test tests/llm.test.mjs`。测试使用本机模拟接口，覆盖发送前确认、地址限制、提示词更新、匿名候选、错误处理和串并行编排。接入实际服务后还需核对模型 ID、请求体格式、中文回复、身份验证及超时行为。当前范围不含远程资源检索、向量检索或向模型发送已有源码进行修改。
+在仓库根目录运行 `node --test client/tests/llm.test.mjs`。测试使用本机模拟接口，覆盖发送前确认、地址限制、提示词更新、匿名候选、错误处理和串并行编排。接入实际服务后还需核对模型 ID、请求体格式、中文回复、身份验证及超时行为。当前范围不含远程资源检索、向量检索或向模型发送已有源码进行修改。

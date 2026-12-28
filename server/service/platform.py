@@ -2,9 +2,9 @@ import re
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from server.database.models import now, uid
 from server.schema.user import changes, password
 from server.service.departments import require_department
+from shared.database import now, uid
 from shared.protocol import digest, ensure, key, text, validate, walk
 
 

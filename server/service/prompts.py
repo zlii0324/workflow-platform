@@ -2,8 +2,8 @@
 
 import json
 
-from server.database.models import now, uid
 from server.service.platform import allow
+from shared.database import now, uid
 from shared.protocol import ensure
 
 KINDS = {"step": "步骤", "workflow": "流程", "assistant": "助手"}

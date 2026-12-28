@@ -8,10 +8,11 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from client.dependencies import DependencyError, available, prepare
+from client.engine.dependencies import DependencyError, available, prepare, venv_python
 
 
 def step(name="wf_alpha", version="1.0"):
@@ -51,6 +52,8 @@ class DependencyTests(unittest.TestCase):
             os.environ,
             {
                 "WF_WHEELHOUSE": str(self.local),
+                "WF_PIP_INDEX_URL": "",
+                "WF_PIP_CERT": "",
                 "WF_PACKAGE_INDEX": "",
                 "WF_PACKAGE_LOCK": "",
                 "WF_DEPENDENCY_TIMEOUT": "30",
@@ -69,39 +72,49 @@ class DependencyTests(unittest.TestCase):
     def test_isolation_transitive_lock_and_offline_reuse(self):
         wheel(self.local, "wf_beta")
         wheel(self.local, "wf_alpha", "from wf_beta import answer", "wf-beta>=1")
-        packages = prepare(self.home, [step(), step("WF.Alpha")])
-        lock = (packages.parent / "requirements.txt").read_text()
+        root = prepare(self.home, [step(), step("WF.Alpha")])
+        self.assertTrue((root / "pyvenv.cfg").is_file())
+        lock = (root.parent / "requirements.txt").read_text()
         for name in ("wf-alpha", "wf-beta"):
             self.assertIn(f"{name}==1.0 --hash=sha256:", lock)
-        self.assertNotIn(str(packages), sys.path)
-        self.assertEqual(
-            subprocess.check_output(
-                [
-                    sys.executable,
-                    "-I",
-                    "-S",
-                    "-B",
-                    "-c",
-                    "import sys; sys.path.append(sys.argv[1]); import wf_alpha; print(wf_alpha.answer)",
-                    str(packages),
-                ]
-            ).strip(),
-            b"42",
+        self.assertNotIn(str(root), sys.path)
+        response = subprocess.check_output(
+            [
+                venv_python(root),
+                "-I",
+                "-B",
+                "-X",
+                "utf8",
+                "-c",
+                "import json, sys, wf_alpha, wf_beta; "
+                "assert sys.prefix != sys.base_prefix; "
+                "print(json.dumps([sys.prefix, wf_alpha.answer, wf_beta.__file__]))",
+            ]
         )
+        prefix, answer, module = json.loads(response)
+        self.assertTrue(Path(prefix).samefile(root))
+        self.assertEqual(answer, 42)
+        self.assertTrue(Path(module).is_relative_to(root))
         self.local.rename(self.home / "removed")
-        with patch("client.dependencies.subprocess.Popen", side_effect=AssertionError):
-            self.assertEqual(packages, prepare(self.home, [step()]))
-        (packages / "wf_beta.py").write_text("answer = 0")
+        with patch(
+            "client.engine.dependencies.subprocess.Popen", side_effect=AssertionError
+        ):
+            self.assertEqual(root, prepare(self.home, [step()]))
+        Path(module).write_text("answer = 0")
         self.fails("INTEGRITY_ERROR")
 
     def test_worker_imports_only_from_selected_environment(self):
-        from client.runner import Runner, RunnerError
+        from client.engine.runner import Runner, RunnerError
         from tests.test_runner import step as runnable
 
         wheel(self.local, "wf_alpha")
         runner = Runner(self.home, lambda *_: None)
         spec = runnable(
-            'import wf_alpha\n    return {"x": wf_alpha.answer}',
+            "import os, sys, wf_alpha, importlib.util\n"
+            "    assert sys.prefix != sys.base_prefix\n"
+            '    assert os.path.samefile(sys.prefix, os.environ["VIRTUAL_ENV"])\n'
+            '    assert importlib.util.find_spec("sqlalchemy") is None\n'
+            '    return {"x": wf_alpha.answer}',
             dependencies=step()["dependencies"],
         )
         self.assertEqual(runner.run(spec, {"x": 0}), {"x": 42})
@@ -112,8 +125,15 @@ class DependencyTests(unittest.TestCase):
 
     def test_no_implicit_sources_or_system_dependencies(self):
         os.environ["WF_WHEELHOUSE"] = ""
-        self.assertIsNone(prepare(self.home, [{"kind": "step"}]))
-        with patch("client.dependencies.subprocess.Popen", side_effect=AssertionError):
+        with patch(
+            "client.engine.dependencies.subprocess.Popen", side_effect=AssertionError
+        ):
+            root = prepare(self.home, [{"kind": "step"}])
+        self.assertTrue(venv_python(root).is_file())
+        self.assertEqual((root.parent / "requirements.txt").read_bytes(), b"")
+        with patch(
+            "client.engine.dependencies.subprocess.Popen", side_effect=AssertionError
+        ):
             message = self.fails("DEPENDENCY_MISSING", [step("pip", "1.2")])
             self.assertIn("pip==1.2", message)
 
@@ -154,19 +174,26 @@ class DependencyTests(unittest.TestCase):
             os.environ["WF_PACKAGE_INDEX"] = value
             self.fails("PERMISSION_DENIED")
         os.environ["WF_PACKAGE_INDEX"] = "https://127.0.0.1/wheels"
-        with patch("client.dependencies.request.build_opener") as opener:
+        with patch("client.engine.dependencies.request.build_opener") as opener:
             opener.return_value.open.return_value = package.open("rb")
-            site = prepare(self.home, [step()])
-            self.assertTrue((site / "wf_alpha.py").is_file())
+            root = prepare(self.home, [step()])
+            self.assertEqual(len(list(root.rglob("wf_alpha.py"))), 1)
             self.assertEqual(
                 opener.return_value.open.call_args.args[0],
                 "https://127.0.0.1/wheels/bin/" + package.name,
             )
 
     def test_candidates_are_read_only_and_match_platform(self):
-        with patch(
-            "client.dependencies.subprocess.Popen", side_effect=AssertionError
-        ), patch("client.dependencies.socket.getaddrinfo", side_effect=AssertionError):
+        with (
+            patch(
+                "client.engine.dependencies.subprocess.Popen",
+                side_effect=AssertionError,
+            ),
+            patch(
+                "client.engine.dependencies.socket.getaddrinfo",
+                side_effect=AssertionError,
+            ),
+        ):
             self.assertTrue(available(self.home, {"kind": "step"}))
             self.assertFalse(available(self.home, step()))
             package = wheel(self.local, "wf_alpha")
@@ -197,14 +224,22 @@ class DependencyTests(unittest.TestCase):
             WF_PACKAGE_INDEX="https://mirror.intra/", WF_PACKAGE_LOCK=str(lock)
         )
         with patch(
-            "client.dependencies.socket.getaddrinfo", side_effect=AssertionError
+            "client.engine.dependencies.socket.getaddrinfo", side_effect=AssertionError
         ):
             site = prepare(self.home, [step()])
             self.assertTrue(site.is_dir())
             package.unlink()
             self.assertTrue(available(self.home, [step()]))
 
+    def test_concurrent_builds_share_a_single_complete_environment(self):
+        wheel(self.local, "wf_alpha")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            roots = list(pool.map(lambda _: prepare(self.home, [step()]), range(3)))
+        self.assertEqual(len(set(roots)), 1)
+        self.assertEqual(len(list(self.home.rglob("seal"))), 1)
+        self.assertTrue(venv_python(roots[0]).is_file())
+
     def test_cancellation_and_timeout(self):
         self.fails("USER_CANCELLED", cancelled=lambda: True)
-        with patch("client.dependencies.time.monotonic", side_effect=[0, 31]):
+        with patch("client.engine.dependencies.time.monotonic", side_effect=[0, 31]):
             self.fails("TIMEOUT")
