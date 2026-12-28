@@ -22,7 +22,7 @@ function serverURL(value) {
   return url.href.replace(/\/+$/, '')
 }
 
-function createWorkspace({url,publicKey,home,send,confirmRun,control,llmEnv,openAdmin,revealConfig,fetchImpl=fetch}) {
+function createWorkspace({url,publicKey,home,send,confirmRun,control,llmEnv,openAdmin,revealConfig,chooseFile,fetchImpl=fetch}) {
   let base
   try { base = serverURL(url) } catch { /* Report configuration errors on login. */ }
   let current = null, signingIn = false, running = false
@@ -107,7 +107,7 @@ function createWorkspace({url,publicKey,home,send,confirmRun,control,llmEnv,open
       return check.code==='UNAVAILABLE' ? success({...session.user,offline:true}) : check
     }
     const llm = ['llmPreview','llmGenerate','llmValidate','llmTest'].includes(action)
-    if (!llm && action!=='config' && action!=='admin' && !fields && !localActions.has(action)) return {ok:false,error:'拒绝请求'}
+    if (!llm && action!=='chooseFile' && action!=='config' && action!=='admin' && !fields && !localActions.has(action)) return {ok:false,error:'拒绝请求'}
     const isRun = action==='run'
     if (isRun) running = true
     try {
@@ -119,6 +119,16 @@ function createWorkspace({url,publicKey,home,send,confirmRun,control,llmEnv,open
       const offline = check.code==='UNAVAILABLE'
       if (!check.ok && !offline) return check
       if (fields && offline) return {ok:false,error:'服务连接中断，暂时无法访问共享库。'}
+      if(action==='chooseFile'){
+        const {save,accept=[]}=req
+        if(!chooseFile||typeof save!=='boolean'||!Array.isArray(accept)||accept.length>64||
+            !accept.every(ext=>typeof ext==='string'&&ext.length<=32&&/^(?:\.[a-z0-9]+)+$/i.test(ext)))
+          return {ok:false,error:'请检查文件类型设置。'}
+        try{
+          const selected=await chooseFile({save,extensions:[...new Set(accept.map(ext=>ext.slice(1).toLowerCase()))]})
+          return current===session&&session.expires>Date.now()?success(selected):denied()
+        }catch{return {ok:false,error:'无法打开系统文件窗口，请重试或手动填入路径。'}}
+      }
       if(action==='admin'||action==='config'){
         if(!check.data?.admin)return {ok:false,error:'请使用在线管理员账号。'}
         if(action==='config'){

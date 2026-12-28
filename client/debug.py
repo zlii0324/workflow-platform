@@ -6,6 +6,8 @@ import threading
 import time
 from queue import Queue
 
+from shared.protocol import file_format
+
 
 class Control:
     def __init__(self, paused=False):
@@ -65,6 +67,7 @@ def preview(data, schema, depth=0):
     ui = schema.get("x-ui")
     if (
         schema.get("x-sensitive")
+        or file_format(schema)
         or schema.get("writeOnly")
         or schema.get("x-data-type") == "secret"
         or (isinstance(ui, dict) and ui.get("widget") in ("password", "credential"))

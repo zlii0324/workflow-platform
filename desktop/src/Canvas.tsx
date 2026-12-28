@@ -1,7 +1,8 @@
 import {forwardRef,useEffect,useId,useImperativeHandle,useRef,useState,type PointerEvent} from 'react'
 import {ArrowRight,Boxes,Code2,GitBranch,GitMerge,Grid2X2,Minus,Plus,Search,Trash2,Workflow,X} from 'lucide-react'
 import {isLocal,key,ref,type Spec,type Ref,type Meta,type Binding} from './model.ts'
-import {compileGraph,type Card} from './graph.ts'
+import {fieldLabel,fileOptions} from './inputModel.ts'
+import {accepts,compileGraph,type Card} from './graph.ts'
 import {useSession} from './session.tsx'
 import './canvas.css'
 
@@ -267,14 +268,14 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
             const inputs=selection.depends_on.flatMap(id=>{
               const parent=find(cards,id)
               return Object.entries(parent&&loaded[key(parent)]?.output_schema.properties||{}).map(([field,out])=>({
-                id,field,type:out.type,compatible:out.type===p.type||(out.type==='integer'&&p.type==='number')
+                id,field,type:fieldLabel(out),compatible:accepts(out,p)
               }))
             })
             const mode=binding?.source==='node'?JSON.stringify([binding.node,binding.path?.slice(1)]):binding?.source??'auto'
             const suggested=inputs.filter(x=>x.compatible&&x.field===name)
             const complex=['array','object'].includes(p.type)
             return <div className="binding" key={name}>
-              <label title={p.description}>{name} · {p.type}
+              <label title={p.description}>{name} · {fieldLabel(p)}
                 <select value={mode} onChange={e=>{
                   const value=e.target.value
                   if(value==='auto')bind(name)
@@ -284,7 +285,7 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
                 }}>
                   <option value="auto">自动 · {suggested.length?suggested[0].id+'.'+name:'入口或手动映射'}</option>
                   <option value="input">入口参数</option>
-                  {!(p as {'x-sensitive'?:boolean})['x-sensitive']&&<option value="constant">固定值</option>}
+                  {!fileOptions(p)&&!(p as {'x-sensitive'?:boolean})['x-sensitive']&&<option value="constant">固定值</option>}
                   {inputs.map(x=><option key={JSON.stringify([x.id,x.field])} value={JSON.stringify([x.id,x.field])} disabled={!x.compatible}>{x.id}.{x.field} · {x.type}</option>)}
                 </select>
               </label>
@@ -299,7 +300,7 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
           {!Object.keys(current.input_schema.properties??{}).length&&<p>无需输入</p>}
         </div>
         <div><h4>节点输出</h4>
-          {Object.entries(current.output_schema.properties??{}).map(([k,p])=><p key={k}><code>{k}</code> {p.type} · {p.description}</p>)}
+          {Object.entries(current.output_schema.properties??{}).map(([k,p])=><p key={k}><code>{k}</code> {fieldLabel(p)} · {p.description}</p>)}
           {terminals(cards).includes(selection)&&<p>此节点将返回最终结果。并行分支的同名字段由节点 ID 区分。</p>}
         </div>
       </div>}

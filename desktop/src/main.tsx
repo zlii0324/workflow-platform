@@ -1,3 +1,4 @@
+import {fieldLabel} from './inputModel.ts'
 import {useEffect,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Play,Plus,Search,RefreshCw,Database,Code2,Braces,Workflow,Layers3,CircleAlert,Library,ArrowRight,PackagePlus,Pencil,LogOut,CircleUserRound,Cloud,CloudOff,Settings2} from 'lucide-react'
@@ -18,7 +19,7 @@ function Icon({kind}:{kind:Kind}){
 function Parameters({schema,label}:{schema:Schema,label:string}){
   return <div className="params"><h4>{label}</h4>
     {Object.entries(schema.properties??{}).map(([name,p])=>
-      <div className="param" key={name}><strong>{name}{schema.required?.includes(name)&&<small> *</small>}</strong><code>{p.type}</code><span>{p.description}</span></div>)}
+      <div className="param" key={name}><strong>{name}{schema.required?.includes(name)&&<small> *</small>}</strong><code>{fieldLabel(p)}</code><span>{p.description}</span></div>)}
     {!Object.keys(schema.properties??{}).length&&<p>无{label}</p>}
   </div>
 }

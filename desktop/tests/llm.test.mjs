@@ -18,7 +18,7 @@ async function setup(t,kind='step'){
     if(answer==='redirect'){res.writeHead(302,{Location:'/redirect'});res.end();return}
     if(answer==='httpError'){res.writeHead(403);res.end('私有的错误正文');return}
     res.writeHead(200,{'content-type':'application/json'})
-    res.end(JSON.stringify({choices:[{message:{content:typeof answer==='string'?answer:JSON.stringify(answer)}}]}))
+    res.end(JSON.stringify({choices:[{finish_reason:answer==='truncated'?'length':'stop',message:{content:typeof answer==='string'?answer:JSON.stringify(answer)}}]}))
   })
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
@@ -135,4 +135,79 @@ test('连接测试只用配置与固定短消息，服务错误和回复不泄�
   await assert.rejects(invoke(),e=>e.message.includes('403')&&!e.message.includes('错误正文'))
   await assert.rejects(compose({action:'llmTest'},forbidden,()=>false,env),/会话已结束/)
   assert.equal(calls.length,4)
+})
+
+test('Flash 使用 JSON 输出，预览与实际请求一致，兼容模式保留原请求',async t=>{
+  const {env,run,send,calls,reply}=await setup(t)
+  env.WF_LLM_MODEL='DeepSeek-V4.1-Flash'
+  const {body,digest}=await run('llmPreview')
+  assert.deepEqual(body.response_format,{type:'json_object'})
+  assert.equal(body.max_tokens,16384)
+  assert.ok(body.messages[0].content.includes('json'))
+  await send({question:'请选择输出类型。'},{digest})
+  assert.deepEqual(JSON.parse(calls.at(-1).raw),body)
+  reply('OK')
+  await run('llmTest')
+  const probe=JSON.parse(calls.at(-1).raw)
+  assert.deepEqual(probe.thinking,{type:'disabled'})
+  assert.equal(probe.response_format,undefined)
+  await assert.rejects(send('   ',{digest}),/空内容/)
+  await assert.rejects(send('truncated',{digest}),/被截断/)
+  env.WF_LLM_PROFILE='compatible'
+  await assert.rejects(send(step,{digest}),/发生变化/)
+  assert.equal((await run('llmPreview')).body.response_format,undefined)
+  env.WF_LLM_PROFILE='deepseek'
+  env.WF_LLM_MODEL='internal-route'
+  assert.equal((await run('llmPreview')).body.model,'internal-route')
+  assert.equal((await run('llmPreview')).body.response_format.type,'json_object')
+  delete env.WF_LLM_PROFILE
+  delete env.WF_LLM_MODEL
+  env.WF_LLM_BASE_URL='https://api.deepseek.com'
+  env.WF_LLM_ALLOWED_HOSTS='api.deepseek.com'
+  const official=await run('llmPreview')
+  assert.equal(official.body.model,'deepseek-flash')
+  assert.equal(official.body.response_format.type,'json_object')
+})
+
+test('三类管理员模板与内置规则不重复，格式示例符合客户端协议',async t=>{
+  const {examples,guidance}=await import('../prompts.cjs')
+  const {compileGraph}=await import('../src/graph.ts')
+  const {send}=await setup(t)
+  assert.deepEqual((await send(examples.step)).value,examples.step)
+  for(const [kind,content] of Object.entries(guidance)){
+    assert.ok(content.length<=2000)
+    const {env,reply}=await setup(t,kind)
+    const field={type:'integer',description:'端口类型'}
+    const ports=names=>({type:'object',properties:Object.fromEntries(names.map(n=>[n,field])),required:names,additionalProperties:false})
+    const get=async({kind:layer})=>[1,2,3].map(i=>({
+      ...local,kind:layer,uuid:'test-'+i,name:'合成资源',description:'检查绑定',
+      input_schema:ports(i===2&&kind==='assistant'?['left','right']:['text']),
+      output_schema:ports(['result'])
+    }))
+    const run=(action,extra)=>compose({action,kind,turns:['校验'],...extra},get,()=>true,env,async()=>[{kind,content}])
+    const {body,digest,catalog}=await run('llmPreview')
+    const system=body.messages[0].content
+    assert.equal(system.split(content).length,2)
+    assert.equal(system.split(JSON.stringify(examples[kind])).length,2)
+    assert.ok(system.includes('{"question":'))
+    if(kind==='step')continue
+    reply(examples[kind])
+    const {value}=await run('llmGenerate',{consent:true,digest})
+    const nodes=value.nodes
+    const graph=compileGraph(kind,nodes,nodes.map(n=>catalog.find(r=>r.uuid===n.uuid)))
+    const end=graph.nodes.at(-1)
+    assert.deepEqual(end.depends_on,kind==='workflow'?['n1']:['n1','n2'])
+    if(kind==='assistant')assert.equal(end.bindings.right.node,'n2')
+    else assert.equal(end.bindings.text.node,'n1')
+  }
+})
+
+test('文件编排预览只传 file 和 save-file 类型标记，不带本机路径、默认值或扩展名清单',async()=>{
+  const env={WF_LLM_BASE_URL:'http://127.0.0.1:9/v1'}
+  const prop={type:'string',description:'输入文件',format:'file',accept:['.private'],default:'/private/local.xlsx'}
+  const read=async()=>[{...local,input_schema:{type:'object',properties:{source:prop,target:{...prop,format:'save-file'}}}}]
+  const {body}=await compose({kind:'workflow',action:'llmPreview',turns:['整理表格']},read,()=>true,env)
+  const wire=body.messages[1].content
+  assert.deepEqual(JSON.parse(wire).candidates[0].inputs.map(p=>p.format),['file','save-file'])
+  assert.doesNotMatch(wire,/private|local.xlsx|"source"|"target"/)
 })

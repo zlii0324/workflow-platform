@@ -156,3 +156,21 @@ test('调试只允许控制当前会话中已启动的脚本，不能伪造步�
   await pending
   assert.equal((await request({action:'control',command:'resume'})).ok,false)
 })
+
+test('选择文件需要登录，只传扩展名和模式给系统对话框，路径不经服务器',async()=>{
+  const calls=[]
+  const {request,http,sent}=setup({chooseFile:async options=>{
+    calls.push(options)
+    return options.save?null:'/private/报表.xlsx'
+  }})
+  const pick={action:'chooseFile',save:false,accept:['.xlsx','.CSV','.csv'],defaultPath:'/private/ignored'}
+  assert.equal((await request(pick)).code,'AUTH_REQUIRED')
+  await request(login)
+  for(const accept of [['/path'],['.xlsx;*.txt'],[null],['*'],'.xls'])
+    assert.equal((await request({...pick,accept})).ok,false)
+  assert.deepEqual(await request(pick),{ok:true,data:'/private/报表.xlsx'})
+  assert.deepEqual(await request({...pick,save:true,accept:[]}),{ok:true,data:null})
+  assert.deepEqual(calls,[{save:false,extensions:['xlsx','csv']},{save:true,extensions:[]}])
+  assert.equal(sent.length,0)
+  assert.ok(!JSON.stringify(http).includes('/private'))
+})

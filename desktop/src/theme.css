@@ -111,6 +111,8 @@ dialog .code{min-height:110px;margin-bottom:14px}
 .studio .options input{width:auto;margin:0;accent-color:var(--accent)}
 .studio .settings .meta-fields{margin:14px 0}
 .studio .code.dark{min-height:200px}
+.studio>header{flex-wrap:wrap}
+.studio .file-hint{margin-bottom:10px}
 .run-toolbar,.run-events>div{display:flex;gap:10px;align-items:center}
 .run-toolbar{margin-bottom:12px}
 .run-dialog>label,.package-inspect,.run-events{margin-bottom:16px}

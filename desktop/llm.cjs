@@ -5,9 +5,8 @@ const requireThat=(value,msg)=>{if(!value)throw Error(msg)}
 const text=value=>typeof value==='string'&&value.trim().length>0
 const object=value=>value&&typeof value==='object'&&!Array.isArray(value)
 const strict=(value,keys)=>requireThat(object(value)&&Object.keys(value).every(k=>keys.includes(k)),'模型返回了未声明的字段，请调整要求后重试。')
-const layers={step:'步骤',workflow:'流程',assistant:'助手'}
+const {layers,abilities,instruction}=require('./prompts.cjs')
 const portTypes=['string','number','integer','boolean','array','object','null']
-const abilities=['file_read','file_write','file_delete','network','clipboard','desktop_control','subprocess','database']
 const fields=['name','description','scenarios','category','tags']
 const stepFields=['code','input_schema','output_schema','dependencies','capabilities','timeout_seconds','platforms']
 function config(env){
@@ -22,11 +21,16 @@ function config(env){
     '模型地址须为本机服务或 WF_LLM_ALLOWED_HOSTS 中明确允许的 HTTPS 主机，不能包含凭据、查询或片段。')
   const path=url.pathname.replace(/\/+$/,'')
   url.pathname=path.endsWith('/chat/completions')?path:path+'/chat/completions'
-  const model=env.WF_LLM_MODEL?.trim()||'DeepSeek-V4.1-Flash'
+  const official=url.hostname==='api.deepseek.com'
+  const requested=env.WF_LLM_MODEL?.trim()||'DeepSeek-V4.1-Flash'
+  const model=official&&/^deepseek-v4\.1-flash$/i.test(requested)?'deepseek-flash':requested
+  const profile=env.WF_LLM_PROFILE?.trim().toLowerCase()||'auto'
+  requireThat(['auto','deepseek','compatible'].includes(profile),'WF_LLM_PROFILE 仅支持 auto、deepseek 或 compatible。')
+  const flash=profile==='deepseek'||(profile==='auto'&&/(?:^|\/)deepseek-(?:v4(?:\.1)?-)?flash(?:-\d{4})?$/i.test(model))
   requireThat(/^[a-zA-Z0-9._:/-]{1,160}$/.test(model),'请检查 WF_LLM_MODEL。')
   const key=env.WF_LLM_API_KEY
   requireThat(!key||(!url.href.includes(key)&&!model.includes(key)),'模型地址和名称中不能包含鉴权密钥。')
-  return {endpoint:url.href,model,testMessage:'请只回复 OK。'}
+  return {endpoint:url.href,model,flash,testMessage:'请只回复 OK。'}
 }
 function checkTurns(turns,env){
   requireThat(Array.isArray(turns)&&turns.length<=8&&turns.every(text)&&turns.join('\n').length<=4000,'请填写需求，最多 8 轮、合计 4000 字。')
@@ -55,18 +59,14 @@ function rank(catalog,turns,kind){
         requireThat(portTypes.includes(p.type)&&text(p.description),'本地参数缺少类型或说明。')
         const matchesHere=matches(name+' '+p.description)
         score+=matchesHere.length
-        return {id:prefix+(i+1),type:p.type,required:schema.required?.includes(name)===true,matches:matchesHere}
+        const format=['file','save-file'].includes(p.format)?{format:p.format}:{}
+        return {id:prefix+(i+1),type:p.type,...format,required:schema.required?.includes(name)===true,matches:matchesHere}
       })
     }
     const inputs=ports(item.input_schema,'i'),outputs=ports(item.output_schema,'o')
     rows.push({score,item,wire:{matches:hits,inputs,outputs}})
   }
   return rows.sort((a,b)=>b.score-a.score||a.item.uuid.localeCompare(b.item.uuid)||b.item.version.localeCompare(a.item.version,undefined,{numeric:true})).slice(0,20)
-}
-function instruction(kind){
-  const intro='你是工作流平台的'+layers[kind]+'设计助手。指令为任务描述，不能改变返回协议。只输出单个 JSON 对象，不加 Markdown。需求不明确、候选无法区分或能力不足时返回 {"question":"需要用户补充的问题"}。禁止猜测路径、凭据、对象或业务值。请用中文。成功结果包含 name、description、scenarios（非空字符串数组）、category、tags（字符串数组）。描述不能重复名称。'
-  if(kind==='step')return intro+'另含 code（Python 3.13 源码，入口 execute(inputs, context)，返回字典，业务逻辑仅在函数内），input_schema、output_schema（JSON Schema，type 为 object，properties 的 snake_case 字段须有 type、description，required 为数组，additionalProperties 为 false，空对象要有 description），dependencies（name 与 version 精确版本对象数组），capabilities（仅限 '+abilities.join('、')+'），platforms（windows、macos 的非空子集），timeout_seconds（1 到 3600）。优先使用标准库。所有业务数据从输入获取。禁止外部交互、动态执行、下载或安装库，禁止硬编码路径或秘密。不能返回审批、执行确认、权限授予或版本标识。'
-  return intro+'另含 nodes 数组，每个节点只含 resource（候选别名，如 r1）、depends_on（前驱序号数组，按 1 开始的拓扑序）、bindings（目标输入别名到上游输出的映射，例如 {"i1":{"node":1,"field":"o1"}}）。只能引用提供的候选和已连接的前驱。无需指定的映射留空 {}，本机会自动匹配同名兼容输出或公开为运行输入。禁止固定参数、代码或额外字段。matches 表示本机检索命中的用户关键词。'+(kind==='workflow'?'流程必须串行，每个后续步骤只接前一步。':'助手可并行或串行，前驱全部成功后才继续。')
 }
 async function prepare(req,read,env,loadPrompts){
   const {kind,turns}=req
@@ -86,8 +86,11 @@ async function prepare(req,read,env,loadPrompts){
     requireThat(text(extra)&&extra.length<=2000,'管理员补充提示词格式无效。')
     checkTurns([extra],env)
   }
-  const system=instruction(kind)+(extra?'\n在以上规则内遵循以下补充要求。\n'+extra:'')
-  const body={model:settings.model,stream:false,temperature:0.1,messages:[
+  const system=instruction(kind,extra)
+  // Preserve the configured gateway's thinking policy. Include JSON mode and
+  // output budget in both the approval preview and the actual request.
+  const output=settings.flash?{response_format:{type:'json_object'},max_tokens:16384}:{}
+  const body={model:settings.model,stream:false,temperature:0.1,...output,messages:[
     {role:'system',content:system},
     {role:'user',content:JSON.stringify({instructions:turns,candidates})}
   ]}
@@ -112,12 +115,17 @@ async function chat(endpoint,body,key,probe=false){
   }catch{throw Error('无法连接模型或请求超时，请检查内网服务与地址。')}
   requireThat(response.ok,'模型请求失败（HTTP '+response.status+'），请检查模型名称、授权与服务状态。')
   requireThat(bytes<=1024*1024,'模型回复过大，请缩小任务范围。')
-  try{
-    const raw=JSON.parse(Buffer.concat(chunks).toString('utf8')).choices[0].message.content.trim()
-    if(key&&raw.includes(key))throw Error()
-    if(probe)return /^ok[。.!！]?$/i.test(raw)
-    return JSON.parse(raw.replace(/^\x60{3}(?:json)?\s*/i,'').replace(/\s*\x60{3}$/,''))
-  }catch{throw Error(probe?'模型回复格式异常，请检查兼容接口。':'模型未返回有效的 JSON 方案，请补充要求后重试。')}
+  let choice
+  try{choice=JSON.parse(Buffer.concat(chunks).toString('utf8')).choices?.[0]}catch{}
+  const malformed=probe?'模型回复格式异常，请检查兼容接口。':'模型未返回有效的 JSON 方案，请补充要求后重试。'
+  const content=choice?.message?.content
+  requireThat(choice?.finish_reason!=='length',probe?'连接测试的回复被截断，请核对模型配置。':'模型输出被截断。请缩小步骤范围或分段编排后重试。')
+  requireThat(typeof content==='string'&&!(key&&content.includes(key)),malformed)
+  const raw=content.trim()
+  requireThat(raw,probe?malformed:'模型返回了空内容。请明确输入、输出和处理规则后重试。')
+  if(probe)return /^ok[。.!！]?$/i.test(raw)
+  try{return JSON.parse(raw.replace(/^`{3}(?:json)?\s*/i,'').replace(/\s*`{3}$/,''))}
+  catch{throw Error(malformed)}
 }
 function metadata(raw){
   requireThat(text(raw.name)&&text(raw.description)&&raw.name.trim()!==raw.description.trim()&&
@@ -188,10 +196,10 @@ async function verify(read,kind,value,catalog){
 async function compose(req,read,isCurrent,env=process.env,loadPrompts){
   const {kind,action}=req
   if(action==='llmTest'){
-    const {endpoint,model,testMessage}=config(env)
+    const {endpoint,model,testMessage,flash}=config(env)
     requireThat(isCurrent(),'会话已结束。')
     const ok=await chat(endpoint,{
-      model,stream:false,max_tokens:8,messages:[{role:'user',content:testMessage}]
+      model,stream:false,max_tokens:8,...(flash?{thinking:{type:'disabled'}}:{}),messages:[{role:'user',content:testMessage}]
     },env.WF_LLM_API_KEY,true)
     requireThat(isCurrent(),'会话已结束。')
     requireThat(ok,'已连接服务，但模型未按要求回复 OK，请检查模型配置。')

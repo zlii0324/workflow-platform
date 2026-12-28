@@ -1,11 +1,40 @@
 import {useEffect,useId,useState} from 'react'
-import {Braces,List,Plus,X} from 'lucide-react'
+import {Braces,FolderOpen,List,Plus,Save,X} from 'lucide-react'
 import {parseObject,pretty} from './model.ts'
-import {defaults,emptyValue,equal,hasSecrets,isObject,secret,type InputRule,type Values} from './inputModel.ts'
+import {useSession} from './session.tsx'
+import {defaults,emptyValue,equal,fieldLabel,fileOptions,hasSecrets,isObject,secret,type FileOptions,type InputRule,type Values} from './inputModel.ts'
 import './inputs.css'
 export {validateInputs} from './inputModel.ts'
 
 type FieldProps={rule:InputRule;value:unknown;onChange:(v:unknown)=>void}
+function FileField({id,label,options,value,onChange,required,description}:{
+  id:string;label:string;options:FileOptions;value:string;onChange:FieldProps['onChange'];required?:boolean;description?:string
+}){
+  const {call}=useSession()
+  const [busy,setBusy]=useState(false),[error,fail]=useState('')
+  async function pick(){
+    setBusy(true);fail('')
+    try{
+      const path=await call<string|null>('chooseFile',options)
+      if(path!==null)onChange(path)
+    }catch(e){fail(e instanceof Error?e.message:'无法打开文件选择窗口，请手动输入路径。')}
+    finally{setBusy(false)}
+  }
+  return <>
+    <div className="file-picker">
+      <label className="grow"><input id={id} aria-label={label} aria-required={!!required} aria-describedby={description}
+        type="text" spellCheck={false} autoComplete="off" disabled={busy} value={value}
+        placeholder={options.save?'输入目标文件路径':'输入已有文件路径'}
+        onChange={e=>{fail('');onChange(e.target.value||undefined)}}/></label>
+      <button type="button" disabled={busy} onClick={pick}>
+        {options.save?<><Save/>另存为</>:<><FolderOpen/>选择文件</>}
+      </button>
+    </div>
+    {options.accept.length>0&&<small className="file-accept">支持 {options.accept.join('、')}</small>}
+    {error&&<div role="alert" className="error">{error}</div>}
+  </>
+}
+
 function Properties({rule,value,onChange}:FieldProps){
   const obj=isObject(value)?value:{}
   const fields=Object.entries(rule.properties??{}).sort(([,a],[,b])=>(a['x-ui']?.order??0)-(b['x-ui']?.order??0))
@@ -30,6 +59,9 @@ function Field({name,rule:p,required,value,onChange}:FieldProps&{name:string;req
   const attrs={id,'aria-required':!!required,'aria-describedby':p.description?id+'-description':undefined}
   const label=p.title||name
   function control(){
+    const file=fileOptions(p)
+    if(file)return <FileField id={id} label={label} options={file} required={required} value={typeof value==='string'?value:''}
+      description={attrs['aria-describedby']} onChange={onChange}/>
     if(options&&!secret(p)){
       const selected=options.findIndex(x=>equal(x,value))
       return <select {...attrs} value={selected<0?'':String(selected)} onChange={e=>onChange(e.target.value===''?undefined:options[Number(e.target.value)])}>
@@ -78,7 +110,7 @@ function Field({name,rule:p,required,value,onChange}:FieldProps&{name:string;req
   return <div className="input-field">
     <div className="input-heading">
       <label htmlFor={id}>{label} {required&&<span>必填</span>}</label>
-      <small>{p.type}</small>
+      <small>{fieldLabel(p)}</small>
       {active&&!required&&<button type="button" onClick={()=>onChange(undefined)}>清除</button>}
     </div>
     {p.description&&<p id={id+'-description'}>{p.description}</p>}

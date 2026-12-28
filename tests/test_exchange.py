@@ -98,6 +98,50 @@ class ExchangeTests(unittest.TestCase):
                     "resources/" + row["id"] + "/review", {"approved": True}
                 )
 
+    def test_file_fields_share_the_schema_not_runtime_values(self):
+        step = self.items[0]
+        step["version"] = "1.1.0"
+        step["input_schema"]["properties"]["text"].update(
+            format="file", accept=[".csv"]
+        )
+        step["output_schema"]["properties"]["result"].update(
+            format="file", accept=[".csv"]
+        )
+        step["code"] = (
+            'def execute(inputs, context):\n    return {"result": inputs["text"]}'
+        )
+        ref = {k: step[k] for k in self.root}
+        self.action("author", "save", spec=step)
+        for name in ("author", "reader"):
+            path = str(self.local[name].db.home / (name + "-private.csv"))
+            sent = []
+            request = Remote.call
+
+            def observe(conn, endpoint, payload=None):
+                sent.append((endpoint, payload))
+                return request(conn, endpoint, payload)
+
+            with patch.object(Remote, "call", observe):
+                self.assertEqual(
+                    self.action(
+                        name, "run", inputs={"text": path}, confirmed=True, **ref
+                    ),
+                    {"result": path},
+                )
+                if name == "author":
+                    vid = self.publish(ref)["id"]
+                    self.approve()
+                    self.action(
+                        name,
+                        "share",
+                        id=vid,
+                        user_ids=[self.user["reader"]["id"]],
+                        revoke=False,
+                    )
+                    self.action("reader", "download", id=vid)
+            self.assertNotIn("-private.csv", json.dumps(sent))
+        self.assertEqual(self.action("reader", "get", **ref), step)
+
     def test_preview_selection_reuse_and_conflicts(self):
         sent = []
         real = Remote.call

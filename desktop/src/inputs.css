@@ -14,3 +14,8 @@
 .schema-inputs .array-entry>button{align-self:flex-start;min-height:26px;padding:4px}
 .schema-inputs .array-actions{flex-wrap:wrap}
 .schema-inputs .array-actions button{font-size:12px;min-height:30px;padding:5px 8px}
+.schema-inputs .file-picker{display:flex;align-items:stretch;gap:8px;margin-top:8px}
+.schema-inputs .file-picker input{margin:0}
+.schema-inputs .file-picker button{color:var(--accent)}
+.schema-inputs .file-accept{display:block;margin-top:5px;overflow-wrap:anywhere}
+.schema-inputs .file-picker~.error{margin:8px 0 0}

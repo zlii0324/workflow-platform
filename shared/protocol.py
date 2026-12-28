@@ -41,7 +41,54 @@ def path_key(node):
     return node.replace("~", "~0").replace("/", "~1")
 
 
-def schema_check(field, depth=0):
+def file_format(field):
+    """Match the desktop file picker, including older widget annotations."""
+    ui = field.get("x-ui")
+    widget = ui.get("widget") if isinstance(ui, dict) else None
+    for fmt in (field.get("format"), widget, field.get("x-data-type")):
+        if fmt in ("file", "save-file", "save_file"):
+            return fmt.replace("_", "-")
+
+
+def _extensions(field):
+    ui = field.get("x-ui")
+    raw = field.get("accept", ui.get("accept", []) if isinstance(ui, dict) else [])
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    ensure(isinstance(raw, list), "文件 accept 应为扩展名数组或逗号分隔的字符串")
+    result = []
+    for ext in raw:
+        ensure(
+            isinstance(ext, str)
+            and re.fullmatch(r"(?:\*?\.)?[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*", ext.strip()),
+            "文件扩展名无效，请使用 .xlsx 或 .csv 等格式",
+        )
+        result.append("." + ext.strip().lstrip("*.").lower())
+    return tuple(result)
+
+
+def check_files(field, value, *, stored=False):
+    """File paths are runtime values, including those inside objects and arrays."""
+    if not isinstance(field, dict):
+        return
+    if file_format(field):
+        if stored:
+            ensure(value == "", "文件路径只能在运行时提供，不能写入资源定义")
+        else:
+            ensure(text(value) and "\0" not in value, "文件路径无效")
+            exts = _extensions(field)
+            ensure(not exts or value.lower().endswith(exts), "文件扩展名不符合要求")
+    elif isinstance(value, dict):
+        props = field.get("properties", {})
+        for name, item in value.items():
+            rule = props.get(name, field.get("additionalProperties"))
+            check_files(rule, item, stored=stored)
+    elif isinstance(value, list) and "items" in field:
+        for item in value:
+            check_files(field["items"], item, stored=stored)
+
+
+def schema_check(field, depth=0, *, output=False):
     ensure(depth < 16 and type(field) == dict, "参数结构错误或嵌套过深")
     ty = field.get("type")
     ensure(
@@ -50,14 +97,27 @@ def schema_check(field, depth=0):
     )
     if depth:
         ensure(text(field.get("description")), "每个字段均需参数说明")
+    fmt = file_format(field)
+    if fmt:
+        ensure(ty == "string", "文件字段类型必须为 string")
+        ensure(not output or fmt == "file", "save-file 仅适用于输入，输出请用 file")
+        _extensions(field)
     if ty == "object":
         props = field.get("properties", {})
         ensure(set(field.get("required", [])) <= props.keys(), "必填字段不存在")
         for name, item in props.items():
             ensure(re.fullmatch("[a-z_][a-z0-9_]*", name), "参数名需为英文 snake_case")
-            schema_check(item, depth + 1)
+            schema_check(item, depth + 1, output=output)
     if ty == "array" and field.get("items"):
-        schema_check({"description": "item", **field["items"]}, depth + 1)
+        schema_check(
+            {"description": "item", **field["items"]}, depth + 1, output=output
+        )
+    for key in ("default", "const"):
+        if key in field:
+            check_files(field, field[key], stored=True)
+    for key in ("enum", "examples"):
+        for value in field.get(key, []):
+            check_files(field, value, stored=True)
     if "default" in field:
         ensure(
             not field.get("x-sensitive")
@@ -66,7 +126,7 @@ def schema_check(field, depth=0):
         )
 
 
-def safe_schema(schema):
+def safe_schema(schema, *, output=False):
     def walk(obj):
         if type(obj) == list:
             for a in obj:
@@ -85,7 +145,7 @@ def safe_schema(schema):
         isinstance(schema, dict) and schema.get("type") == "object",
         "根类型必须为 object",
     )
-    schema_check(schema)
+    schema_check(schema, output=output)
     ensure(
         schema.get("properties") or text(schema.get("description")),
         "空对象请说明无输入或无输出的原因",
@@ -127,8 +187,8 @@ def validate(spec, resolve):
         and all(map(text, spec["scenarios"])),
         "至少一个使用场景",
     )
-    for n in ("input_schema", "output_schema"):
-        safe_schema(spec[n])
+    safe_schema(spec["input_schema"])
+    safe_schema(spec["output_schema"], output=True)
     if kind == "step":
         ensure(
             not spec.get("nodes") and text(spec.get("code")),
@@ -208,6 +268,7 @@ def validate(spec, resolve):
     def binding(b, goal, can_use):
         src = b["source"]
         if src == "constant":
+            check_files(goal, b["value"], stored=True)
             ensure(
                 not goal.get("x-sensitive") and Validator(goal).is_valid(b["value"]),
                 "固定值类型错误或敏感值",

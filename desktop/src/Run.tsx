@@ -1,8 +1,9 @@
 import {useEffect,useRef,useState} from 'react'
-import {CircleAlert,CircleCheck,Pause,Play,SkipForward,Square,X} from 'lucide-react'
+import {CircleAlert,CircleCheck,Copy,FileCheck,Pause,Play,SkipForward,Square,X} from 'lucide-react'
 import {pretty,ref,key,kinds,type Spec,type Meta,type Schema} from './model.ts'
 import {useSession,type RunEvent} from './session.tsx'
 import {Inputs,validateInputs} from './Inputs.tsx'
+import {outputFiles,type OutputFile} from './inputModel.ts'
 import {previousNodes} from './debug.ts'
 import './run.css'
 
@@ -13,8 +14,31 @@ const state:Record<string,string>={preparing:'准备中',paused:'已暂停',skip
 const reasons:Record<string,string>={
   INPUT_VALIDATION_ERROR:'输入不符合参数定义',OUTPUT_VALIDATION_ERROR:'结果不符合输出定义',DEPENDENCY_MISSING:'缺少运行依赖',
   DEPENDENCY_CONFLICT:'依赖版本冲突',USER_CANCELLED:'用户已取消',TIMEOUT:'运行超时',EXECUTION_ERROR:'脚本执行异常',
-  CONNECTION_REFUSED:'连接被拒绝',PERMISSION_DENIED:'没有操作权限',FILE_NOT_FOUND:'找不到文件',INTEGRITY_ERROR:'完整性检查失败'
+  CONNECTION_REFUSED:'连接被拒绝',PERMISSION_DENIED:'没有操作权限',FILE_NOT_FOUND:'找不到文件',FILE_ALREADY_EXISTS:'文件已存在，请换一个新文件名',INTEGRITY_ERROR:'完整性检查失败'
 }
+function ResultFile({file}:{file:OutputFile}){
+  const [notice,notify]=useState('')
+  const path=useRef<HTMLInputElement>(null)
+  async function copy(){
+    try{
+      await navigator.clipboard.writeText(file.path)
+      notify('已复制')
+    }catch{
+      path.current?.focus()
+      path.current?.select()
+      let copied=false
+      try{copied=document.execCommand('copy')}catch{ /* The selected text is ready for manual copying. */ }
+      notify(copied?'已复制':'路径已选中，请用快捷键复制')
+    }
+  }
+  return <div className="result-file">
+    <strong><FileCheck size={16}/>输出文件 · {file.field}</strong>
+    <span role="status">{notice}</span>
+    <input readOnly aria-label={'输出路径 '+file.field} title={file.path} value={file.path} ref={path} onFocus={e=>e.target.select()}/>
+    <button type="button" onClick={copy}><Copy/>复制路径</button>
+  </div>
+}
+
 function Events({events,busy}:{events:RunEvent[];busy:boolean}){
   if(!events.length)return null
   return <section className="trace">
@@ -63,7 +87,7 @@ function History({spec}:{spec:Spec}){
 
 export function Run({spec,local,close,draft=false}:{spec:Spec;local:boolean;close:()=>void;draft?:boolean}){
   const {call}=useSession()
-  const [busy,wait]=useState(false),[result,show]=useState(''),[error,fail]=useState('')
+  const [busy,wait]=useState(false),[result,show]=useState<{text:string;files:OutputFile[]}>(),[error,fail]=useState('')
   const [events,setEvents]=useState<Record<string,RunEvent>>({})
   const [items,inspect]=useState<PackageItem[]>()
   const [mode,setMode]=useState<Mode>('all'),[start,select]=useState(spec.nodes?.[0]?.id??'')
@@ -107,7 +131,7 @@ export function Run({spec,local,close,draft=false}:{spec:Spec;local:boolean;clos
   },[mode,start])
   function choose(next:Mode,id:string){
     setMode(next);select(id);load(undefined);setChildRaw('{}');setPrevious({});fail('')
-    show('');setEvents({})
+    show(undefined);setEvents({})
   }
   function input(schema:Schema,value:string,label:string){
     try{return validateInputs(schema,value)}
@@ -129,9 +153,10 @@ export function Run({spec,local,close,draft=false}:{spec:Spec;local:boolean;clos
           debug.previous=Object.fromEntries(skipped.map(n=>[n.id,input(children[n.id].output_schema,prior(n.id),n.id+' 输出')]))
         }
       }else inputs=validateInputs(spec.input_schema,raw)
-      wait(true);show('');setEvents({});pause(single);cancel(false);mark(true)
+      wait(true);show(undefined);setEvents({});pause(single);cancel(false);mark(true)
       const data=await call('run',{...ref(spec),inputs,debug,...(draft?{draft:spec}:{})})
-      show(pretty(data))
+      const schema=mode==='only'&&selected?selected.output_schema:spec.output_schema
+      show({text:pretty(data),files:outputFiles(schema,data)})
     }catch(e){fail(e instanceof Error?e.message:String(e))}
     finally{wait(false)}
   }
@@ -167,7 +192,9 @@ export function Run({spec,local,close,draft=false}:{spec:Spec;local:boolean;clos
         value={prior(n.id)} onChange={v=>setPrevious(old=>({...old,[n.id]:v}))} disabled={busy}/>)}
     </div>:!error&&<p role="status">正在读取节点参数…</p>)}
     {!busy&&<label className="single-step"><input type="checkbox" checked={single} onChange={e=>setSingle(e.target.checked)}/>单步调试<small>开始时暂停，每次放行一个步骤</small></label>}
-    {result&&<><h3><CircleCheck/>运行结果</h3><pre>{result}</pre></>}
+    {result&&<><h3><CircleCheck/>运行结果</h3>
+      {result.files.map(file=><ResultFile key={file.field} file={file}/>)}
+      <pre>{result.text}</pre></>}
     <Events events={history} busy={busy}/>
     {error&&<div className="error" role="alert">{error}</div>}
     {attempted&&!busy&&<p className="retry-warning">已完成的操作不会回滚。再次运行前，请检查是否会重复写入数据。</p>}

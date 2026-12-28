@@ -86,3 +86,20 @@ test('拒绝循环、断开、重复、悬空、版本错配和流程分叉',()=
   check([{...card('a'),version:'2.0.0'}],/版本/)
   assert.throws(()=>compileGraph('workflow',[card('a')],[flow()]),/层级/)
 })
+
+test('文件输出可接下游，另存为各自选择，不能把路径作为固定值',()=>{
+  const file=field('string',{format:'file',accept:['.xlsx']})
+  const dest=field('string',{format:'save-file',accept:['.xlsx']})
+  const io={source:file,destination:dest}
+  const sequence=[part(io,{result:file}),part(io,{result:file})]
+  const cards=[card('a'),card('b',['a'],{source:node('a','/result')})]
+  const graph=compileGraph('workflow',cards,sequence)
+  assert.deepEqual(graph.nodes[1].bindings,{source:node('a','/result'),destination:input('/b_destination')})
+  assert.deepEqual(graph.output_schema.properties.result,file)
+  assert.deepEqual(graph.input_schema.properties.source,file)
+  assert.equal(graph.input_schema.properties.b_destination.format,'save-file')
+  assert.throws(()=>compileGraph('workflow',[card('a',[],{source:constant('demo.xlsx')})],[sequence[0]]),/固定值/)
+  assert.throws(()=>compileGraph('workflow',cards,[part(io,{result:text}),sequence[1]]),/不兼容/)
+  const branches=compileGraph('assistant',[card('a'),card('b')],[flow(io,{result:file}),flow(io,{result:file})])
+  assert.deepEqual(branches.input_schema.required,['source','destination','b_destination'])
+})

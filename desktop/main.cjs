@@ -5,7 +5,7 @@ const {execFile,spawn} = require('node:child_process')
 const {createInterface} = require('node:readline')
 const entry = path.join(__dirname, 'dist', 'index.html')
 const {createWorkspace} = require('./workspace.cjs')
-const {readFileSync,existsSync,mkdirSync,copyFileSync,constants} = require('node:fs')
+const {readFileSync,existsSync,mkdirSync,copyFileSync,constants,readdirSync} = require('node:fs')
 const {parseEnv} = require('node:util')
 const packaged=app.isPackaged
 const root = packaged?path.join(process.resourcesPath,'backend'):path.resolve(__dirname,'..')
@@ -20,13 +20,19 @@ const config={...(existsSync(envPath)?parseEnv(readFileSync(envPath,'utf8')):{})
 if(packaged&&!config.WF_WHEELHOUSE){
   config.WF_WHEELHOUSE=path.join(data,'wheelhouse')
   mkdirSync(config.WF_WHEELHOUSE,{recursive:true,mode:0o700})
+  // Respect managed sources and keep an existing wheelhouse untouched.
+  const bundled=path.join(process.resourcesPath,'excel-wheels')
+  if(!config.WF_PACKAGE_INDEX&&!config.WF_PACKAGE_LOCK&&existsSync(bundled)&&
+      !readdirSync(config.WF_WHEELHOUSE).some(name=>name.endsWith('.whl'))){
+    config.WF_WHEELHOUSE=bundled
+  }
 }
 const python=packaged?path.join(process.resourcesPath,'runtime',process.platform==='win32'?'python.exe':'bin/python3.13'):(config.WF_PYTHON||'python3.13')
 const flags=['-E','-s','-B','-X','utf8','-m']
 const home=path.resolve(root,config.WF_CLIENT_HOME || (packaged?path.join(data,'client'):path.join(app.getPath('home'),'.workflow-local')))
 let win,workspace,runPipe,server,setup
 function connect(url,publicKey) {
-  workspace=createWorkspace({url,publicKey,home,send,confirmRun,llmEnv:config,
+  workspace=createWorkspace({url,publicKey,home,send,confirmRun,chooseFile,llmEnv:config,
     openAdmin:url=>shell.openExternal(url),
     revealConfig:()=>shell.showItemInFolder(envPath),
     control(command){
@@ -77,6 +83,19 @@ async function startService(){
     }else throw Error('本机服务响应错误')
   }
   await next()
+}
+
+async function chooseFile({save,extensions}){
+  const filters=extensions.length?[{name:extensions.map(ext=>'*.'+ext).join(', '),extensions}]:[]
+  if(save){
+    const result=await dialog.showSaveDialog(win,{
+      title:'选择输出文件',buttonLabel:'选择保存位置',filters,
+      defaultPath:'处理结果'+(extensions.length?'.'+extensions[0]:'')
+    })
+    return result.canceled?null:result.filePath
+  }
+  const result=await dialog.showOpenDialog(win,{title:'选择输入文件',filters,properties:['openFile']})
+  return result.canceled?null:result.filePaths[0]
 }
 
 async function confirmRun(req) {

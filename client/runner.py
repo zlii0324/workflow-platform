@@ -28,6 +28,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from referencing import Registry
+from shared.protocol import check_files
 
 _WORKER = Path(__file__).resolve().with_name("worker.py")
 _DESKTOP = threading.Lock()
@@ -195,6 +196,10 @@ def _validate(spec, direction, data):
     if error or not isinstance(value, dict):
         location = "/".join(map(str, error.absolute_path)) if error else ""
         raise RunnerError(direction.upper() + "_VALIDATION_ERROR", "/" + location)
+    try:
+        check_files(schema, value)
+    except ValueError as exc:
+        raise RunnerError(direction.upper() + "_VALIDATION_ERROR", str(exc)) from None
     return value
 
 

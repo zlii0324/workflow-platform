@@ -35,13 +35,19 @@ def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
 
 
-def common(resources, site, target):
+EXCEL_WHEELS = {
+    "et_xmlfile-2.0.0-py3-none-any.whl": "7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa",
+    "openpyxl-3.1.5-py2.py3-none-any.whl": "5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2",
+}
+
+
+def common(resources, site, target, cache, ui=DESKTOP):
     app = resources / "app"
     app.mkdir()
     (resources / "default_app.asar").unlink(missing_ok=True)
-    shutil.copytree(DESKTOP / "dist", app / "dist", ignore=EXCLUDE)
+    shutil.copytree(ui / "dist", app / "dist", ignore=EXCLUDE)
     shutil.copy2(DESKTOP / "settings.example.env", app)
-    for name in ("main.cjs", "llm.cjs", "preload.cjs", "workspace.cjs"):
+    for name in ("main.cjs", "llm.cjs", "prompts.cjs", "preload.cjs", "workspace.cjs"):
         shutil.copy2(DESKTOP / name, app)
     (app / "package.json").write_text(
         json.dumps(
@@ -69,7 +75,19 @@ def common(resources, site, target):
                 or dist.metadata.get("License", "see package metadata")[:150],
             )
         )
-    modules = DESKTOP / "node_modules"
+    wheels = cache / "excel-wheels"
+    if wheels.is_dir():
+        target_dir = resources / "excel-wheels"
+        target_dir.mkdir()
+        for name, expected in EXCEL_WHEELS.items():
+            if digest(wheels / name) != expected:
+                raise ValueError(f"Invalid Excel wheel: {name}")
+            shutil.copyfile(wheels / name, target_dir / name)
+            package, version, _ = name.split("-", 2)
+            records.append(dict(name=package, version=version, wheel=name, sha256=expected))
+    else:
+        print("Excel wheels not bundled. Configure WF_WHEELHOUSE for the Excel template.")
+    modules = ui / ("node_modules" if ui == DESKTOP else "notices")
     licenses = resources / "licenses"
     licenses.mkdir()
     for module in ("react", "react-dom", "scheduler", "lucide-react", "electron"):
@@ -176,7 +194,7 @@ def mac_runtime(runtime):
     return site
 
 
-def mac(work):
+def mac(work, cache):
     target = "macOS-" + platform.machine()
     electron = DESKTOP / "node_modules/electron/dist"
     app = work / "Applications/WorkflowStudio.app"
@@ -198,7 +216,7 @@ def mac(work):
     resources = contents / "Resources"
     shutil.copy2(electron / "LICENSES.chromium.html", resources)
     site = mac_runtime(resources / "runtime")
-    common(resources, site, target)
+    common(resources, site, target, cache)
     for lib in ("sqlite", "mpdecimal", "xz", "openssl@3"):
         path = Path("/opt/homebrew/opt") / lib
         for pattern in ("LICENSE*", "COPYING*"):
@@ -234,7 +252,7 @@ def mac(work):
     return package
 
 
-def windows(work, cache):
+def windows(work, cache, ui=DESKTOP):
     electron = cache / "downloads/electron-verified.zip"
     embedded = cache / "downloads/python.zip"
     if (
@@ -270,7 +288,7 @@ def windows(work, cache):
             raise ValueError("Missing or ambiguous wheel " + requirement)
         with zipfile.ZipFile(wheels[0]) as wheel:
             wheel.extractall(site)
-    common(resources, site, "windows-x64")
+    common(resources, site, "windows-x64", cache, ui)
     payload = Path(shutil.make_archive(str(work / "payload"), "zip", folder))
     sha = digest(payload)
     size = payload.stat().st_size
@@ -312,15 +330,27 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("platform", choices=["mac", "windows"])
     parser.add_argument("--cache", type=Path, default=ROOT.parent / "packages")
+    parser.add_argument(
+        "--prebuilt-ui", action="store_true",
+        help="Package Windows with the offline kit's compiled UI and license metadata.",
+    )
     args = parser.parse_args()
     if sys.version_info[:3] != (3, 13, 13):
         raise ValueError("CPython 3.13.13 required")
     OUT.mkdir(exist_ok=True)
-    run("npm", "run", "build", cwd=DESKTOP)
+    ui = DESKTOP
+    if args.prebuilt_ui:
+        if args.platform != "windows":
+            parser.error("--prebuilt-ui supports Windows only")
+        ui = args.cache.resolve() / "ui"
+        if not (ui / "dist/index.html").is_file() or not (ui / "notices").is_dir():
+            parser.error("Incomplete offline UI. Check --cache and the kit manifest.")
+    else:
+        run(shutil.which("npm") or "npm", "run", "build", cwd=DESKTOP)
     with tempfile.TemporaryDirectory(dir=OUT) as temp:
         path = (
-            mac(Path(temp))
+            mac(Path(temp), args.cache.resolve())
             if args.platform == "mac"
-            else windows(Path(temp), args.cache.resolve())
+            else windows(Path(temp), args.cache.resolve(), ui)
         )
         print(digest(path), path)

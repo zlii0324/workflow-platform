@@ -1,5 +1,6 @@
+import {fieldLabel} from './inputModel.ts'
 import {useEffect,useRef,useState,type ReactNode} from 'react'
-import {CheckCircle2,CloudDownload,CloudUpload,Code2,Layers3,RefreshCw,Search,Share2,Workflow,X} from 'lucide-react'
+import {CheckCircle2,ChevronDown,CloudDownload,CloudUpload,Code2,Layers3,RefreshCw,Search,Share2,Workflow,X} from 'lucide-react'
 import {key,kinds,pretty,ref,type Kind,type Meta,type Ref,type Schema,type Spec} from './model.ts'
 import {useSession} from './session.tsx'
 import './sharing.css'
@@ -291,7 +292,7 @@ function Params({title,schema}:{title:string;schema?:Schema}){
   const values=Object.entries(schema?.properties??{})
   return <div className="params"><h4>{title}</h4>
     {values.length?values.map(([name,p])=><div key={name} className="param">
-      <strong>{name}</strong><code>{p.type}</code>{schema?.required?.includes(name)&&<small>必填</small>}
+      <strong>{name}</strong><code>{fieldLabel(p)}</code>{schema?.required?.includes(name)&&<small>必填</small>}
       <span>{p.description}</span>{p.default!==undefined&&<span>默认值 {pretty(p.default)}</span>}
     </div>):<p>无{title}</p>}
   </div>
@@ -323,6 +324,51 @@ type LibraryProps={onDownloaded:(item:Ref)=>void;focusId?:string}
 function category(item:RemoteItem){
   return !item.category||item.category==='general'?'通用':item.category
 }
+type CardProps={
+  item:RemoteItem;focused:boolean;search:(tag:string)=>void
+  manage:(item:RemoteItem)=>void;download:(item:RemoteItem)=>void
+}
+function SharedCard({item,focused,search,manage,download}:CardProps){
+  const [expanded,toggle]=useState(false)
+  const Icon=icons[item.kind],ready=available(item)
+  const meta=[kinds[item.kind],item.owned?'我上传的':item.owner_name,category(item)].join(' · ')
+  const tags=item.tags??[]
+  const badge=ready?'reuse':item.review==='pending'&&item.status==='ready'?'missing':'conflict'
+  return <article className={'sheet transfer-card'+(focused?' transfer-focus':'')} data-expanded={expanded} aria-label={item.name}>
+    <div className="transfer-heading">
+      <span className={'icon '+item.kind}><Icon/></span>
+      <div className="grow">
+        <h3><span title={item.name}>{item.name}</span><code title={'v'+item.version}>v{item.version}</code></h3>
+        <p title={meta}>{meta}</p>
+      </div>
+      <span className={'transfer-badge '+badge}>{state(item)}</span>
+    </div>
+    <p className="transfer-description">{item.description}</p>
+    {(item.high_risk||item.downloaded||tags.length>0)&&<div className="transfer-row transfer-tags">
+      {item.high_risk&&<span className="transfer-badge missing">高风险</span>}
+      {item.downloaded&&<span className="transfer-badge">已在本地</span>}
+      {(expanded?tags:tags.slice(0,2)).map(tag=>
+        <button key={tag} title={tag} onClick={()=>search(tag)}><span>#{tag}</span></button>)}
+      {!expanded&&tags.length>2&&<button aria-label="展开全部标签" onClick={()=>toggle(true)}>+{tags.length-2}</button>}
+    </div>}
+    <footer>
+      <button className="transfer-toggle" aria-expanded={expanded} onClick={()=>toggle(!expanded)}>
+        <ChevronDown/>{expanded?'收起详情':'场景与参数'}
+      </button>
+      {(item.owned||item.kind!=='step')&&<button onClick={()=>manage(item)}><Share2/>{item.owned?'管理共享':'依赖授权'}</button>}
+      <button className="primary" disabled={!ready} onClick={()=>download(item)}>
+        <CloudDownload/>{item.downloaded?'重新下载':'下载到本地'}</button>
+    </footer>
+    {expanded&&<div className="transfer-extra">
+      {item.owned&&item.review==='pending'&&<p>请联系管理员审核该版本及依赖。</p>}
+      {item.owned&&item.review==='rejected'&&<p>请在本地修订并上传新版本。</p>}
+      {item.scenarios?.map((scene,i)=><p key={i}>{scene}</p>)}
+      <Params title="输入参数" schema={item.input_schema}/>
+      <Params title="输出参数" schema={item.output_schema}/>
+      <p className="uuid">UUID　{item.uuid}</p>
+    </div>}
+  </article>
+}
 export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
   const {call,user}=useSession()
   const [list,setList]=useState<RemoteItem[]>([]),[busy,setBusy]=useState(true),[error,fail]=useState('')
@@ -349,7 +395,12 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
   const groups=Array.from(new Set(list.map(category))).sort()
   return <main className="sharing-library"><section>
     <header>
-      <div className="grow"><h1>共享库</h1><p>查看已上传和获授权的版本。新版本需通过管理员审核才能共享和下载。</p></div>
+      <div className="grow">
+        <div className="transfer-row"><h1>共享库</h1>
+          {!busy&&!error&&<p role="status">共 {visible.length} 个版本</p>}
+        </div>
+        <p>查看已上传和获授权的版本。新版本需通过管理员审核才能共享和下载。</p>
+      </div>
       <button disabled={busy} onClick={refresh}><RefreshCw/>刷新</button>
     </header>
     <div className="transfer-row transfer-filters">
@@ -366,42 +417,11 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
       </select>
     </div>
     {error?<div className="error" role="alert">{error}</div>:busy?<p role="status">正在读取共享库…</p>:
-      !visible.length?<div className="sheet"><p>{list.length?'没有匹配的版本，请调整筛选条件。':'暂无可见版本。可从本地资源详情选择上传，或请资源所有者向你共享。'}</p></div>:<>
-      <p className="transfer-total" role="status">共 {visible.length} 个版本</p>
-      {visible.map(item=>{
-        const Icon=icons[item.kind],ready=available(item)
-        return <article key={item.id} className={'sheet'+(item.id===focusId?' transfer-focus':'')}>
-          <div className="transfer-row">
-            <span className={'icon '+item.kind}><Icon/></span>
-            <div className="grow">
-              <h3>{item.name}<code>v{item.version}</code></h3>
-              <p>{kinds[item.kind]} · {item.owned?'我上传的':item.owner_name} · {category(item)}</p>
-            </div>
-            {item.downloaded&&<span className="transfer-badge">已在本地</span>}
-            {item.high_risk&&<span className="transfer-badge missing">高风险</span>}
-            <span className={'transfer-badge '+(ready?'reuse':item.review==='pending'&&item.status==='ready'?'missing':'conflict')}>{state(item)}</span>
-          </div>
-          <p>{item.description}</p>
-          {!!item.tags?.length&&<div className="transfer-row transfer-tags">{item.tags.map(tag=>
-            <button key={tag} onClick={()=>search(tag)}>#{tag}</button>)}</div>}
-          <details className="transfer-preview">
-            <summary>使用场景与参数</summary>
-            {item.scenarios?.map((scene,i)=><p key={i}>{scene}</p>)}
-            <div className="columns">
-              <Params title="输入参数" schema={item.input_schema}/><Params title="输出参数" schema={item.output_schema}/>
-            </div>
-            <p className="uuid">UUID　{item.uuid}</p>
-          </details>
-          <footer>
-            {item.owned&&item.review==='pending'&&<p className="grow">请联系管理员审核该版本及依赖。</p>}
-            {item.owned&&item.review==='rejected'&&<p className="grow">请在本地修订并上传新版本。</p>}
-            {(item.owned||item.kind!=='step')&&<button onClick={()=>manage(item)}><Share2/>{item.owned?'管理共享':'依赖授权'}</button>}
-            <button className="primary" disabled={!ready} onClick={()=>select(item)}>
-              <CloudDownload/>{item.downloaded?'重新下载':'下载到本地'}</button>
-          </footer>
-        </article>
-      })}
-    </>}
+      !visible.length?<div className="sheet"><p>{list.length?'没有匹配的版本，请调整筛选条件。':'暂无可见版本。可从本地资源详情选择上传，或请资源所有者向你共享。'}</p></div>:
+      <div className="transfer-grid">
+        {visible.map(item=><SharedCard key={item.id} item={item} focused={item.id===focusId}
+          search={search} manage={manage} download={select}/>)}
+      </div>}
     {access&&<AccessDialog item={access} close={()=>manage(undefined)}/>}
     {download&&<DownloadDialog item={download} close={()=>select(undefined)} done={()=>{select(undefined);onDownloaded(ref(download))}}/>}
   </section></main>

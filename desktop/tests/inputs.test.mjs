@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {defaults,emptyValue,hasSecrets,validateInputs} from '../src/inputModel.ts'
+import {defaults,emptyValue,fileOptions,hasSecrets,outputFiles,validateInputs} from '../src/inputModel.ts'
 import {previousNodes} from '../src/debug.ts'
 
 const rule={type:'object',required:['name'],properties:{
@@ -51,4 +51,35 @@ test('流程按顺序执行，助手按依赖图执行',()=>{
   const spec={kind:'workflow',nodes,outputs:{out:source('e')}}
   assert.deepEqual(previousNodes(spec,'c').map(n=>n.id),['b'])
   assert.deepEqual(previousNodes(spec,'a'),[])
+})
+
+test('文件选择使用原生打开与另存为，扩展名去重并兼容已有配置',()=>{
+  const read={type:'string',format:'file',accept:['.xlsx','.CSV','*.XLSX']}
+  assert.deepEqual(fileOptions(read),{save:false,accept:['.xlsx','.csv']})
+  assert.deepEqual(fileOptions({type:'string',format:'save-file'}),{save:true,accept:[]})
+  assert.deepEqual(fileOptions({type:'string','x-ui':{widget:'save_file',accept:'xlsx, .csv'}}),{save:true,accept:['.xlsx','.csv']})
+  assert.equal(fileOptions({type:'string'}),undefined)
+  assert.equal(fileOptions({...read,'x-sensitive':true}),undefined)
+  assert.equal(fileOptions({...read,type:'integer'}),undefined)
+})
+test('手填文件路径及原始 JSON 均检查嵌套扩展名，保留路径原文',()=>{
+  const rule={type:'object',properties:{
+    paths:{type:'array',items:{type:'string',format:'file',accept:['.xlsx']}},
+    output:{type:'string',format:'save-file',accept:['.csv']}
+  }}
+  const value={paths:['C:\\用户\\日报 A.XLSX'],output:'/Users/工作/整理结果.csv'}
+  assert.deepEqual(validateInputs(rule,JSON.stringify(value)),value)
+  assert.throws(()=>validateInputs(rule,'{"paths":["foo.xlsx.exe"]}'),/paths\[0\].*xlsx/)
+  assert.throws(()=>validateInputs(rule,'{"output":"test.xls"}'),/output.*csv/)
+  assert.throws(()=>validateInputs(rule,'{"output":" "}'),/路径/)
+})
+test('只展示声明的输出文件，递归处理数组与对象并跳过敏感路径',()=>{
+  const file={type:'string',format:'file'}
+  const schema={type:'object',properties:{
+    reports:{type:'array',items:{type:'object',properties:{path:file}}},
+    message:{type:'string'},password:{...file,writeOnly:true}
+  }}
+  assert.deepEqual(outputFiles(schema,{reports:[{path:'a.xlsx'},{path:'b.csv'}],message:'c.xls',password:'private'}),[
+    {field:'reports[0].path',path:'a.xlsx'},{field:'reports[1].path',path:'b.csv'}
+  ])
 })

@@ -1,9 +1,11 @@
+import {fileOptions} from './inputModel.ts'
 import type {Binding,Property,Ref,Schema,Spec} from './model.ts'
 
 export type Card=Ref & {
   id:string;x:number;y:number;depends_on:string[];bindings:Record<string,Binding>;confirm_required?:boolean
 }
 type Field=Property & {
+  title?:string
   items?:Field;properties?:Record<string,Field>;required?:string[];additionalProperties?:boolean
   enum?:unknown[];minimum?:number;maximum?:number;minLength?:number;maxLength?:number
   'x-sensitive'?:boolean;'x-data-type'?:string;'x-sources'?:string[]
@@ -47,9 +49,14 @@ function ordered(kind:Layer,cards:Card[],parts:Spec[]){
   return {index,sorted,ends:sorted.filter(c=>!used.has(c.id))}
 }
 
-function accepts(source:Field|undefined,target:Field):boolean{
+export function accepts(source:Field|undefined,target:Field):boolean{
   if(!source)return false
   if(source.type!==target.type)return source.type==='integer'&&target.type==='number'
+  const from=fileOptions(source),to=fileOptions(target)
+  // A save destination must never silently reuse a preceding output file.
+  if(to?.save||from?.save)return !!to?.save&&!!from?.save
+  if(!!from!==!!to)return false
+  if(from?.accept.length&&to?.accept.length&&!from.accept.some(ext=>to.accept.includes(ext)))return false
   if(target.type==='array'&&target.items)return accepts(source.items,target.items)
   if(target.type==='object'){
     const src=source.properties??{},dest=target.properties??{}
@@ -61,7 +68,7 @@ function accepts(source:Field|undefined,target:Field):boolean{
 }
 
 function constant(value:unknown,p:Field):boolean{
-  if(sensitive(p)||p.enum&&!p.enum.some(x=>JSON.stringify(x)===JSON.stringify(value)))return false
+  if(fileOptions(p)||sensitive(p)||p.enum&&!p.enum.some(x=>JSON.stringify(x)===JSON.stringify(value)))return false
   switch(p.type){
     case 'null':return value===null
     case 'boolean':return typeof value==='boolean'
@@ -112,12 +119,14 @@ export function compileGraph(kind:Layer,cards:Card[],parts:Spec[]):Pick<Spec,'no
   function input(name:string,field:Field,required:boolean,id:string,manual:boolean):Binding{
     if(!fieldName.test(name))throw Error(id+' 的输入路径应为 /字段名，字段名使用 snake_case。')
     const previous=inputs.get(name)
-    if(previous&&!sameInput(previous.field,field)){
+    const separateDestination=!!previous&&!manual&&fileOptions(field)?.save
+    if(previous&&(!sameInput(previous.field,field)||separateDestination)){
       if(manual)throw Error('手动映射的输入 '+name+' 存在类型或约束冲突。')
       name=unique(id,name,inputs,reserved)
     }
     const prior=inputs.get(name)
-    inputs.set(name,{field:prior&&accepts(prior.field,field)?prior.field:field,required:required||!!prior?.required})
+    const exposed=separateDestination?{...field,title:id+' · '+(field.title||name)}:field
+    inputs.set(name,{field:prior&&accepts(prior.field,field)?prior.field:exposed,required:required||!!prior?.required})
     return {source:'input',path:'/'+name}
   }
   // Reserve explicit aliases before auto-wiring, irrespective of node order.

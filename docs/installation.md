@@ -18,7 +18,25 @@
 
 每台机器默认拥有独立的账号库和共享库。多台设备共用时，在客户端 `settings.env` 指定同一 `WF_URL` 和独立核对的 `WF_PUBLIC_KEY`。远端地址使用 HTTPS，配置后客户端不启动本机服务器，使用远端账号。工作区按服务器地址和用户 UUID 隔离，切换地址不会迁移历史内容。可通过 `WF_CONFIG` 指向受管配置文件。
 
-## 构建
+## 内网离线重打 Windows 包
+
+解压内网测试包后从 `WorkflowStudio` 目录执行。使用 CPython 3.13.13 和 Go 1.24 或更新版本即可，构建工具需自行从内网软件源安装。
+
+```powershell
+py -3.13 packaging/build.py windows --cache packages --prebuilt-ui
+```
+
+此选项读取 `packages/ui` 的已编译页面和许可信息，重新收录 Python、Electron 主进程和提示词源码。修改 React、样式或前端依赖后应重新编译页面，详见 [README](../README.md)。普通 Git 检出不含离线缓存。不要直接给已拼接的 EXE 追加数据，安装器根据文件尾部定位并校验载荷。
+
+如需从零准备 Excel 模板的离线依赖，可在有获准包源的环境执行以下命令，再将该目录带入构建环境。若使用 `--cache packages`，目标目录相应改为 `packages/excel-wheels`。
+
+```sh
+python3.13 -m pip download --only-binary=:all: --no-deps -d ../packages/excel-wheels openpyxl==3.1.5 et_xmlfile==2.0.0
+```
+
+目录存在时构建脚本会核对这两个文件的 SHA-256，缺失或不符会停止。目录不存在时可构建基础版，运行模板需单独配置业务包源。
+
+## 从源码准备构建环境
 
 使用 Apple 芯片 Mac、Homebrew CPython 3.13.13、Xcode 命令行工具、Node.js 和 Go 1.24 以上。请用干净虚拟环境构建，避免将开发工具打进客户端。运行临时目录独立于源码，最终文件位于项目的 `dist` 目录。
 

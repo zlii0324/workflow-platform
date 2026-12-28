@@ -1,10 +1,11 @@
 import {useEffect,useRef,useState,useImperativeHandle,type RefObject} from 'react'
-import {Play,Save,SquareTerminal,X} from 'lucide-react'
+import {FileSpreadsheet,Play,Save,SquareTerminal,X} from 'lucide-react'
 import {ref,kinds,nextPatch,pretty,parseObject,type Spec,type Kind,type Meta} from './model.ts'
 import {useSession} from './session.tsx'
 import {Composer} from './Composer.tsx'
 import {Run} from './Run.tsx'
 import {Canvas} from './Canvas.tsx'
+import {excelStep} from './excel.ts'
 
 const template='def execute(inputs: dict, context: dict) -> dict:\n    text = inputs["text"].strip()\n    return {"text": text}'
 const schema=(description:string)=>({type:'object',properties:{text:{type:'string',description}},required:['text'],additionalProperties:false})
@@ -55,6 +56,11 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
     timer.current=window.setTimeout(persist,1200)
   }
   useEffect(()=>()=>window.clearTimeout(timer.current),[])
+  function applyExcelTemplate(){
+    if(note&&!window.confirm('用 Excel 整理模板替换当前步骤草稿？已保存的版本不会改变。'))return
+    change({...initial({...excelStep,uuid:doc.uuid,version}),generated:false})
+    fail('')
+  }
   async function clear(){
     if(!window.confirm('丢弃当前草稿？已保存版本会保留。'))return
     setBusy(true);window.clearTimeout(timer.current)
@@ -116,6 +122,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
   return <section className={'editor studio '+(kind==='step'?'script-editor':'graph-editor')}>
     <header><h2>{base?'修订':'新建'}{kinds[kind]}</h2><code>v{version}</code>
       <small className="grow" role="status">{note}</small>
+      {!base&&kind==='step'&&<button disabled={busy} onClick={applyExcelTemplate} title="读取 .xlsx，整理首张表并另存为新文件"><FileSpreadsheet/>Excel 模板</button>}
       {!base&&!busy&&<Composer kind={kind} onApply={patch=>{change({...patch,generated:true});remount(n=>n+1)}}/>}
       <button disabled={busy} onClick={()=>save(true)}><Play/>调试</button>
       {note&&<button disabled={busy} onClick={clear}>丢弃草稿</button>}
@@ -151,6 +158,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
       </details>
       {kind==='step'?<>
         <div className="sheet"><h3><SquareTerminal/>Python 脚本</h3><textarea className="code dark" spellCheck={false} aria-label="代码" value={doc.code} onChange={e=>change({code:e.target.value})}/></div>
+        <p className="file-hint">文件路径使用 string 类型。选择已有文件或返回生成的文件用 <code>"format": "file"</code>，选择另存位置用 <code>"format": "save-file"</code>。</p>
         <div className="columns">
           <label className="sheet">输入 JSON Schema<textarea className="code" spellCheck={false} value={doc.input} onChange={e=>change({input:e.target.value})}/></label>
           <label className="sheet">输出 JSON Schema<textarea className="code" spellCheck={false} value={doc.output} onChange={e=>change({output:e.target.value})}/></label>

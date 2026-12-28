@@ -7,7 +7,7 @@ declare global {
   interface Window {workflow?:{onProgress?:(callback:(event:RunEvent)=>void)=>()=>void;request<T>(req:object):Promise<Reply<T>>}}
 }
 export type RunEvent={name:string;node_path:string[];status:string;duration_ms?:number;script_line?:number;error_code?:string;attempt?:number;inputs?:unknown;outputs?:unknown;execution_id?:string;at?:string}
-type Action='config'|'llmTest'|'history'|'admin'|'llmPreview'|'llmGenerate'|'llmValidate'|'control'|'list'|'get'|'save'|'seed'|'run'|'inspect'|'draftPut'|'draftGet'|'draftDelete'
+type Action='chooseFile'|'config'|'llmTest'|'history'|'admin'|'llmPreview'|'llmGenerate'|'llmValidate'|'control'|'list'|'get'|'save'|'seed'|'run'|'inspect'|'draftPut'|'draftGet'|'draftDelete'
   |'preflight'|'upload'|'library'|'download'|'access'|'recipients'|'share'|'delegate'
 type Session={
   user:User
