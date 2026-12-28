@@ -1,13 +1,15 @@
-import {useEffect,useRef,useState} from 'react'
-import {Save,SquareTerminal,X} from 'lucide-react'
+import {useEffect,useRef,useState,useImperativeHandle,type RefObject} from 'react'
+import {Play,Save,SquareTerminal,X} from 'lucide-react'
 import {ref,kinds,nextPatch,pretty,parseObject,type Spec,type Kind,type Meta} from './model.ts'
 import {useSession} from './session.tsx'
+import {Composer} from './Composer.tsx'
+import {Run} from './Run.tsx'
 import {Canvas} from './Canvas.tsx'
 
 const template='def execute(inputs: dict, context: dict) -> dict:\n    text = inputs["text"].strip()\n    return {"text": text}'
 const schema=(description:string)=>({type:'object',properties:{text:{type:'string',description}},required:['text'],additionalProperties:false})
 const abilities={file_read:'读取文件',file_write:'写入文件',file_delete:'删除文件',network:'网络',clipboard:'剪贴板',desktop_control:'桌面控制',subprocess:'子进程',database:'数据库'}
-type Props={kind:Kind;base?:Spec;library:Meta[];done:(m:Meta)=>void;cancel:()=>void}
+type Props={beforeLeave:RefObject<null|(()=>Promise<boolean>)>;kind:Kind;base?:Spec;library:Meta[];done:(m:Meta)=>void;cancel:()=>void}
 type Settings={platforms?:string[];category?:string;tags?:string[];idempotent?:boolean;max_retries?:number;retry_interval_seconds?:number}
 function initial(base?:Spec & Settings){
   return {uuid:base?.uuid??crypto.randomUUID(),name:base?.name??'',description:base?.description??'',scenes:base?.scenarios.join('\n')??'',
@@ -18,7 +20,7 @@ function initial(base?:Spec & Settings){
     deps:base?.dependencies?.map(d=>d.name+'=='+d.version).join('\n')??'',
     idempotent:base?.idempotent??false,retries:base?.max_retries??0,interval:base?.retry_interval_seconds??3}
 }
-type Draft=ReturnType<typeof initial> & {graph?:unknown}
+type Draft=ReturnType<typeof initial> & {graph?:unknown;generated?:boolean}
 type Stored={document:Draft;updated_at:string}
 function slot({kind,base}:Props){return {kind,base:base?ref(base):undefined}}
 export function Editor(props:Props){
@@ -34,6 +36,8 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
   const version=base?nextPatch(base,library):'1.0.0'
   const [doc,update]=useState<Draft>(()=>stored?.document??initial(base))
   const [error,fail]=useState(''),[busy,setBusy]=useState(false),[note,notify]=useState(stored?'已恢复本机草稿':'')
+  const [revision,remount]=useState(0)
+  const [test,setTest]=useState<Spec>()
   const canvas=useRef<{compile:()=>Promise<object>}>(null)
   const latest=useRef(doc), queue=useRef(Promise.resolve()), timer=useRef<number|undefined>(undefined)
   function persist(){
@@ -61,12 +65,20 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
       else cancel()
     }catch(e){fail(String(e));setBusy(false)}
   }
+  useImperativeHandle(props.beforeLeave,()=>async()=>{
+    if(busy||test)return false
+    if(!note||note==='已恢复本机草稿'||note==='草稿已保存到本机')return true
+    if(!window.confirm('离开编辑器前将自动保存本机草稿，确认切换？'))return false
+    setBusy(true)
+    try{await persist();return true}
+    catch(e){fail('草稿保存失败，已留在编辑页。'+String(e));setBusy(false);return false}
+  })
   async function exit(){
     setBusy(true)
     try{if(note)await persist();cancel()}
     catch(e){fail(String(e));setBusy(false)}
   }
-  async function save(){
+  async function save(debug=false){
     setBusy(true);fail('')
     try{
       if(!doc.name.trim()||!doc.description.trim()||!doc.scenes.trim())throw Error('请填写名称、功能描述与使用场景。')
@@ -88,7 +100,11 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
         scenarios:doc.scenes.split('\n').map(x=>x.trim()).filter(Boolean)}
       window.clearTimeout(timer.current)
       await queue.current.catch(()=>{})
-      const saved=await call<Meta>('save',{spec})
+      if(debug){
+        if(note)await persist()
+        setTest(spec as Spec);setBusy(false);return
+      }
+      const saved=await call<Meta>('save',{spec,generated:doc.generated===true})
       try{await call('draftDelete',slot(props))}catch{window.alert('版本已保存，草稿清理失败。')}
       done(saved)
     }catch(e){fail(String(e));setBusy(false)}
@@ -100,9 +116,11 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
   return <section className={'editor studio '+(kind==='step'?'script-editor':'graph-editor')}>
     <header><h2>{base?'修订':'新建'}{kinds[kind]}</h2><code>v{version}</code>
       <small className="grow" role="status">{note}</small>
+      {!base&&!busy&&<Composer kind={kind} onApply={patch=>{change({...patch,generated:true});remount(n=>n+1)}}/>}
+      <button disabled={busy} onClick={()=>save(true)}><Play/>调试</button>
       {note&&<button disabled={busy} onClick={clear}>丢弃草稿</button>}
       <button disabled={busy} onClick={exit}><X/>返回</button>
-      <button className="primary" disabled={busy} onClick={save}><Save/>{busy?'处理中…':'保存版本'}</button>
+      <button className="primary" disabled={busy} onClick={()=>save()}><Save/>{busy?'处理中…':'保存版本'}</button>
     </header>
     {error&&<div className="error" role="alert">{error}</div>}
     <div inert={busy}>
@@ -128,7 +146,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
             <label>重试间隔（秒）<input type="number" min={0} disabled={!doc.idempotent} value={doc.interval} onChange={e=>change({interval:Number(e.target.value)})}/></label>
           </div>
           <div className="options">能力声明{Object.entries(abilities).map(([id,name])=><label key={id}><input type="checkbox" checked={doc.abilities.includes(id)} onChange={()=>toggle('abilities',id)}/>{name}</label>)}</div>
-          <label>依赖包（每行一个，需已安装）<textarea rows={2} placeholder="包名==版本" value={doc.deps} onChange={e=>change({deps:e.target.value})}/></label>
+          <label>依赖包（每行一个，运行前从已配置的来源自动安装）<textarea rows={2} placeholder="包名==版本" value={doc.deps} onChange={e=>change({deps:e.target.value})}/></label>
         </>}
       </details>
       {kind==='step'?<>
@@ -137,7 +155,8 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
           <label className="sheet">输入 JSON Schema<textarea className="code" spellCheck={false} value={doc.input} onChange={e=>change({input:e.target.value})}/></label>
           <label className="sheet">输出 JSON Schema<textarea className="code" spellCheck={false} value={doc.output} onChange={e=>change({output:e.target.value})}/></label>
         </div>
-      </>:<Canvas ref={canvas} kind={kind} library={library} base={base} initialDraft={stored?.document.graph} onDraft={(graph:unknown)=>change({graph})}/>}
+      </>:<Canvas key={revision} ref={canvas} kind={kind} library={library} base={base} initialDraft={doc.graph} onDraft={(graph:unknown)=>change({graph})}/>}
     </div>
+    {test&&<Run draft spec={test} local close={()=>setTest(undefined)}/>}
   </section>
 }

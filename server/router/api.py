@@ -7,7 +7,7 @@ from flask import Blueprint, Response, current_app, g, jsonify, request
 from server.database.models import uid
 from server.repository.unit import Unit
 from server.service.distribution import permit, prepare, redeem
-from server.service import exchange
+from server.service import departments, exchange, prompts
 from server.service.platform import (
     Platform,
     allow,
@@ -94,12 +94,35 @@ def logout(p):
     return {"ok": True}
 
 
+@api.route("/api/departments", methods=["GET", "POST"])
+@auth
+def organization(p):
+    allow(p.admin)
+    if request.method == "POST":
+        return departments.save(p, data()), 201
+    return {"items": departments.list_departments(p.r)}
+
+
+@api.route("/api/departments/<department_id>", methods=["POST", "DELETE"])
+@auth
+def edit_department(p, department_id):
+    allow(p.admin)
+    if request.method == "DELETE":
+        departments.delete(p, department_id)
+        return {"ok": True}
+    return departments.save(p, data(), department_id)
+
+
 @api.route("/api/users", methods=["GET", "POST"])
 @auth
 def users(p):
     allow(p.admin)
     if request.method != "POST":
-        return {"items": [public(p.r, u) for u in p.r.find("user", deleted_at=None)]}
+        members = p.r.find("user", deleted_at=None)
+        if "department_id" in request.args:
+            ids = departments.department_ids(p.r, request.args["department_id"])
+            members = [u for u in members if u.department_id in ids]
+        return {"items": [public(p.r, u) for u in members]}
     u = create_user(p.r, data())
     p.r.audit(p.user, "create", "user", u.id)
     return public(p.r, u), 201
@@ -119,6 +142,25 @@ def edit_account(p, user_id):
 def reset_account_password(p, user_id):
     reset_password(p, user_id, data())
     return {"ok": True}
+
+
+@api.get("/api/prompts")
+@auth
+def generation_prompts(p):
+    return {"items": prompts.current(p)}
+
+
+@api.get("/api/prompts/<kind>/versions")
+@auth
+def generation_prompt_history(p, kind):
+    return {"items": prompts.history(p, kind)}
+
+
+@api.post("/api/prompts/<kind>")
+@auth
+def save_generation_prompt(p, kind):
+    allow(p.admin)
+    return prompts.save(p, kind, data())
 
 
 @api.get("/api/metrics")
@@ -189,7 +231,7 @@ def manage(p, vid, op):
         return permit(p, vid, app.signing_key)
     body = data()
     if op == "recipients":
-        return {"items": exchange.recipients(p, vid, body["query"])}
+        return exchange.recipients(p, vid, body["query"])
     if (op == "share" and "user_ids" in body) or (op == "delegate" and "paths" in body):
         return exchange.change_access(p, vid, op, body)
     p.manage(vid, op, body)

@@ -41,3 +41,7 @@ dialog.sharing-dialog{width:min(690px,94vw);min-width:0;max-height:92vh}
 .transfer-danger:hover{background:#fff3f1;border-color:#e89e94}
 .transfer-success{display:flex;gap:10px;padding:12px 14px;border-radius:9px;font-size:13px}
 .transfer-success svg{flex-shrink:0;width:20px}
+.department-filters{margin-bottom:10px}
+.department-filters select{min-width:0;flex:1 1 160px}
+.transfer-pages{font-size:12px;color:#637087;margin:12px 0}
+.transfer-pages button{font-size:12px;min-height:30px}

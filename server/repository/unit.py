@@ -1,6 +1,6 @@
 """Small ORM unit of work shared by API services. Caller owns transaction."""
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 
 from server.database.models import models, now, uid
 from server.repository.resources import Resources
@@ -52,6 +52,25 @@ class Unit:
             target_key=target,
             outcome="success",
             occurred_at=now(),
+        )
+
+    def find_recipients(self, owner_id, terms, query, scope, offset):
+        user = self.t["t_user"]
+        stmt = select(user).where(
+            user.id != owner_id, user.deleted_at.is_(None), user.is_active == 1
+        )
+        if scope is not None:
+            stmt = stmt.where(user.department_id.in_(scope))
+        if terms:
+            stmt = stmt.where(
+                or_(
+                    user.login_name.in_([v.lower() for v in terms]),
+                    user.employee_no.in_(terms),
+                    user.display_name == query,
+                )
+            )
+        return list(
+            self.s.scalars(stmt.order_by(user.login_name).offset(offset).limit(101))
         )
 
     def consume(self, ticket, stamp):

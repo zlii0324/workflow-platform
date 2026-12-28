@@ -4,6 +4,9 @@ import argparse
 import json
 import os
 import sys
+import threading
+from client.debug import Control, history
+from client.dependencies import available
 from pathlib import Path
 from uuid import UUID
 
@@ -38,6 +41,8 @@ class Local:
 
     def action(self, req, confirm=None):
         act = req["action"]
+        if act == "history":
+            return history(self.db.home / "logs", key(req))
         if act in ("draftGet", "draftPut", "draftDelete"):
             from client.drafts import draft
 
@@ -55,7 +60,8 @@ class Local:
             from client.exchange import dispatch
 
             return dispatch(self, req)
-        if act == "run" and req.get("connection"):
+        draft_run = act == "run" and "draft" in req
+        if act == "run" and not draft_run and req.get("connection"):
             with self.db.session() as s:
                 vid = Resources(s, self.db.root, False).version_id(*key(req))
                 origin = s.get(self.db.tables["t_local_origin"], vid)
@@ -65,7 +71,8 @@ class Local:
 
                 return dispatch(self, req, confirm)
         with self.db.session(
-            write=act not in ("get", "list", "export", "inspect")
+            write=act
+            not in ("get", "list", "export", "inspect", "llmCandidates", "validate")
         ) as s:
             repo = Resources(s, self.db.root, False)
             Origin = self.db.tables["t_local_origin"]
@@ -103,6 +110,45 @@ class Local:
                     if visible(r["id"])
                 ]
 
+            if act == "validate":
+                validate(req["spec"], resolve)
+                return {"valid": True}
+            if act == "llmCandidates":
+                ensure(req["kind"] in ("workflow", "step"), "候选类型无效")
+                platform = {"darwin": "macos", "win32": "windows"}.get(
+                    sys.platform, sys.platform
+                )
+                candidates = []
+                for row in catalog():
+                    if row["kind"] != req["kind"] or row["origin"] == "imported":
+                        continue
+                    try:
+                        spec = resolve(*key(row))
+                        children = [child for _, child in walk(spec, resolve)]
+                        for child in children:
+                            validate(child, resolve)
+                            ensure(
+                                not child.get("platforms")
+                                or platform in child["platforms"],
+                                "系统不兼容",
+                            )
+                        ensure(available(self.db.home, children), "依赖不可用")
+                    except (ValueError, KeyError, TypeError, OSError):
+                        continue
+                    fields = (
+                        "uuid",
+                        "version",
+                        "kind",
+                        "name",
+                        "description",
+                        "scenarios",
+                        "category",
+                        "tags",
+                        "input_schema",
+                        "output_schema",
+                    )
+                    candidates.append({k: spec[k] for k in fields if k in spec})
+                return candidates
             if act == "list":
                 return catalog()
             if act in ("save", "seed"):
@@ -152,19 +198,32 @@ class Local:
                     )
                 return {"items": list(items.values())}
             ensure(act in ("run", "export"), "无效操作")
-            root = repo.load(req["uuid"], req["version"])
+            if draft_run:
+                root = req["draft"]
+                ensure(key(root) == key(req), "调试版本不一致")
+                validate(root, resolve)
+            else:
+                root = repo.load(req["uuid"], req["version"])
             if act == "run" and req.get("remote"):
                 from client.sync import authorize
 
+                ensure(
+                    not draft_run and not req.get("debug", {}).get("mode"),
+                    "导入版本不支持跳过节点",
+                )
                 resolve = authorize(self, s, repo, root, req["remote"])
             frozen = {}
-            for _, obj in walk(resolve(*key(root)), resolve):
+            for path, obj in walk(root if draft_run else resolve(*key(root)), resolve):
+                if draft_run and path:
+                    ensure(key(root) != key(obj), "禁止草稿引用自身")
                 frozen[key(obj)] = obj
             if act == "export":
                 return list(frozen.values())
             ensure(req.get("confirmed") is True, "请审阅并确认执行本机脚本")
             consents = {}
             for obj in frozen.values():
+                if draft_run and obj is root:
+                    continue
                 vid = repo.version_id(*key(obj))
                 origin = s.get(Origin, vid)
                 reason = {"imported": "first_import", "generated": "generated"}.get(
@@ -186,6 +245,8 @@ class Local:
         # All dialogs and scripts run outside write transactions. Confirmation is per node occurrence.
         def prompt(obj, args):
             accepted = confirm is not None and confirm(obj) is True
+            if draft_run and key(obj) == key(root):
+                return accepted
             vid, sha, _ = consents[key(obj)]
             with self.db.session(write=True) as tx:
                 tx.add(
@@ -204,6 +265,8 @@ class Local:
             self.db.home,
             lambda u, v: frozen[(u, v)],
             confirm=prompt,
+            control=req.get("_control"),
+            debug=req.get("debug"),
             on_event=req.get("_on_event") if callable(req.get("_on_event")) else None,
         )
         return runner.run(root, req.get("inputs", {}))
@@ -215,7 +278,7 @@ def ipc_progress(data):
     sys.stdout.buffer.flush()
 
 
-def ipc_confirm(obj):
+def ipc_confirm(obj, control):
     event = {
         "event": "confirm",
         "uuid": obj["uuid"],
@@ -224,10 +287,20 @@ def ipc_confirm(obj):
     }
     sys.stdout.buffer.write((json.dumps(event, ensure_ascii=False) + "\n").encode())
     sys.stdout.buffer.flush()
-    try:
-        return json.loads(sys.stdin.buffer.readline()).get("accepted") is True
-    except (ValueError, AttributeError):
-        return False
+    return control.confirmations.get() is True
+
+
+def messages():
+    # A single reader handles both confirmation replies and debug commands. Raw
+    # reads avoid holding a Python BufferedReader lock at interpreter shutdown.
+    pending = bytearray()
+    while chunk := os.read(0, 65536):
+        pending.extend(chunk)
+        while (end := pending.find(b"\n")) >= 0:
+            yield bytes(pending[:end])
+            del pending[: end + 1]
+    if pending:
+        yield bytes(pending)
 
 
 def main():
@@ -236,6 +309,7 @@ def main():
     cmd = parser.parse_args().command
     try:
         app = Local(os.getenv("WF_CLIENT_HOME", str(Path.home() / ".workflow-local")))
+        handler = None
         if cmd == "demo":
             app.action({"action": "seed"})
             req = dict(
@@ -246,14 +320,19 @@ def main():
                 inputs={"text": "  hello    本地工作流  "},
             )
         elif cmd == "ipc":
-            req = json.loads(sys.stdin.buffer.readline())
+            stream = messages()
+            req = json.loads(next(stream))
             if req.get("action") == "run":
                 req["_on_event"] = ipc_progress
+                if req.get("interactive") is True:
+                    control = Control(paused=req.get("debug", {}).get("paused") is True)
+                    req["_control"] = control
+                    handler = lambda obj: ipc_confirm(obj, control)
+                    threading.Thread(
+                        target=control.listen, args=(stream,), daemon=True
+                    ).start()
         else:
             req = {"action": cmd}
-        handler = (
-            ipc_confirm if cmd == "ipc" and req.get("interactive") is True else None
-        )
         result = {"ok": True, "data": app.action(req, confirm=handler)}
     except Exception as exc:
         result = {"ok": False, "error": str(exc)[:500]}

@@ -162,6 +162,8 @@ def run_imported(conn, app, req, confirm, offline):
         offline=offline,
         confirm=confirm,
         on_event=req.get("_on_event"),
+        control=req.get("_control"),
+        debug=req.get("debug"),
     )
 
 
@@ -193,7 +195,8 @@ def dispatch(app, req, confirm=None):
     if action == "access":
         return conn.call(path + "access")
     if action == "recipients":
-        return conn.call(path + "recipients", {"query": req["query"]})["items"]
+        result = conn.call(path + "recipients", {"query": req["query"]})
+        return result if isinstance(req["query"], dict) else result["items"]
     ensure(action in ("share", "delegate"), "无效操作")
     field = "user_ids" if action == "share" else "paths"
     return conn.call(path + action, {field: req[field], "revoke": req["revoke"]})

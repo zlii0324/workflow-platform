@@ -4,6 +4,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from server.database.models import now, uid
 from server.schema.user import changes, password
+from server.service.departments import require_department
 from shared.protocol import digest, ensure, key, text, validate, walk
 
 
@@ -44,6 +45,8 @@ def create_user(r, data, admin=False):
     pwd = password(fields.pop("password", None))
     ensure("login" in fields and "display_name" in fields, "账号与姓名必填")
     fields = changes(fields)
+    if fields.get("department_id") is not None:
+        require_department(r, fields["department_id"], active=True)
     fields.setdefault("is_active", 1)
     user = r.add(
         "user",
@@ -89,6 +92,7 @@ def public(r, user):
         login=user.login_name,
         display_name=user.display_name,
         employee_no=user.employee_no,
+        department_id=user.department_id,
         is_active=bool(user.is_active),
         admin=can(r, user, "manage"),
     )
@@ -355,7 +359,10 @@ def managed_user(platform, user_id, *, own_password=False):
 
 def edit_user(platform, user_id, data):
     user = managed_user(platform, user_id)
-    for field, value in changes(data).items():
+    updates = changes(data)
+    if updates.get("department_id") not in (None, user.department_id):
+        require_department(platform.r, updates["department_id"], active=True)
+    for field, value in updates.items():
         setattr(user, field, value)
     user.updated_at = now()
     action = "update" if user.is_active else "disable"

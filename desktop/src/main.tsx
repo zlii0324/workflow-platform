@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {Play,Plus,Search,RefreshCw,Database,Code2,Braces,Workflow,Layers3,CircleAlert,Library,ArrowRight,PackagePlus,Pencil,LogOut,CircleUserRound,Cloud,CloudOff} from 'lucide-react'
+import {Play,Plus,Search,RefreshCw,Database,Code2,Braces,Workflow,Layers3,CircleAlert,Library,ArrowRight,PackagePlus,Pencil,LogOut,CircleUserRound,Cloud,CloudOff,Settings2} from 'lucide-react'
 import {kinds,key,ref,pretty,isLocal,type Kind,type Spec,type Meta,type Ref,type Schema} from './model.ts'
 import {Editor} from './Editor.tsx'
 import {Run} from './Run.tsx'
@@ -50,6 +50,17 @@ function Workspace(){
   const [search,query]=useState(''),[editor,edit]=useState<Kind|'revision'>(),[error,fail]=useState(''),[loading,busy]=useState(false)
   const [shared,goShared]=useState<string>()
   const seq=useRef(0)
+  const beforeLeave=useRef<null|(()=>Promise<boolean>)>(null)
+  const switching=useRef(false)
+  async function navigate(next:()=>void){
+    if(switching.current||running||leaving)return
+    switching.current=true
+    try{
+      if(editor && beforeLeave.current && !await beforeLeave.current())return
+      edit(undefined)
+      next()
+    }finally{switching.current=false}
+  }
   const visible=items.filter(it=>(filter==='all'||it.kind===filter)&&[it.name,it.description,it.category,...(it.tags??[])].join(' ').toLowerCase().includes(search.toLowerCase()))
   async function open(r:Ref){
     const token=++seq.current
@@ -75,10 +86,14 @@ function Workspace(){
   return <div className="app">
     <nav><div className="brand"><b><Workflow size={24}/></b>工作流平台</div>
       <small>本地工作区</small>
-      {(['all',...options] as const).map(k=>{const Glyph=icons[k];return <button disabled={!!editor||loading} className={shared===undefined&&filter===k?'active':''} key={k} onClick={()=>changeFilter(k)}><Glyph/><span className="grow">{k==='all'?'全部资源':kinds[k]+'库'}</span><small>{items.filter(i=>k==='all'||i.kind===k).length}</small></button>})}
+      {(['all',...options] as const).map(k=>{const Glyph=icons[k];return <button disabled={running||leaving} className={shared===undefined&&filter===k?'active':''} key={k} onClick={()=>navigate(()=>changeFilter(k))}><Glyph/><span className="grow">{k==='all'?'全部资源':kinds[k]+'库'}</span><small>{items.filter(i=>k==='all'||i.kind===k).length}</small></button>})}
       <small>服务器</small>
-      <button disabled={!!editor||loading} className={shared!==undefined?'active':''} onClick={()=>goShared('')}><Cloud/>共享库</button>
-      <div className="grow"/><div className="local">{user.offline?<><CloudOff/>离线 · 本机工作区</>:shared!==undefined?<><Cloud/>已连接服务器</>:<><Database/>本机保存 · 手动上传</>}</div>
+      <button disabled={running||leaving} className={shared!==undefined?'active':''} onClick={()=>navigate(()=>goShared(''))}><Cloud/>共享库</button>
+      {user.admin&&<button disabled={running||leaving||user.offline} onClick={()=>call('admin').catch(e=>window.alert(String(e)))}><Database/>管理后台</button>}
+      <div className="grow"/>
+      {user.admin&&<button title="在文件夹中显示配置文件，修改后重启生效" disabled={running||leaving||user.offline}
+        onClick={()=>call('config').catch(e=>window.alert(String(e)))}><Settings2/>本机配置</button>}
+      <div className="local">{user.offline?<><CloudOff/>离线 · 本机工作区</>:shared!==undefined?<><Cloud/>已连接服务器</>:<><Database/>本机保存 · 手动上传</>}</div>
       <div className="account">
         <CircleUserRound size={19}/>
         <div className="grow" title={user.display_name+' · '+user.login}>
@@ -86,10 +101,10 @@ function Workspace(){
           <small>{user.admin?'管理员':'用户'} · {user.login}</small>
         </div>
         <button title="退出登录" aria-label="退出登录" disabled={running||leaving}
-          onClick={()=>{if(!editor||window.confirm('未保存的修改将丢失，确认退出登录？'))logout()}}><LogOut/></button>
+          onClick={()=>navigate(logout)}><LogOut/></button>
       </div>
     </nav>
-    {editor?<Editor kind={editor==='revision'?'step':editor} base={editor==='revision'?item:undefined} library={items} done={async m=>{edit(undefined);menu('all');query('');await reload(m)}} cancel={()=>edit(undefined)}/>:shared!==undefined?
+    {editor?<Editor beforeLeave={beforeLeave} kind={editor==='revision'?item!.kind:editor} base={editor==='revision'?item:undefined} library={items} done={async m=>{edit(undefined);menu('all');query('');await reload(m)}} cancel={()=>edit(undefined)}/>:shared!==undefined?
       <SharedLibrary focusId={shared||undefined} onDownloaded={r=>{goShared(undefined);menu('all');query('');void reload(r)}}/>:<>
       <aside><header><h2 className="grow">{name}</h2><button disabled={loading} title="刷新" onClick={()=>reload()}><RefreshCw/></button></header>
         <div className="search"><Search size={15}/><input placeholder="搜索名称、分类、标签或描述" value={search} onChange={e=>query(e.target.value)}/></div>

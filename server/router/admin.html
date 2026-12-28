@@ -29,6 +29,18 @@ button.link.danger{color:#b22f36}
 :focus-visible{outline:3px solid #2197c268;outline-offset:2px}
 fieldset{padding:0;border:0;margin:0;min-width:0}
 label{display:block;font-weight:550}
+label select{display:block;margin-top:6px;width:100%;font-weight:400}
+#filters select,#shareDepartment{max-width:min(220px,100%)}
+.departmentChild{padding-left:24px;border-left:2px solid #cde2df;color:#315565}
+#filters{min-width:0}
+#departmentForm small{display:block}
+#promptText{display:block;width:100%;resize:vertical;min-height:180px;margin-top:8px;border:1px solid #cad5de;border-radius:8px;padding:12px;font:400 14px/1.7 system-ui;color:inherit}
+#promptForm{max-width:960px}
+#promptStatus{color:var(--accent);font-size:13px}
+#promptForm select{max-width:100%}
+#promptForm .error:empty{display:none}
+#departmentForm label input[type=checkbox]{margin-right:8px;accent-color:var(--accent)}
+#departmentSearch{display:flex;gap:8px;flex-wrap:wrap;max-width:100%}
 label input:not([type=checkbox]){display:block;margin-top:6px;width:100%;font-weight:400}
 .stack{display:grid;gap:17px}
 .row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
@@ -126,6 +138,8 @@ main{padding:18px 14px}
     <nav>
       <button id="resources" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>资源管理</button>
       <button id="users" aria-pressed="false"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 20v-1a7 5 0 0 1 14 0v1M16 4a4 4 0 0 1 0 8m2 3q4 1 4 5"/></svg>用户管理</button>
+      <button id="departments" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="6" rx="1"/><path d="M12 8v4M5 16v-4h14v4"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/></svg>部门管理</button>
+      <button id="prompts" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 4v-4a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2ZM7 9h10M7 13h6"/></svg>提示词管理</button>
     </nav>
     <div id="profile"><strong id="name"></strong><button id="logout">退出登录</button></div>
   </aside>
@@ -133,13 +147,43 @@ main{padding:18px 14px}
     <header class="row between"><div><h1>服务器概览</h1><small id="synced" aria-live="polite"></small></div><button id="refresh" class="row"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 7M20 5v6h-6"/></svg>刷新</button></header>
     <div id="metrics"></div>
     <p class="error" role="alert" id="loadError"></p>
-    <section class="panel">
+    <section id="promptPanel" class="panel toolbar" hidden>
+      <form id="promptForm">
+        <fieldset class="stack" id="promptFields">
+          <div class="row between">
+            <h2>提示词管理</h2>
+            <select id="promptKind" aria-label="生成任务"><option value="step">步骤生成</option><option value="workflow">流程编排</option><option value="assistant">助手编排</option></select>
+          </div>
+          <p class="muted">补充规则对全体用户生效。桌面端会在发送前展示这些内容，用户确认后模型服务也会收到。请勿填写业务数据、脚本、地址或密钥。</p>
+          <div class="row between">
+            <strong id="promptActive"></strong>
+            <select id="promptHistory" aria-label="查看历史版本"></select>
+          </div>
+          <label>补充提示词<textarea id="promptText" rows="8" maxlength="2000" placeholder="例如，优先选择标准库。使用场景中说明输入格式和可能的副作用。"></textarea></label>
+          <small>选择历史版本可查看旧内容，重新发布后生成新版本。清空并发布可恢复内置规则。平台的格式校验和权限检查始终保留。</small>
+          <p id="promptError" class="error" role="alert"></p>
+          <div class="row between">
+            <p id="promptStatus" role="status"></p>
+            <div class="row">
+              <button type="button" id="promptBuiltin">清空内容</button>
+              <button class="primary" id="publishPrompt">发布新版本</button>
+            </div>
+          </div>
+        </fieldset>
+      </form>
+    </section>
+    <section class="panel" id="catalogPanel">
       <div class="row between toolbar">
         <div><h2 id="title">资源管理</h2><p id="accountNotice" role="status"></p></div>
         <div class="row" id="filters">
           <input type="search" id="search" placeholder="搜索名称、描述或 UUID" aria-label="搜索">
           <select id="kind" aria-label="类型"><option value="">全部类型</option><option value="step">步骤</option><option value="workflow">流程</option><option value="assistant">助手</option></select>
           <select id="review" aria-label="审核状态"><option value="">全部审核状态</option><option value="pending">待审核</option><option value="approved">已通过</option><option value="rejected">已驳回</option></select>
+          <div id="departmentSearch" hidden>
+            <select id="primaryFilter" aria-label="筛选一级部门"></select>
+            <select id="secondaryFilter" aria-label="筛选二级部门" hidden></select>
+          </div>
+          <button id="addDepartment" hidden class="primary">＋ 新建部门</button>
           <select id="accountState" hidden aria-label="账号状态"><option value="">全部状态</option><option value="active">启用</option><option value="disabled">已停用</option></select>
           <button id="add" hidden class="primary">＋ 新建用户</button>
         </div>
@@ -149,6 +193,20 @@ main{padding:18px 14px}
     </section>
   </main>
 </div>
+<dialog id="departmentDialog" aria-labelledby="departmentTitle">
+  <header class="row between"><h2 id="departmentTitle">新建部门</h2><button aria-label="关闭" data-close>×</button></header>
+  <form id="departmentForm" autocomplete="off">
+    <fieldset class="stack">
+      <label>上级部门<select name="parent_id"></select></label>
+      <label>部门名称<input required name="name" maxlength="100" placeholder="如 质量管理部"></label>
+      <label>部门编码<input required name="code" maxlength="64" pattern="\S+" placeholder="如 QA，全平台唯一"></label>
+      <label><input type="checkbox" name="is_active" checked>启用部门</label>
+      <small>停用后不再用于新成员分配和共享筛选。现有账号和已经授予个人的权限会保留。</small>
+      <p class="error" role="alert"></p>
+      <button class="primary">保存部门</button>
+    </fieldset>
+  </form>
+</dialog>
 <dialog id="newUser" aria-labelledby="newTitle">
   <header class="row between"><h2 id="newTitle">新建用户</h2><button aria-label="关闭" data-close>×</button></header>
   <form id="create" autocomplete="off">
@@ -156,6 +214,7 @@ main{padding:18px 14px}
       <label>登录账号<input required name="login" maxlength="64" pattern="\S+" title="账号不能包含空白字符" placeholder="不能包含空格，字母将转为小写" autocapitalize="none"></label>
       <label>姓名<input required name="display_name" maxlength="100"></label>
       <label>工号（选填）<input name="employee_no" maxlength="64"></label>
+      <label>所属部门（选填）<select name="department_id"></select></label>
       <label>初始密码<input type="password" minlength="8" maxlength="128" placeholder="8–128 位" autocomplete="new-password" required name="password"></label>
       <small>创建后，用户即可用此账号和密码登录桌面客户端。</small>
       <p class="error" role="alert"></p>
@@ -170,6 +229,7 @@ main{padding:18px 14px}
       <label>登录账号<input required name="login" maxlength="64" pattern="\S+" title="账号不能包含空白字符" autocapitalize="none"></label>
       <label>姓名<input required name="display_name" maxlength="100"></label>
       <label>工号（选填）<input name="employee_no" maxlength="64"></label>
+      <label>所属部门（选填）<select name="department_id"></select></label>
       <small>保存修改后，用户需要重新登录。</small>
       <p class="error" role="alert"></p>
       <button class="primary">保存修改</button>
@@ -204,7 +264,7 @@ main{padding:18px 14px}
       </section>
       <section>
         <h3>共享授权</h3>
-        <div class="row"><select id="shareUser" aria-label="选择用户"></select><button data-action="grant">授权</button><button data-action="revoke">撤销授权</button></div>
+        <div class="row"><select id="shareDepartment" aria-label="按部门筛选共享对象"></select><select id="shareUser" aria-label="选择用户"></select><button data-action="grant">授权</button><button data-action="revoke">撤销授权</button></div>
         <small>授权和撤销适用于该资源的所有已审核通过版本。</small>
       </section>
       <section class="row between"><b>版本管理</b><button class="danger" data-action="disable">停用版本</button></section>
@@ -219,7 +279,7 @@ const kinds = {step:'步骤',workflow:'流程',assistant:'助手'};
 const states = {ready:'可用',disabled:'已停用',archived:'已归档',deprecated:'已弃用',
   approved:'已通过',pending:'待审核',unreviewed:'未提交',rejected:'已驳回',active:'启用'};
 const labels = {approve:'审核通过',reject:'驳回',grant:'授权',revoke:'撤销授权',disable:'停用版本'};
-let token = '', adminId = null, page = 'resources', resources = [], users = [], current = null;
+let token = '', adminId = null, page = 'resources', resources = [], users = [], departments = [], current = null;
 let generation = 0, refreshId = 0, metricId = 0, timer;
 function element(tag, value, css) {
   const n = document.createElement(tag);
@@ -235,10 +295,13 @@ function badge(key) {
 function signOut(message='') {
   token = ''; adminId=null; generation++; refreshId++; metricId++;
   clearInterval(timer);
+  promptId++; promptVersions=[]; $('promptForm').reset();
+  $('promptHistory').replaceChildren(); $('promptActive').textContent=$('promptError').textContent=$('promptStatus').textContent='';
   document.querySelectorAll('dialog[open]').forEach(d=>d.close());
   $('entry').reset(); $('entry').querySelector('.error').textContent=message;
   $('app').hidden=true; $('gate').hidden=false;
-  resources=[]; users=[]; current=null;
+  resources=[]; users=[]; departments=[]; current=null;
+  document.querySelectorAll('#departmentSearch select,#shareDepartment,select[name="department_id"],select[name="parent_id"]').forEach(el=>el.replaceChildren());
   for (const id of ['rows','name','metrics','synced','loadError','accountNotice','shareUser','description','identity','detailTitle','spec','code']) $(id).replaceChildren();
   $('entry').elements.login.focus();
 }
@@ -306,42 +369,157 @@ async function refresh(){
   $('refresh').disabled=true; $('loadError').textContent='';
   metrics();
   try{
-    const [r,u]=await Promise.all([api('resources'),api('users')]);
+    if(page==='prompts'){
+      if(canReplacePrompt()) await loadPrompt();
+      return;
+    }
+    const [r,u,d]=await Promise.all([api('resources'),api('users'),api('departments')]);
     if(id!==refreshId) return;
-    resources=r.items; users=u.items; render();
+    resources=r.items; users=u.items; departments=d.items; refreshFilters(); render();
   }catch(e){if(id===refreshId) $('loadError').textContent='列表刷新失败，'+e.message;}
   finally{if(id===refreshId) $('refresh').disabled=false;}
 }
 $('refresh').onclick=refresh;
-function selectPage(next){
-  page=next;
-  const userPage=page==='users';
-  $('resources').setAttribute('aria-pressed',!userPage);
-  $('users').setAttribute('aria-pressed',userPage);
-  $('title').textContent=$(page).textContent;
-  $('kind').hidden=$('review').hidden=userPage; $('add').hidden=$('accountState').hidden=!userPage;
-  $('accountNotice').textContent='';
-  $('search').placeholder=userPage?'搜索姓名、账号或工号':'搜索名称、描述或 UUID';
-  $('search').value=$('kind').value=$('review').value=$('accountState').value='';
-  render();
+const pages=['resources','users','departments','prompts'];
+let promptVersions=[],promptId=0,previousKind='step',previousIndex=0;
+const promptValue=()=>$('promptText').value.trim();
+const activeContent=()=>promptVersions[0]?.content||'';
+function canReplacePrompt(){
+  return promptValue()===(promptVersions[previousIndex]?.content||'') || confirm('放弃尚未发布的提示词修改？');
 }
-for(const key of ['resources','users']) $(key).onclick=()=>selectPage(key);
+function promptEdited(){
+  $('promptStatus').textContent=$('promptText').value.length+' / 2000';
+  $('publishPrompt').disabled=promptValue()===activeContent();
+}
+function displayPrompt(){
+  previousIndex=$('promptHistory').selectedIndex;
+  $('promptText').value=promptVersions[previousIndex]?.content||'';
+  $('promptError').textContent=''; promptEdited();
+}
+async function loadPrompt(notice=''){
+  const id=++promptId;
+  previousKind=$('promptKind').value;
+  $('promptFields').disabled=true; $('promptStatus').textContent='读取中…';
+  $('promptError').textContent='';
+  try{
+    const {items}=await api('prompts/'+previousKind+'/versions');
+    if(id!==promptId)return;
+    promptVersions=items;
+    $('promptActive').textContent=activeContent()?'当前生效版本 v'+items[0].version:'当前使用内置规则';
+    $('promptHistory').replaceChildren(...(items.length?items.map((p,i)=>
+      new Option('v'+p.version+' · '+new Date(p.created_at).toLocaleString('zh-CN')+(p.content?'':' · 内置规则'),String(i))
+    ):[new Option('暂无历史版本','')]));
+    $('promptHistory').disabled=!items.length;
+    $('promptText').disabled=$('promptBuiltin').disabled=false;
+    displayPrompt();
+    if(notice)$('promptStatus').textContent=notice;
+  }catch(e){
+    if(id!==promptId)return;
+    promptVersions=[]; $('promptHistory').replaceChildren();$('promptText').value='';
+    $('promptText').disabled=$('promptBuiltin').disabled=$('publishPrompt').disabled=true;
+    $('promptActive').textContent=$('promptStatus').textContent='';
+    $('promptError').textContent=e.message+'，请刷新后重试。';
+  }finally{if(id===promptId)$('promptFields').disabled=false;}
+}
+$('promptText').oninput=promptEdited;
+$('promptBuiltin').onclick=()=>{$('promptText').value='';promptEdited();};
+$('promptHistory').onchange=()=>{
+  if(canReplacePrompt())displayPrompt();
+  else $('promptHistory').selectedIndex=previousIndex;
+};
+$('promptKind').onchange=()=>{
+  if(canReplacePrompt())return loadPrompt();
+  $('promptKind').value=previousKind;
+};
+$('promptForm').onsubmit=async e=>{
+  e.preventDefault();
+  const content=promptValue();
+  if($('promptFields').disabled||content===activeContent())return;
+  const task=$('promptKind').selectedOptions[0].textContent;
+  if(!confirm('确认将「'+task+'」'+(content?'的新提示词发布给全部用户？':'恢复为内置规则？')))return;
+  const id=++promptId;
+  $('promptFields').disabled=true;$('promptError').textContent='';
+  try{
+    const result=await api('prompts/'+previousKind,{content});
+    if(id===promptId)await loadPrompt('已发布 v'+result.version);
+  }catch(err){if(id===promptId)$('promptError').textContent=err.message;}
+  finally{if(id===promptId)$('promptFields').disabled=false;}
+};
+const byId=id=>departments.find(d=>d.id===id);
+const roots=()=>departments.filter(d=>!d.parent_id);
+const children=id=>departments.filter(d=>d.parent_id===id);
+const orderedDepartments=()=>roots().flatMap(d=>[d,...children(d.id)]);
+const deptName=d=>d.name+(d.is_active?'':'（已停用）');
+function departmentLabel(id){
+  const d=byId(id);
+  if(!d)return '未分配';
+  return (d.parent_id?byId(d.parent_id).name+' / ':'')+deptName(d);
+}
+function departmentOptions(select,current,empty,enabledOnly=false){
+  select.replaceChildren(new Option(empty,''),...orderedDepartments()
+    .filter(d=>!enabledOnly||d.is_active||d.id===current)
+    .map(d=>new Option(departmentLabel(d),d.id)));
+  select.value=byId(current)?current:'';
+}
+function refreshFilters(){
+  const first=$('primaryFilter'),second=$('secondaryFilter'),primary=first.value,secondary=second.value;
+  first.replaceChildren(new Option('全部一级部门',''),new Option('未分配部门','unassigned'),
+    ...roots().map(d=>new Option(deptName(d),d.id)));
+  if([...first.options].some(o=>o.value===primary))first.value=primary;
+  const list=first.value?children(first.value):[];
+  second.replaceChildren(new Option('含全部下属部门',''),...list.map(d=>new Option(deptName(d),d.id)));
+  if(list.some(d=>d.id===secondary))second.value=secondary;
+  second.hidden=!list.length;
+}
+function matches(user,selected){
+  if(!selected)return true;
+  if(selected==='unassigned')return !user.department_id;
+  return user.department_id===selected||byId(user.department_id)?.parent_id===selected;
+}
+$('primaryFilter').onchange=()=>{refreshFilters();render();};
+$('secondaryFilter').onchange=render;
+function selectPage(next){
+  if(page==='prompts'&&token&&!canReplacePrompt())return;
+  page=next;
+  $('promptPanel').hidden=page!=='prompts';
+  $('catalogPanel').hidden=page==='prompts';
+  const userPage=page==='users';
+  for(const id of pages)$(id).setAttribute('aria-pressed',id===page);
+  if(page==='prompts'){loadPrompt();return;}
+  $('title').textContent=$(page).textContent;
+  $('kind').hidden=$('review').hidden=page!=='resources';
+  $('add').hidden=$('accountState').hidden=$('departmentSearch').hidden=!userPage;
+  $('addDepartment').hidden=page!=='departments';
+  $('accountNotice').textContent='';
+  $('search').placeholder=userPage?'搜索姓名、账号或工号':page==='departments'?'搜索部门名称或编码':'搜索名称、描述或 UUID';
+  $('search').value=$('kind').value=$('review').value=$('accountState').value=$('primaryFilter').value='';
+  refreshFilters();render();
+}
+for(const key of pages)$(key).onclick=()=>selectPage(key);
 for(const key of ['search','kind','review','accountState']) $(key).oninput=render;
 function render(){
+  if(page==='prompts')return;
   const query=$('search').value.trim().toLowerCase();
-  const userPage=page==='users';
-  const columns=userPage ? ['姓名','登录账号','工号','角色','状态','操作'] : ['资源名称','类型','版本','所有者','审核','状态','操作'];
+  const userPage=page==='users',deptPage=page==='departments';
+  const columns=deptPage?['部门名称','编码','层级','上级部门','直属成员','状态','操作']:
+    userPage?['姓名','登录账号','工号','所属部门','角色','状态','操作']:['资源名称','类型','版本','所有者','审核','状态','操作'];
   $('columns').replaceChildren(...columns.map(x=>element('th',x)));
   const rows=document.createDocumentFragment(), owners=new Map(users.map(u=>[u.id,u.display_name||u.login]));
-  for(const r of userPage?users:resources){
-    const fields=userPage?[r.display_name,r.login,r.employee_no]:[r.name,r.description,r.uuid];
+  for(const r of deptPage?orderedDepartments():userPage?users:resources){
+    const fields=deptPage?[r.name,r.code,byId(r.parent_id)?.name]:userPage?[r.display_name,r.login,r.employee_no]:[r.name,r.description,r.uuid];
     if(!fields.join(' ').toLowerCase().includes(query)) continue;
     const row=element('tr');
     function cell(...parts){const td=element('td');td.append(...parts);row.append(td);}
-    if(userPage){
+    if(deptPage){
+      cell(element('b',r.name,r.parent_id?'departmentChild':''));
+      cell(r.code);cell(r.parent_id?'二级':'一级');cell(byId(r.parent_id)?.name||'—');
+      cell(String(users.filter(u=>u.department_id===r.id).length));
+      cell(badge(r.is_active?'active':'disabled'));cell(departmentActions(r));
+    }else if(userPage){
+      if(!matches(r,$('secondaryFilter').value||$('primaryFilter').value))continue;
       const state=r.is_active?'active':'disabled';
       if($('accountState').value && $('accountState').value!==state) continue;
-      cell(element('b',r.display_name));cell(r.login);cell(r.employee_no||'—');
+      cell(element('b',r.display_name));cell(r.login);cell(r.employee_no||'—');cell(element('small',departmentLabel(r.department_id)));
       cell(r.admin?'管理员':'用户');cell(badge(state));cell(userActions(r));
     }else{
       const review=r.review||'pending';
@@ -354,18 +532,68 @@ function render(){
     rows.append(row);
   }
   const n=rows.childElementCount;
-  $('count').textContent='共 '+n+(userPage?' 位用户':' 个资源版本');
+  $('count').textContent='共 '+n+(deptPage?' 个部门':userPage?' 位用户':' 个资源版本');
   if(!n){
-    const row=element('tr'),td=element('td','暂无符合条件的'+(userPage?'用户':'资源'),'empty');
+    const row=element('tr'),td=element('td','暂无符合条件的'+(deptPage?'部门':userPage?'用户':'资源'),'empty');
     td.colSpan=columns.length;row.append(td);rows.append(row);
   }
   $('rows').replaceChildren(rows);
 }
+function departmentActions(dept){
+  const actions=element('fieldset','','userActions');
+  function link(label,handler,danger=false){
+    const button=element('button',label,danger?'link danger':'link');
+    button.onclick=handler;
+    actions.append(button);
+  }
+  const path='departments/'+encodeURIComponent(dept.id);
+  async function change(remove){
+    const title=remove?'删除':dept.is_active?'停用':'启用';
+    const note=remove?'请确认已移走全部成员和下属部门。':'现有账号及已授予个人的权限会保留。';
+    if(!confirm('确认'+title+'部门「'+dept.name+'」？\n'+note))return;
+    actions.disabled=true;
+    $('accountNotice').textContent='';
+    try{
+      if(remove)await api(path,undefined,'DELETE');
+      else await api(path,{is_active:!dept.is_active});
+      await accountChanged('已'+title+'部门 '+dept.name);
+    }catch(e){$('loadError').textContent=e.message;}
+    finally{actions.disabled=false;}
+  }
+  link('编辑',()=>openDepartment(dept));
+  if(!dept.parent_id&&dept.is_active)link('添加二级部门',()=>openDepartment(null,dept.id));
+  link(dept.is_active?'停用':'启用',()=>change(false));
+  link('删除',()=>change(true),true);
+  return actions;
+}
+function openDepartment(dept,parentId){
+  const form=$('departmentForm'),fields=form.elements;
+  form.reset();form.querySelector('.error').textContent='';
+  $('departmentTitle').textContent=dept?'编辑部门':parentId?'新建二级部门':'新建部门';
+  const parent=dept?.parent_id||parentId||'';
+  fields.parent_id.replaceChildren(new Option('无上级，设为一级部门',''),
+    ...roots().filter(d=>d.id!==dept?.id&&(d.is_active||d.id===parent)).map(d=>new Option(deptName(d),d.id)));
+  fields.parent_id.value=parent;
+  fields.parent_id.disabled=!!dept&&children(dept.id).length>0;
+  fields.namedItem('name').value=dept?.name||'';
+  fields.code.value=dept?.code||'';
+  fields.is_active.checked=dept?.is_active??true;
+  formSubmit('departmentForm',async data=>{
+    const body={code:data.code.trim(),name:data.name.trim(),parent_id:data.parent_id||null,is_active:data.is_active==='on'};
+    const result=await api('departments'+(dept?'/'+encodeURIComponent(dept.id):''),body);
+    $('departmentDialog').close();
+    $('search').value='';
+    await accountChanged((dept?'已更新部门 ':'已创建部门 ')+result.name);
+  });
+  $('departmentDialog').showModal();
+}
+$('addDepartment').onclick=()=>openDepartment(null);
+$('departmentDialog').onclose=()=>{ $('departmentForm').reset(); $('departmentForm').onsubmit=null; };
 function userPath(user){
   return 'users/'+encodeURIComponent(user.id);
 }
 async function accountChanged(message){
-  if(page==='users') $('accountNotice').textContent=message;
+  if(page==='users'||page==='departments') $('accountNotice').textContent=message;
   await refresh();
 }
 function userActions(user){
@@ -402,17 +630,18 @@ function userActions(user){
 function profileFields(data){
   const login=data.login.trim(),display_name=data.display_name.trim();
   if(!login || !display_name) throw Error('请填写账号和姓名');
-  return {login,display_name,employee_no:data.employee_no.trim()||null};
+  return {login,display_name,employee_no:data.employee_no.trim()||null,department_id:data.department_id||null};
 }
 $('add').onclick=()=>{
   $('create').reset();$('create').querySelector('.error').textContent='';
+  departmentOptions($('create').elements.department_id,'','暂不分配',true);
   $('newUser').showModal();
 };
 $('newUser').onclose=()=>$('create').reset();
 formSubmit('create',async data=>{
   const user=await api('users',{...profileFields(data),password:data.password});
   $('newUser').close();
-  $('search').value=$('accountState').value='';
+  $('search').value=$('accountState').value=$('primaryFilter').value='';
   await accountChanged('已创建账号 '+user.login+'，可登录桌面客户端');
 });
 function editUser(user){
@@ -422,6 +651,7 @@ function editUser(user){
   form.elements.login.value=user.login;
   form.elements.display_name.value=user.display_name;
   form.elements.employee_no.value=user.employee_no||'';
+  departmentOptions(form.elements.department_id,user.department_id,'暂不分配',true);
   formSubmit('edit',async data=>{
     const updated=await api(userPath(user),profileFields(data));
     $('editUser').close();
@@ -470,14 +700,19 @@ async function openDetail(resource){
     $('reviewActions').hidden=resource.review!=='pending'||resource.status!=='ready';
     const list=users.filter(u=>u.id!==resource.owner);
     const select=$('shareUser');
-    select.replaceChildren(new Option('选择用户',''),...list.map(u=>
-      new Option((u.display_name||u.login)+' · '+u.login+(u.is_active?'':'（已停用）'),u.id)));
+    departmentOptions($('shareDepartment'),'','全部部门');
+    $('shareDepartment').onchange=()=>{
+      const filtered=list.filter(u=>matches(u,$('shareDepartment').value));
+      select.replaceChildren(new Option('选择用户',''),...filtered.map(u=>
+        new Option((u.display_name||u.login)+' · '+u.login+(u.is_active?'':'（已停用）'),u.id)));
+      select.onchange();
+    };
     select.onchange=()=>{
       const target=list.find(u=>u.id===select.value);
       document.querySelector('[data-action="grant"]').disabled=resource.review!=='approved'||!target?.is_active;
       document.querySelector('[data-action="revoke"]').disabled=!target;
     };
-    select.onchange();
+    $('shareDepartment').onchange();
     $('inspectError').textContent=''; $('viewer').hidden=false;
     $('actions').disabled=resource.status!=='ready';
   }catch(e){if(current===resource) $('inspectError').textContent=e.message;}

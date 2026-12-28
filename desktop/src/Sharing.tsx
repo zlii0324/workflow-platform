@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState,type FormEvent,type ReactNode} from 'react'
+import {useEffect,useRef,useState,type ReactNode} from 'react'
 import {CheckCircle2,CloudDownload,CloudUpload,Code2,Layers3,RefreshCw,Search,Share2,Workflow,X} from 'lucide-react'
 import {key,kinds,pretty,ref,type Kind,type Meta,type Ref,type Schema,type Spec} from './model.ts'
 import {useSession} from './session.tsx'
@@ -13,9 +13,11 @@ type RemoteItem=Meta & {
   id:string;review:string;owned:boolean;owner_name:string;downloaded:boolean;high_risk?:boolean
   category?:string;tags?:string[];scenarios?:string[];input_schema?:Schema;output_schema?:Schema
 }
-type Person={id:string;login:string;display_name:string;employee_no:string|null}
+type Department={id:string;name:string;parent_id:string|null}
+type Person={id:string;login:string;display_name:string;employee_no:string|null;department_id?:string}
+type Matches={items:Person[];has_more:boolean}
 type Path={path:string;name:string;version:string;owned:boolean;granted:boolean;status:string;review:string}
-type Access={recipients:Person[];paths:Path[]}
+type Access={recipients:Person[];paths:Path[];departments?:Department[]}
 const badges={missing:'需要上传',reuse:'复用已有版本',conflict:'内容冲突',forbidden:'无权分发'}
 const reviews:Record<string,string>={pending:'待审核',approved:'已通过',rejected:'已驳回',restricted:'不可见'}
 const icons={step:Code2,workflow:Workflow,assistant:Layers3}
@@ -125,15 +127,22 @@ function UploadDialog({spec,close,onShared}:UploadProps & {close:()=>void}){
   </Dialog>
 }
 
-function personLabel(p:Person){
-  return [p.display_name,p.login,p.employee_no].filter(Boolean).join(' · ')
-}
 type Change={kind:'share'|'delegate';revoke:boolean;ids:string[];labels:string[]}
 function AccessDialog({item,close}:{item:RemoteItem;close:()=>void}){
   const {call}=useSession()
   const [access,setAccess]=useState<Access>(),[busy,setBusy]=useState(true)
   const [error,fail]=useState(''),[info,inform]=useState('')
   const [query,search]=useState(''),[people,setPeople]=useState<Person[]>()
+  const [primary,setPrimary]=useState(''),[secondary,setSecondary]=useState('')
+  const [offset,setOffset]=useState(0),[more,setMore]=useState(false)
+  const departments=access?.departments??[]
+  const children=departments.filter(d=>d.parent_id===primary)
+  const personLabel=(p:Person)=>{
+    const dept=departments.find(d=>d.id===p.department_id)
+    const top=departments.find(d=>d.id===dept?.parent_id)
+    const path=[top?.name,dept?.name].filter(Boolean).join(' / ')
+    return [p.display_name,p.login,p.employee_no,path].filter(Boolean).join(' · ')
+  }
   const [chosen,choose]=useState<string[]>([]),[paths,select]=useState<string[]>([])
   const [change,confirm]=useState<Change>()
   const [tab,selectTab]=useState(item.owned?'people':'paths')
@@ -146,12 +155,20 @@ function AccessDialog({item,close}:{item:RemoteItem;close:()=>void}){
     finally{setBusy(false)}
   }
   useEffect(()=>{void load()},[])
-  async function find(e:FormEvent){
-    e.preventDefault()
-    if(busy||!query.trim())return
-    begin();choose([]);setPeople(undefined)
-    try{setPeople(await call<Person[]>('recipients',{id:item.id,query:query.trim()}))}
-    catch(e){fail(message(e))}
+  function clearResults(){
+    setPeople(undefined);choose([]);setOffset(0);setMore(false);inform('');fail('')
+  }
+  async function find(offset=0){
+    if(busy||!query.trim()&&!primary)return
+    clearResults();begin()
+    try{
+      if(primary){
+        const result=await call<Matches>('recipients',{id:item.id,query:{
+          department_id:secondary||primary,search:query.trim(),offset
+        }})
+        setPeople(result.items);setMore(result.has_more);setOffset(offset)
+      }else setPeople(await call<Person[]>('recipients',{id:item.id,query:query.trim()}))
+    }catch(e){fail(message(e))}
     finally{setBusy(false)}
   }
   function askUsers(selected:Person[],revoke=false){
@@ -171,7 +188,7 @@ function AccessDialog({item,close}:{item:RemoteItem;close:()=>void}){
       const args=kind==='share'?{user_ids:ids}:{paths:ids}
       setAccess(await call<Access>(kind,{id:item.id,revoke,...args}))
       inform((revoke?'已撤销':'已授权')+' '+ids.length+(kind==='share'?' 位用户':' 条依赖路径'))
-      confirm(undefined);choose([]);select([]);setPeople(undefined);search('')
+      confirm(undefined);choose([]);select([]);setPeople(undefined);search('');setPrimary('');setSecondary('')
     }catch(e){fail(message(e))}
     finally{setBusy(false)}
   }
@@ -179,7 +196,7 @@ function AccessDialog({item,close}:{item:RemoteItem;close:()=>void}){
   const options=people?.filter(p=>!known.has(p.id))??[]
   const selected=options.filter(p=>chosen.includes(p.id))
   const selectedPaths=access?.paths.filter(p=>p.owned&&paths.includes(p.path))??[]
-  const peopleNote='人员授权适用于该资源所有通过审核的版本。撤销会阻止后续获取，已下载的文件无法远程收回。'
+  const peopleNote='授权仅授予所选人员，适用于该资源所有通过审核的版本。部门人员变动不会自动修改授权。撤销后无法再次获取，已下载的文件会保留。'
   const pathNote='依赖授权仅允许在当前版本的指定路径中调用，不授予单独浏览或再次共享的权限。'
   return <Dialog title={change?(change.revoke?'确认撤销授权':'确认授权'):'管理共享'} busy={busy} close={close}>
     <h3>{item.name} <code>v{item.version}</code></h3>
@@ -195,12 +212,31 @@ function AccessDialog({item,close}:{item:RemoteItem;close:()=>void}){
       {tab==='people'&&item.owned?<div>
         <p>{peopleNote}</p>
         {!ready?<div className="notice">仅可从已通过审核、可用的版本新增共享对象。</div>:
-          <form className="transfer-row" onSubmit={find}>
-            <input className="grow" type="search" aria-label="查找用户" maxLength={4000} disabled={busy} value={query}
-              placeholder="姓名、账号或工号，多个工号用逗号或空格分隔"
-              onChange={e=>{search(e.target.value);setPeople(undefined);choose([])}}/>
-            <button disabled={busy||!query.trim()}><Search/>查找</button>
+          <form onSubmit={e=>{e.preventDefault();void find()}}>
+            {departments.length>0&&<div className="transfer-row department-filters">
+              <select aria-label="一级部门" value={primary} disabled={busy}
+                onChange={e=>{setPrimary(e.target.value);setSecondary('');clearResults()}}>
+                <option value="">全部一级部门</option>
+                {departments.filter(d=>!d.parent_id).map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
+              </select>
+              <select aria-label="二级部门" value={secondary} disabled={busy||!children.length}
+                onChange={e=>{setSecondary(e.target.value);clearResults()}}>
+                <option value="">{primary?'含全部下属部门':'请先选择一级部门'}</option>
+                {children.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
+              </select>
+            </div>}
+            <div className="transfer-row">
+              <input className="grow" type="search" aria-label="查找用户" maxLength={4000} disabled={busy} value={query}
+                placeholder={primary?'可选填姓名、账号或工号，留空列出部门成员':'姓名、账号或工号，多个工号用逗号或空格分隔'}
+                onChange={e=>{search(e.target.value);clearResults()}}/>
+              <button disabled={busy||!query.trim()&&!primary}><Search/>查找</button>
+            </div>
           </form>}
+        {people&&(offset>0||more)&&<div className="transfer-row transfer-pages">
+          <span className="grow">第 {offset/100+1} 页 · 每页最多 100 人，翻页会清空勾选</span>
+          <button disabled={busy||!offset} onClick={()=>void find(offset-100)}>上一页</button>
+          <button disabled={busy||!more} onClick={()=>void find(offset+100)}>下一页</button>
+        </div>}
         {people&&(people.length?<div className="transfer-matches">
           <div className="transfer-items">{people.map(p=><label className="transfer-row transfer-item" key={p.id}>
             <input type="checkbox" disabled={busy||known.has(p.id)} checked={known.has(p.id)||chosen.includes(p.id)}
@@ -209,11 +245,11 @@ function AccessDialog({item,close}:{item:RemoteItem;close:()=>void}){
           </label>)}</div>
           <div className="transfer-row">
             <button disabled={busy||!options.length} onClick={()=>choose(chosen.length===options.length?[]:options.map(p=>p.id))}>
-              {options.length&&chosen.length===options.length?'取消全选':'全选匹配用户'}</button>
+              {options.length&&chosen.length===options.length?'取消全选':'全选本页用户'}</button>
             <span className="grow"/>
             <button className="primary" disabled={busy||!selected.length} onClick={()=>askUsers(selected)}>共享给 {selected.length} 人</button>
           </div>
-        </div>:<p>没有匹配的用户，请检查账号或工号。</p>)}
+        </div>:<p>没有匹配的用户，请检查部门、账号或工号。</p>)}
         <h4>已共享给</h4>
         {!access.recipients.length?<p>尚未共享给其他用户。</p>:
           <div className="transfer-items">{access.recipients.map(p=><div className="transfer-row transfer-item" key={p.id}>

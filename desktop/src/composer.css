@@ -1,0 +1,29 @@
+.composer-trigger{color:var(--accent);background:#f5f6ff;border-color:#d1d6f6}
+dialog.composer-dialog{width:min(720px,94vw);max-height:91vh;min-width:0;overflow-wrap:anywhere}
+.composer-dialog header{margin-bottom:8px}
+.composer-dialog h2{display:flex;align-items:center;gap:9px}
+.composer-dialog h2 svg{width:21px;color:var(--accent)}
+.composer-dialog .composer-target{font-size:12px;margin-bottom:12px}
+.composer-fields{min-width:0;padding:0;border:none;margin:0}
+.composer-dialog p{margin:8px 0}
+.composer-dialog textarea{resize:vertical}
+.composer-dialog .code{width:100%;min-height:128px;margin-bottom:4px}
+.composer-phase{border-top:1px solid #e0e5ee;padding-top:14px;margin-top:14px}
+.composer-dialog label{margin:12px 0 0}
+.composer-dialog details{margin:14px 0}
+.composer-dialog summary{font-size:13px;color:var(--accent);cursor:pointer}
+.composer-dialog pre{max-height:235px;overflow:auto}
+.composer-dialog .error{margin:14px 0 0}
+.composer-dialog footer{margin-top:12px}
+.composer-dialog .composer-check{display:flex;align-items:flex-start;gap:9px;font-weight:500;line-height:1.5}
+.composer-check input{width:16px;height:16px;flex:none;margin:2px 0;accent-color:var(--accent)}
+.composer-candidates{display:flex;gap:8px 14px;max-height:132px;overflow:auto;flex-wrap:wrap;font-size:13px}
+.composer-candidates span{padding:5px 0}
+.composer-candidates code{margin-right:6px}
+.composer-history{max-height:150px;overflow:auto;font-size:13px}
+.composer-history p{padding:8px 12px;background:#eff2ff;border-radius:8px;color:#3946a4;white-space:pre-wrap}
+.composer-plan{line-height:1.9;padding-left:22px;font-size:13px}
+.composer-probe{display:flex;align-items:center;gap:12px;border-radius:9px;background:#f4f6fa;padding:10px 13px}
+.composer-probe p{margin:0;font-size:12px}
+.composer-probe .probe-success{color:#14705a}
+.composer-probe .probe-failed{color:#a43420}

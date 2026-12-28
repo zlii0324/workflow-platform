@@ -1,29 +1,88 @@
-const {app, BrowserWindow, ipcMain, dialog, session} = require('electron')
+const {app, BrowserWindow, ipcMain, dialog, session, shell} = require('electron')
 const path = require('node:path')
 const {pathToFileURL} = require('node:url')
-const {execFile} = require('node:child_process')
+const {execFile,spawn} = require('node:child_process')
 const {createInterface} = require('node:readline')
 const entry = path.join(__dirname, 'dist', 'index.html')
 const {createWorkspace} = require('./workspace.cjs')
-const {readFileSync,existsSync} = require('node:fs')
+const {readFileSync,existsSync,mkdirSync,copyFileSync,constants} = require('node:fs')
 const {parseEnv} = require('node:util')
-const root = path.resolve(__dirname,'..')
-function settings() {
-  const envPath = path.join(root,'.env')
-  const config = existsSync(envPath) ? parseEnv(readFileSync(envPath,'utf8')) : {}
-  return {
-    url:process.env.WF_URL || config.WF_URL || 'http://127.0.0.1:'+(process.env.WF_PORT || config.WF_PORT || '8001'),
-    publicKey:process.env.WF_PUBLIC_KEY || config.WF_PUBLIC_KEY
-  }
+const packaged=app.isPackaged
+const root = packaged?path.join(process.resourcesPath,'backend'):path.resolve(__dirname,'..')
+const data=path.join((process.platform==='win32'&&process.env.LOCALAPPDATA)||app.getPath('appData'),'WorkflowStudio')
+const envPath=process.env.WF_CONFIG || (packaged?path.join(data,'settings.env'):path.join(root,'.env'))
+if(packaged&&!process.env.WF_CONFIG){
+  mkdirSync(data,{recursive:true,mode:0o700})
+  try{copyFileSync(path.join(__dirname,'settings.example.env'),envPath,constants.COPYFILE_EXCL)}
+  catch(error){if(error.code!=='EEXIST')throw error}
 }
-const {url,publicKey} = settings()
-const home = path.resolve(root,process.env.WF_CLIENT_HOME || path.join(app.getPath('home'),'.workflow-local'))
-let win, workspace
+const config={...(existsSync(envPath)?parseEnv(readFileSync(envPath,'utf8')):{}),...process.env}
+if(packaged&&!config.WF_WHEELHOUSE){
+  config.WF_WHEELHOUSE=path.join(data,'wheelhouse')
+  mkdirSync(config.WF_WHEELHOUSE,{recursive:true,mode:0o700})
+}
+const python=packaged?path.join(process.resourcesPath,'runtime',process.platform==='win32'?'python.exe':'bin/python3.13'):(config.WF_PYTHON||'python3.13')
+const flags=['-E','-s','-B','-X','utf8','-m']
+const home=path.resolve(root,config.WF_CLIENT_HOME || (packaged?path.join(data,'client'):path.join(app.getPath('home'),'.workflow-local')))
+let win,workspace,runPipe,server,setup
+function connect(url,publicKey) {
+  workspace=createWorkspace({url,publicKey,home,send,confirmRun,llmEnv:config,
+    openAdmin:url=>shell.openExternal(url),
+    revealConfig:()=>shell.showItemInFolder(envPath),
+    control(command){
+      if(!runPipe?.writable)return false
+      runPipe.write(JSON.stringify({control:command})+'\n')
+      return true
+    }})
+}
+async function startService(){
+  if(!packaged||config.WF_URL){
+    connect(config.WF_URL||'http://127.0.0.1:'+(config.WF_PORT||'8001'),config.WF_PUBLIC_KEY)
+    return
+  }
+  const env={...process.env,PYTHON_DOTENV_DISABLED:'1',WF_ENV:'dev',WF_HOST:'127.0.0.1',
+    WF_LOCAL_PORT:config.WF_LOCAL_PORT||'18765',WF_SERVER_HOME:path.join(data,'server'),WF_ADMIN:'admin'}
+  for(const k of ['WF_LLM_API_KEY','WF_SECRET','WF_ADMIN_PASSWORD'])delete env[k]
+  server=spawn(python,[...flags,'server.standalone'],{cwd:root,windowsHide:true,env,stdio:['pipe','pipe','ignore']})
+  server.stdin.on('error',()=>{})
+  const lines=createInterface({input:server.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]()
+  let quitting=false
+  app.once('before-quit',()=>{quitting=true;server.stdin.end()})
+  const stopped=()=>{
+    if(quitting)return
+    quitting=true
+    dialog.showErrorBox('本机服务无法运行','请检查安装完整性、本地数据目录权限及端口 '+env.WF_LOCAL_PORT+' 是否已占用。')
+    app.exit(1)
+  }
+  server.once('error',stopped)
+  server.once('exit',stopped)
+  async function next(){
+    const {value}=await lines.next()
+    if(!value)throw Error('本机服务启动失败')
+    const event=JSON.parse(value)
+    if(event.setup){
+      let pending=false
+      setup=async req=>{
+        if(req.action==='session')return {ok:true,data:{setup:true}}
+        if(pending||req.action!=='setup'||typeof req.password!=='string'||!req.password.trim()||req.password.length<8||req.password.length>128)
+          return {ok:false,error:'请设置 8–128 位管理员密码。'}
+        pending=true
+        server.stdin.write(JSON.stringify({password:req.password})+'\n')
+        await next()
+        setup=null
+        return workspace.request({action:'login',login:'admin',password:req.password})
+      }
+    }else if(event.ready){
+      connect('http://127.0.0.1:'+event.port,event.publicKey)
+    }else throw Error('本机服务响应错误')
+  }
+  await next()
+}
 
 async function confirmRun(req) {
   const {response}=await dialog.showMessageBox(win,{
     type:'warning',title:'本机执行确认',message:'确认运行此版本及其引用的所有步骤？',
-    detail:'资源 '+String(req.uuid)+'  v'+String(req.version)+'\n脚本以当前用户权限操作本机，可能访问文件、网络和桌面。仅在审阅并信任代码后继续。',
+    detail:(req.draft?'未发布的本机草稿 · ':'资源 ')+String(req.uuid)+'  v'+String(req.version)+'\n脚本以当前用户权限操作本机，可能访问文件、网络和桌面。仅在审阅并信任代码后继续。',
     buttons:['取消','信任并运行'],cancelId:0,defaultId:0,noLink:true
   })
   return response===1
@@ -44,7 +103,10 @@ function send(req,dir) {
     const env = {...process.env, WF_CLIENT_HOME:dir, PYTHONUTF8:'1'}
     delete env.WF_ADMIN_PASSWORD
     delete env.WF_SECRET
-    const child=execFile(process.env.WF_PYTHON || 'python3.13', ['-m','client.cli','ipc'], {
+    delete env.WF_LLM_API_KEY
+    for(const k of ['WF_WHEELHOUSE','WF_PACKAGE_INDEX','WF_PACKAGE_LOCK','WF_DEPENDENCY_TIMEOUT'])
+      if(config[k])env[k]=config[k]
+    const child=execFile(python,[...flags,'client.cli','ipc'], {
       cwd:root, windowsHide:true,
       env,encoding:'utf8',maxBuffer:128*1024*1024
     }, (err,stdout,stderr)=>{
@@ -53,6 +115,10 @@ function send(req,dir) {
         '本地服务无响应。请检查 Python 路径、依赖及客户端配置。'+(stderr?.trim().split('\n').pop()||'').slice(0,300)})
     })
     child.stdin.on('error',()=>{})
+    if(req.interactive){
+      runPipe=child.stdin
+      child.once('close',()=>{if(runPipe===child.stdin)runPipe=null})
+    }
     const lines=createInterface({input:child.stdout,crlfDelay:Infinity})
     async function receive(){
       try{
@@ -88,26 +154,29 @@ function send(req,dir) {
 }
 
 function createWindow() {
-  workspace = createWorkspace({url,publicKey,home,send,confirmRun})
+
   win = new BrowserWindow({width:1280,height:850,minWidth:940,minHeight:670,
     backgroundColor:'#f7f8fb',autoHideMenuBar:true,
     webPreferences:{contextIsolation:true,sandbox:true,nodeIntegration:false,webSecurity:true,preload:path.join(__dirname,'preload.cjs')}})
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-navigate',e=>e.preventDefault())
-  win.on('close',e=>{if(workspace.isRunning())e.preventDefault()})
-  win.on('closed',()=>{void workspace.logout()})
+  win.on('close',e=>{if(workspace?.isRunning())e.preventDefault()})
+  win.on('closed',()=>{void workspace?.logout()})
   win.loadFile(entry)
 }
 
-app.whenReady().then(()=>{
+if(packaged&&!app.requestSingleInstanceLock())app.quit()
+else app.whenReady().then(async()=>{
+  app.on('second-instance',()=>{if(win&&!win.isDestroyed()){win.show();win.focus()}})
+  await startService()
   session.defaultSession.setPermissionRequestHandler((_contents,_permission,done)=>done(false))
   ipcMain.handle('wf:local',async(e,req)=>{
     if(!win || win.isDestroyed() || e.sender!==win.webContents || !e.senderFrame ||
       e.senderFrame!==win.webContents.mainFrame || e.senderFrame.url!==pathToFileURL(entry).href)
       throw Error('拒绝请求')
-    return workspace.request(req)
+    return setup?setup(req):workspace.request(req)
   })
   createWindow()
   app.on('activate',()=>{if(BrowserWindow.getAllWindows().length===0)createWindow()})
-})
+}).catch(e=>{dialog.showErrorBox('无法启动工作流平台',e.message);app.quit()})
 app.on('window-all-closed',()=>{if(process.platform!=='darwin')app.quit()})

@@ -3,8 +3,7 @@
 import re
 from uuid import UUID
 
-from sqlalchemy import or_, select
-
+from server.service.departments import department_ids, list_departments
 from server.service.platform import allow, can
 from shared.protocol import digest, ensure, key, text, walk
 
@@ -116,6 +115,7 @@ def recipient(user):
         login=user.login_name,
         display_name=user.display_name,
         employee_no=user.employee_no,
+        **({"department_id": user.department_id} if user.department_id else {}),
     )
 
 
@@ -126,26 +126,22 @@ def recipients(p, vid, query):
         p.owner(v) and v.status == "ready" and p.approved(v),
         "仅已审核版本的所有者可以查询共享对象",
     )
-    ensure(text(query) and len(query) <= 4000, "请填写账号、姓名或工号")
-    terms = set(re.split(r"[\s,，;；]+", query.strip())) - {""}
-    ensure(1 <= len(terms) <= 100, "每次查询最多 100 个账号或工号")
-    user = p.r.t["t_user"]
-    stmt = (
-        select(user)
-        .where(
-            user.id != p.user.id,
-            user.deleted_at.is_(None),
-            user.is_active == 1,
-            or_(
-                user.login_name.in_([t.lower() for t in terms]),
-                user.employee_no.in_(terms),
-                user.display_name == query.strip(),
-            ),
-        )
-        .order_by(user.login_name)
-        .limit(100)
+    scope = None
+    offset = 0
+    if isinstance(query, dict):
+        ensure(set(query) <= {"department_id", "offset", "search"}, "部门筛选条件无效")
+        scope = department_ids(p.r, query.get("department_id"), active=True)
+        offset = query.get("offset", 0)
+        ensure(type(offset) is int and 0 <= offset <= 2**31 - 1, "分页位置无效")
+        query = query.get("search", "")
+    ensure(
+        isinstance(query, str) and len(query) <= 4000, "请输入有效的账号、姓名或工号"
     )
-    return [recipient(u) for u in p.r.s.scalars(stmt)]
+    terms = set(re.split(r"[\s,，;；]+", query.strip())) - {""}
+    ensure(terms or (scope and not query.strip()), "请输入账号、姓名或工号，或选择部门")
+    ensure(len(terms) <= 100, "每次查询最多 100 个账号或工号")
+    users = p.r.find_recipients(p.user.id, terms, query.strip(), scope, offset)
+    return dict(items=[recipient(u) for u in users[:100]], has_more=len(users) > 100)
 
 
 def access(p, vid):
@@ -189,7 +185,10 @@ def access(p, vid):
                 ),
             )
         )
-    return dict(recipients=recipients, paths=paths)
+    response = dict(recipients=recipients, paths=paths)
+    if p.owner(root) and root.status == "ready" and p.approved(root):
+        response["departments"] = list_departments(p.r, active=True)
+    return response
 
 
 def change_access(p, vid, op, body):

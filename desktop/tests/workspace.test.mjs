@@ -138,3 +138,21 @@ test('远端操作只使用主进程提供的身份与地址，不能附带任�
   await request({action:'draftPut',kind:'step',document:{name:'abc'}})
   assert.equal(sent[1].req.connection,undefined)
 })
+
+test('调试只允许控制当前会话中已启动的脚本，不能伪造步骤确认',async()=>{
+  const active=Promise.withResolvers(), done=Promise.withResolvers(), commands=[]
+  const {request}=setup({control:name=>{commands.push(name);return true},
+    send:async req=>{active.resolve(req);return done.promise}})
+  await request(login)
+  assert.equal((await request({action:'control',command:'step'})).ok,false)
+  const pending=request({action:'run',uuid:'test',version:'1.0.0',debug:{paused:true}})
+  assert.deepEqual((await active.promise).debug,{paused:true})
+  assert.equal((await request({action:'control',command:'accepted'})).ok,false)
+  for(const command of ['step','resume','pause','cancel']){
+    assert.equal((await request({action:'control',command,accepted:true})).ok,true)
+  }
+  assert.deepEqual(commands,['step','resume','pause','cancel'])
+  done.resolve({ok:false,error:'USER_CANCELLED'})
+  await pending
+  assert.equal((await request({action:'control',command:'resume'})).ok,false)
+})

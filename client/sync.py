@@ -261,6 +261,8 @@ class Remote:
         offline=False,
         confirm=None,
         on_event=None,
+        control=None,
+        debug=None,
     ):
         ensure(confirmed, "需审阅并确认")
         proof = None
@@ -279,6 +281,8 @@ class Remote:
                 confirmed=True,
                 remote=(self, proof),
                 _on_event=on_event,
+                _control=control,
+                debug=debug or {},
             ),
             confirm=confirm,
         )

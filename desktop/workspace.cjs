@@ -1,7 +1,7 @@
 // Only the Electron main process holds the bearer token and chooses the local directory.
 const path = require('node:path')
 const {createHash} = require('node:crypto')
-const localActions = new Set(['list','get','seed','save','run','inspect','draftGet','draftPut','draftDelete'])
+const localActions = new Set(['history','list','get','seed','save','run','inspect','draftGet','draftPut','draftDelete'])
 const remoteFields = new Map([
   ['preflight',['uuid','version']], ['upload',['uuid','version','selected']],
   ['library',[]], ['download',['id']], ['access',['id']], ['recipients',['id','query']],
@@ -22,7 +22,7 @@ function serverURL(value) {
   return url.href.replace(/\/+$/, '')
 }
 
-function createWorkspace({url,publicKey,home,send,confirmRun,fetchImpl=fetch}) {
+function createWorkspace({url,publicKey,home,send,confirmRun,control,llmEnv,openAdmin,revealConfig,fetchImpl=fetch}) {
   let base
   try { base = serverURL(url) } catch { /* Report configuration errors on login. */ }
   let current = null, signingIn = false, running = false
@@ -90,6 +90,9 @@ function createWorkspace({url,publicKey,home,send,confirmRun,fetchImpl=fetch}) {
   }
 
   async function request(req) {
+    if (req?.action==='control' && running && current && ['pause','resume','step','cancel'].includes(req.command)) {
+      return control?.(req.command) ? success(null) : busy()
+    }
     if (signingIn || running) return busy()
     const action = req?.action
     if (action==='login') return login(req)
@@ -103,7 +106,8 @@ function createWorkspace({url,publicKey,home,send,confirmRun,fetchImpl=fetch}) {
       if (current!==session) return denied()
       return check.code==='UNAVAILABLE' ? success({...session.user,offline:true}) : check
     }
-    if (!fields && !localActions.has(action)) return {ok:false,error:'拒绝请求'}
+    const llm = ['llmPreview','llmGenerate','llmValidate','llmTest'].includes(action)
+    if (!llm && action!=='config' && action!=='admin' && !fields && !localActions.has(action)) return {ok:false,error:'拒绝请求'}
     const isRun = action==='run'
     if (isRun) running = true
     try {
@@ -115,6 +119,32 @@ function createWorkspace({url,publicKey,home,send,confirmRun,fetchImpl=fetch}) {
       const offline = check.code==='UNAVAILABLE'
       if (!check.ok && !offline) return check
       if (fields && offline) return {ok:false,error:'服务连接中断，暂时无法访问共享库。'}
+      if(action==='admin'||action==='config'){
+        if(!check.data?.admin)return {ok:false,error:'请使用在线管理员账号。'}
+        if(action==='config'){
+          if(!revealConfig)return {ok:false,error:'没有配置文件。'}
+          revealConfig()
+          return success(null)
+        }
+        if(!openAdmin)return {ok:false,error:'无法打开管理后台。'}
+        await openAdmin(base+'/')
+        return success(null)
+      }
+      if(llm){
+        try{
+          const data=await require('./llm.cjs').compose(req,async payload=>{
+            const r=await send(payload,session.dir)
+            if(!r.ok)throw Error(r.error)
+            return r.data
+          },()=>current===session&&session.expires>Date.now(),llmEnv,async()=>{
+            if(offline)return []
+            const r=await api('prompts',session.token)
+            if(!r.ok)throw Error('无法读取管理员提示词。')
+            return (await r.json()).items
+          })
+          return current===session?success(data):denied()
+        }catch(e){return {ok:false,error:e.message}}
+      }
       const payload = {action}
       if (fields || isRun) {
         payload.connection = {url:base,token:session.token,account:session.user.uuid,public_key:session.publicKey,offline}
@@ -124,9 +154,11 @@ function createWorkspace({url,publicKey,home,send,confirmRun,fetchImpl=fetch}) {
         Object.assign(payload,{kind:req.kind,base:req.base})
         if(action==='draftPut') payload.document=req.document
       }
-      if (isRun || action==='get' || action==='inspect') Object.assign(payload,{uuid:req.uuid,version:req.version})
+      if (isRun || action==='history' || action==='get' || action==='inspect') Object.assign(payload,{uuid:req.uuid,version:req.version})
       if (isRun) Object.assign(payload,{inputs:req.inputs,confirmed:true,interactive:true})
-      if (action==='save') payload.spec = req.spec
+      if (isRun && req.debug) payload.debug=req.debug
+      if (isRun && req.draft) payload.draft=req.draft
+      if (action==='save') Object.assign(payload,{spec:req.spec,generated:req.generated===true})
       const result = await send(payload,session.dir)
       return current===session ? result : denied()
     } finally { if (isRun) running = false }

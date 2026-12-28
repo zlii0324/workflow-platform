@@ -9,8 +9,14 @@ def password(value):
 
 
 def changes(data):
-    if not data or set(data) - {"login", "display_name", "is_active", "employee_no"}:
-        raise ValueError("仅支持修改账号、姓名、工号或启用状态")
+    if not data or set(data) - {
+        "login",
+        "display_name",
+        "is_active",
+        "employee_no",
+        "department_id",
+    }:
+        raise ValueError("仅支持修改账号、姓名、工号、部门或启用状态")
     fields = {}
     if "login" in data:
         name = data["login"]
@@ -33,6 +39,10 @@ def changes(data):
         number = (number or "").strip()
         ensure(len(number) <= 64, "工号最多 64 位")
         fields["employee_no"] = number or None
+    if "department_id" in data:
+        department = data["department_id"]
+        ensure(department is None or text(department), "部门标识无效")
+        fields["department_id"] = department
     if "is_active" in data:
         ensure(type(data["is_active"]) is bool, "启用状态须为布尔值")
         fields["is_active"] = int(data["is_active"])
