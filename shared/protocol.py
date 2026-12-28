@@ -1,0 +1,286 @@
+"""Version-locked graph & schema checks. Neither imports nor executes user code."""
+
+import ast
+import hashlib
+import json
+import re
+from uuid import UUID
+
+from jsonschema import Draft202012Validator as Validator
+from jsonschema import SchemaError
+
+
+def ensure(flag, msg):
+    if not flag:
+        raise ValueError(msg)
+
+
+def text(v):
+    return isinstance(v, str) and bool(v.strip())
+
+
+def canonical(value):
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+        ensure_ascii=False,
+    ).encode()
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def key(spec):
+    return (spec["uuid"], spec["version"])
+
+
+def path_key(node):
+    return node.replace("~", "~0").replace("/", "~1")
+
+
+def schema_check(field, depth=0):
+    ensure(depth < 16 and type(field) == dict, "参数结构错误或嵌套过深")
+    ty = field.get("type")
+    ensure(
+        ty in ("string", "integer", "number", "boolean", "array", "object", "null"),
+        "参数类型不支持",
+    )
+    if depth:
+        ensure(text(field.get("description")), "每个字段均需参数说明")
+    if ty == "object":
+        props = field.get("properties", {})
+        ensure(set(field.get("required", [])) <= props.keys(), "必填字段不存在")
+        for name, item in props.items():
+            ensure(re.fullmatch("[a-z_][a-z0-9_]*", name), "参数名需为英文 snake_case")
+            schema_check(item, depth + 1)
+    if ty == "array" and field.get("items"):
+        schema_check({"description": "item", **field["items"]}, depth + 1)
+    if "default" in field:
+        ensure(
+            not field.get("x-sensitive")
+            and Validator(field).is_valid(field["default"]),
+            "默认值不合法或包含敏感默认值",
+        )
+
+
+def safe_schema(schema):
+    def walk(obj):
+        if type(obj) == list:
+            for a in obj:
+                walk(a)
+        if type(obj) == dict:
+            for k, v in obj.items():
+                ensure(not k.startswith("$") or k == "$schema", "禁止外部 Schema 引用")
+                walk(v)
+
+    walk(schema)
+    try:
+        Validator.check_schema(schema)
+    except SchemaError as e:
+        raise ValueError("Schema 格式不符合规范") from e
+    ensure(
+        isinstance(schema, dict) and schema.get("type") == "object",
+        "根类型必须为 object",
+    )
+    schema_check(schema)
+    ensure(
+        schema.get("properties") or text(schema.get("description")),
+        "空对象请说明无输入或无输出的原因",
+    )
+
+
+def validate(spec, resolve):
+    ensure(type(spec) == dict, "缺少定义")
+    ensure(str(UUID(str(spec["uuid"]))) == spec["uuid"], "UUID 不合法")
+    ensure(
+        re.fullmatch(
+            r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", spec["version"]
+        ),
+        "版本号格式应为 1.0.0",
+    )
+    kind = spec["kind"]
+    ensure(kind in ["step", "workflow", "assistant"], "层级无效")
+    ensure(text(spec.get("name")) and text(spec.get("description")), "名称和描述必填")
+    ensure(
+        spec["description"].strip() != spec["name"].strip(), "描述不能仅重复资源名称"
+    )
+    ensure(
+        not {
+            "status",
+            "origin",
+            "owner",
+            "owner_id",
+            "password",
+            "api_key",
+            "token",
+            "source_path",
+        }
+        & spec.keys(),
+        "禁止客户端提交授权、凭据、状态或本机路径字段",
+    )
+    ensure(
+        type(spec.get("scenarios")) == list
+        and spec["scenarios"]
+        and all(map(text, spec["scenarios"])),
+        "至少一个使用场景",
+    )
+    for n in ("input_schema", "output_schema"):
+        safe_schema(spec[n])
+    if kind == "step":
+        ensure(
+            not spec.get("nodes") and text(spec.get("code")),
+            "步骤须包含代码，不能有子节点",
+        )
+        ensure(len(spec["code"].encode()) <= 5 * 1024**2, "脚本超过 5 MB")
+        ensure(
+            type(spec.get("timeout_seconds", 60)) == int
+            and 0 < spec.get("timeout_seconds", 60) <= 3600,
+            "超时范围 1–3600 秒",
+        )
+        ensure(type(spec.get("confirm_required", False)) == bool, "确认标记无效")
+        ensure(isinstance(spec.get("dependencies", []), list), "依赖声明必须为数组")
+        for dependency in spec.get("dependencies", []):
+            ensure(
+                isinstance(dependency, dict) and set(dependency) == {"name", "version"},
+                "依赖需要名称和准确版本",
+            )
+            ensure(
+                re.fullmatch(
+                    r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", dependency["name"]
+                ),
+                "依赖名称无效",
+            )
+            ensure(
+                re.fullmatch(r"[0-9][A-Za-z0-9._+!-]*", dependency["version"]),
+                "请指定精确依赖版本",
+            )
+        ensure(type(spec.get("idempotent", False)) == bool, "幂等标记无效")
+        ensure(
+            type(spec.get("max_retries", 0)) == int and spec.get("max_retries", 0) >= 0,
+            "重试次数无效",
+        )
+        ensure(
+            spec.get("idempotent") or not spec.get("max_retries"), "非幂等步骤禁止重试"
+        )
+        try:
+            tree = ast.parse(spec["code"])
+        except (SyntaxError, RecursionError) as e:
+            raise ValueError(f"Python 语法错误，行 {getattr(e, 'lineno', '?')}") from e
+        funcs = []
+        for item in tree.body:
+            if isinstance(item, ast.FunctionDef):
+                if item.name == "execute":
+                    funcs.append(item)
+            elif not (
+                isinstance(item, (ast.Import, ast.ImportFrom, ast.ClassDef))
+                or (
+                    isinstance(item, ast.Expr)
+                    and isinstance(item.value, ast.Constant)
+                    and type(item.value.value) == str
+                )
+            ):
+                if isinstance(item, (ast.Assign, ast.AnnAssign)):
+                    try:
+                        ast.literal_eval(item.value)
+                        continue
+                    except (TypeError, ValueError):
+                        pass
+                raise ValueError("业务逻辑必须放在函数内")
+        ensure(len(funcs) == 1, "必须有唯一 execute(inputs, context) 入口")
+        args = funcs[0].args
+        ensure(
+            [a.arg for a in args.args] == ["inputs", "context"]
+            and not (args.kwonlyargs or args.vararg or args.kwarg or args.posonlyargs),
+            "入口参数应为 inputs, context",
+        )
+        return
+    ensure("code" not in spec, "组合资源禁止存放代码")
+    nodes = spec["nodes"]
+    ensure(
+        type(nodes) == list and 1 <= len(nodes) <= (30 if kind == "assistant" else 100),
+        "节点数量不合法",
+    )
+    prior = {}
+
+    def binding(b, goal, can_use):
+        src = b["source"]
+        if src == "constant":
+            ensure(
+                not goal.get("x-sensitive") and Validator(goal).is_valid(b["value"]),
+                "固定值类型错误或敏感值",
+            )
+            return
+        if src == "input":
+            schema = spec["input_schema"]
+        elif src == "node":
+            ensure(b["node"] in can_use, "来源节点必须是前驱")
+            schema = prior[b["node"]]["output_schema"]
+        else:
+            raise ValueError("当前版本仅支持 input / node / constant")
+        ensure(b["path"].startswith("/"), "映射路径应以 / 开头")
+        for part in b["path"][1:].split("/"):
+            schema = schema.get("properties", {}).get(part)
+            ensure(schema is not None, "来源字段不存在")
+        ensure(
+            schema["type"] == goal["type"]
+            or (schema["type"], goal["type"]) == ("integer", "number"),
+            "参数类型不兼容",
+        )
+
+    def connect(bindings, schema, can_use):
+        props = schema.get("properties", {})
+        for param in schema.get("required", []):
+            ensure(
+                param in bindings
+                or ("default" in props[param] and schema is not spec["output_schema"]),
+                f"缺少映射 {param}",
+            )
+        for k, b in bindings.items():
+            ensure(k in props, f"未声明目标参数 {k}")
+            binding(b, props[k], can_use)
+
+    for node in nodes:
+        ensure(type(node.get("confirm_required", False)) == bool, "节点确认标记无效")
+        ensure(
+            node.get("join_policy", "all_success") == "all_success"
+            and node.get("failure_policy", "stop") == "stop",
+            "当前仅支持全部成功后继续，失败停止",
+        )
+        nid = node["id"]
+        ensure(
+            text(nid) and nid != "@output" and nid not in prior, "节点标识重复或无效"
+        )
+        child = resolve(*key(node))
+        ensure(
+            child["kind"] == ("step" if kind == "workflow" else "workflow"),
+            "资源层级不匹配",
+        )
+        deps = node.get("depends_on", [])
+        ensure(
+            isinstance(deps, list)
+            and len(set(deps)) == len(deps)
+            and set(deps) <= prior.keys(),
+            "依赖必须按拓扑序定义",
+        )
+        connect(
+            node.get("bindings", {}),
+            child["input_schema"],
+            prior if kind == "workflow" else set(deps),
+        )
+        prior[nid] = child
+    connect(spec.get("outputs", {}), spec["output_schema"], prior)
+
+
+def walk(root, resolve):
+    """Yield each use (not just each unique resource) in post-order."""
+
+    def visit(obj, path):
+        ensure(path.count("/") <= 2, "非法图深度")
+        for node in obj.get("nodes", []):
+            yield from visit(resolve(*key(node)), path + "/" + path_key(node["id"]))
+        yield path, obj
+
+    yield from visit(root, "")

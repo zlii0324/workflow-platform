@@ -1,0 +1,50 @@
+# 数据、协议与服务接口
+
+## 存储分工
+
+- `server/router` 分派 HTTP 请求并管理会话，`server/service` 实现授权与分发，`server/repository` 通过 SQLAlchemy ORM 写入资源、关系和业务记录。`server/schema` 包含账号变更检查。`shared/protocol.py` 在两端校验资源定义。
+- `server/database/models.py` 通过对应端的迁移 SQL 初始化 SQLite，再映射 ORM。默认启用外键、WAL 和事务。建库不使用 ORM create_all。两端数据库独立，主键无须跨库一致。跨端按 UUID、版本和内容摘要比对。
+- `client.db` 和 `server.db` 存元数据、引用和映射。步骤脚本位于各自工作目录的 `steps/<本地版本主键>/main.py`。同目录的 `manifest.json` 保存可还原的资源定义，排除 Python 代码。流程和助手仅保存版本引用、编排及参数定义。写入时先生成完整临时目录，再原子重命名并提交索引。事务失败时清理未提交目录。异常断电可能留下孤立文件。
+- 客户端另有 `owner.uuid`、`proofs`、`temp` 和 `logs`。日志按执行 ID 记录节点路径、状态、耗时和错误码，不记录原始业务参数。备份应在应用停止后保存整个工作目录。服务端备份还须包括独立的签名密钥。
+- `docs/database` 中的 HTML 描述完整规划。部分表仅完成建表和 ORM 映射，当前界面能力以根目录说明为准。两份空库使用普通回滚日志便于只读查看，业务程序打开实际工作库时启用 WAL。
+- 升级脚本用于对应 v1.1 表结构。已用旧版空库比对升级后字段、外键与索引。只应在完成备份的副本上先验证。历史脚本清单、来源、摘要和授权需要单独核验与补录。应用不会自动迁移旧库。
+
+## 资源格式
+
+可运行的声明在 [shared/demo.py](../shared/demo.py)。传输层使用扁平对象，名称以代码为准。
+
+| 字段 | 语义 |
+|---|---|
+| uuid / version / kind | 固定 UUID、三段版本号和 step、workflow 或 assistant |
+| name / description / scenarios | 名称、区别于名称的任务说明和至少一条使用场景 |
+| input_schema / output_schema | 根类型 object，字段需带类型和说明。空对象须说明原因。限制外部引用 |
+| code | 仅步骤可包含此字段。入口为 execute(inputs, context)，返回 JSON 对象 |
+| dependencies / capabilities / confirm_required | 精确包名与版本、声明的系统能力、是否在执行该实例前确认 |
+| nodes | 引用目标 uuid 和 version，实例 id、前驱 depends_on、入参 bindings |
+| outputs | 组合资源对外输出。支持 input、node、constant 来源。节点来源通过节点 ID 和字段路径定位 |
+
+流程按节点数组顺序执行。助手根据前驱关系并行调度，最多 5 个工作线程。只有全部必需前驱完成后才启动后续流程。桌面操作互斥锁仅在同一个宿主进程内有效。脚本默认超时 60 秒，最多 3600 秒，默认不重试。当前重试仅适用于标记幂等的连接被拒绝错误。并行分支已有外部副作用时不提供事务回滚。
+
+## HTTP 接口
+
+通过 `POST /api/login` 提交 login 和 password，后续使用 `Authorization: Bearer <token>`。登录会话有效期 1 小时。账号资料变更和禁用使旧会话失效。路径中的 id 为目标服务器内部主键。
+
+| 方法 | 路径 | 功能 |
+|---|---|---|
+| GET | /api/health | 版本、表数量和健康状态 |
+| GET, POST | /api/users | 管理员查询和创建普通用户 |
+| POST | /api/users/{id} | 修改 display_name、employee_no、is_active，保护管理员账号 |
+| GET | /api/metrics | CPU、内存和存储占用 |
+| GET, POST | /api/resources | 当前用户可见资源或提交 items，上传失败整批回滚 |
+| GET | /api/resources/{id} | 仅所有者与管理员可查看版本原始定义 |
+| POST | /api/resources/{id}/review | 管理员提交 approved 和 high_risk |
+| POST | /api/resources/{id}/share | 指定 user_id，revoke 为 true 时撤销，对该资源的已审核版本生效 |
+| POST | /api/resources/{id}/delegate | 依赖所有者对根版本下的指定 path 授权或撤销 |
+| POST | /api/resources/{id}/disable | 停用版本，同时撤销涉及该版本的未使用下载凭证 |
+| POST | /api/resources/{id}/prepare | 受理并确认完整调用路径，生成签名清单和一次性票据 |
+| POST | /api/download | 提交 ticket，原用户限次领取 ZIP |
+| POST | /api/resources/{id}/permit | 为本地执行请求独立许可，普通资源可离线 7 天，任一路径含高风险资源时必须联网 |
+
+下载票据默认 5 分钟，临时包有效期 30 分钟。当前启动服务时清理过期包。普通撤权对新请求生效，紧急停用使未使用票据失效。离线期间无法及时获取撤权信号。服务端请求受理时按完整路径检查一次权限。下载时校验账号、票据状态和包摘要。执行许可与下载票据用途独立。
+
+下载客户端验证签名、目标账号、版本摘要及引用闭包后写入本地。用户只看到直接取得的根资源，受限依赖不能通过平台单独运行。原生执行无法阻止取得本机文件的用户在平台之外读取或运行代码。静态检查仅用于格式校验。

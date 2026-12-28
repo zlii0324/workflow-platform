@@ -1,0 +1,227 @@
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from client.runner import Runner, RunnerError
+
+
+def schema(name="x", dtype="integer", **kwargs):
+    return {
+        "type": "object",
+        "required": [name],
+        "additionalProperties": False,
+        "properties": {name: {"type": dtype, "description": "测试参数", **kwargs}},
+    }
+
+
+def step(body='return {"x": inputs["x"] + 1}', **fields):
+    return dict(
+        {
+            "kind": "step",
+            "uuid": "step-a",
+            "version": "1.0.0",
+            "input_schema": schema(),
+            "output_schema": schema(),
+            "code": "def execute(inputs, context):\n    " + body,
+        },
+        **fields,
+    )
+
+
+def node(child, name, source=None):
+    binding = {"source": "input", "path": "/x"}
+    if source:
+        binding = {"source": "node", "node": source, "path": "/x"}
+    return {
+        "id": name,
+        "uuid": child["uuid"],
+        "version": child["version"],
+        "depends_on": [source] if source else [],
+        "bindings": {"x": binding},
+    }
+
+
+def graph(*nodes, kind="workflow", uid="wf-1"):
+    return {
+        "kind": kind,
+        "uuid": uid,
+        "version": "1.0.0",
+        "nodes": list(nodes),
+        "input_schema": schema(),
+        "output_schema": schema(),
+        "outputs": {"x": {"source": "node", "node": nodes[-1]["id"], "path": "/x"}},
+    }
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.catalog = {}
+        self.runner = Runner(self.work, lambda u, v: self.catalog[u])
+
+    def register(self, *items):
+        self.catalog.update({item["uuid"]: item for item in items})
+
+    def assert_code(self, code, spec, inputs=None):
+        with self.assertRaises(RunnerError) as caught:
+            self.runner.run(spec, {"x": 10} if inputs is None else inputs)
+        self.assertEqual(caught.exception.code, code)
+
+    def test_native_execution_from_local_catalog(self):
+        from client.cli import Local
+        from shared.demo import examples
+
+        app = Local(self.work)
+        self.addCleanup(app.db.engine.dispose)
+        app.action({"action": "seed"})
+        bot = examples()[-1]
+        result = app.action(
+            dict(
+                action="run",
+                uuid=bot["uuid"],
+                version=bot["version"],
+                confirmed=True,
+                inputs={"text": "  hello   你好  "},
+            )
+        )
+        self.assertEqual(result, {"result": "HELLO 你好"})
+
+    def test_retries_require_idempotency(self):
+        retry_once = (
+            'if context["attempt"] == 1: raise ConnectionRefusedError()\n'
+            "    return inputs"
+        )
+        spec = step(retry_once, max_retries=1, retry_interval_seconds=0)
+        self.assert_code("CONNECTION_REFUSED", spec)
+        spec["idempotent"] = True
+        self.assertEqual(self.runner.run(spec, {"x": 2}), {"x": 2})
+
+    def test_native_defaults_and_fresh_environment(self):
+        spec = step(
+            'import os; print("调试文本"); assert not os.getenv("APP_SECRET"); '
+            'assert context["step_uuid"]=="step-a"; return {"x": inputs["x"]+1}',
+            input_schema=schema(default=3),
+        )
+        with patch.dict(os.environ, APP_SECRET="secret"):
+            self.assertEqual(self.runner.run(spec, {}), {"x": 4})
+        self.assert_code("INPUT_VALIDATION_ERROR", spec, {"x": None})
+        self.assertEqual(list((self.work / "temp").iterdir()), [])
+
+    def test_never_log_sensitive_material(self):
+        private = "never-display-4345"
+        spec = step(
+            'raise RuntimeError(inputs["x"])', input_schema=schema(dtype="string")
+        )
+        self.assert_code("EXECUTION_ERROR", spec, {"x": private})
+        log = (
+            self.work / "logs" / (self.runner.last_execution_id + ".jsonl")
+        ).read_text()
+        self.assertNotIn(private, log)
+        self.assertNotIn("RuntimeError", log)
+        self.assertEqual(
+            json.loads(log.splitlines()[-1])["error_code"], "EXECUTION_ERROR"
+        )
+
+    def test_serial_repeated_version_and_parent_io(self):
+        inc = step()
+        wf = graph(node(inc, "a"), node(inc, "b", "a"))
+        bot = graph(
+            node(wf, "first"), node(wf, "last", "first"), kind="assistant", uid="bot"
+        )
+        self.register(inc, wf)
+        self.assertEqual(self.runner.run(bot, {"x": 2}), {"x": 6})
+
+    def test_confirmed_step_only(self):
+        marker = self.work / "allowed"
+        spec = step(
+            f"from pathlib import Path; Path({str(marker)!r}).touch(); return inputs",
+            confirm_required=True,
+        )
+        self.assert_code("USER_CANCELLED", spec)
+        self.runner.confirm = lambda *_: False
+        self.assert_code("USER_CANCELLED", spec)
+        self.assertFalse(marker.exists())
+        self.runner.confirm = lambda s, i: i["x"] == 1
+        self.assertEqual(self.runner.run(spec, {"x": 1}), {"x": 1})
+        self.assertTrue(marker.exists())
+
+    def test_output_and_dependency_guards(self):
+        self.assert_code("OUTPUT_VALIDATION_ERROR", step('return {"x":"bad"}'))
+        self.assert_code("SERIALIZATION_ERROR", step('return {"x":float("nan")}'))
+        self.assert_code(
+            "DEPENDENCY_MISSING",
+            step(dependencies=[{"name": "missing_pkg_71008", "version": "1.2"}]),
+        )
+        self.assert_code("STEP_FORMAT_ERROR", step(code="a=5"))
+        self.assert_code("PERMISSION_DENIED", step(status="disabled"))
+        self.assert_code("PLATFORM_UNSUPPORTED", step(platforms=["nonsense"]))
+
+    def test_preflight_rejects_mismatch_and_cycle_before_worker(self):
+        child = step()
+        self.register(child)
+        g = graph(node(child, "n"))
+        g["nodes"][0]["version"] = "3.0.0"
+        self.assert_code("INTEGRITY_ERROR", g)
+        self.assert_code("STEP_FORMAT_ERROR", graph(node(child, "n", "n")))
+
+    def test_timeout_and_cancellation(self):
+        spec = step("import time; time.sleep(5); return inputs", timeout_seconds=1)
+        self.assert_code("TIMEOUT", spec)
+        timer = threading.Timer(0.3, self.runner.cancel)
+        timer.start()
+        try:
+            self.assert_code("USER_CANCELLED", spec)
+        finally:
+            timer.cancel()
+        self.assertEqual(list((self.work / "temp").iterdir()), [])
+
+    def test_assistant_parallel_branches_share_workspace(self):
+        # Both branches must reach the barrier before either can finish.
+        def branch(label, other):
+            return step(
+                "from pathlib import Path\n    import time\n"
+                '    base = Path(context["workspace_dir"])\n'
+                f'    (base / "{label}").touch()\n'
+                f'    while not (base / "{other}").exists(): time.sleep(.02)\n'
+                "    return inputs",
+                timeout_seconds=3,
+                uuid=label,
+            )
+
+        a, b = branch("A", "B"), branch("B", "A")
+        x, y = graph(node(a, "go"), uid="x"), graph(node(b, "go"), uid="y")
+        self.register(a, b, x, y)
+        bot = graph(node(x, "x"), node(y, "y"), kind="assistant")
+        self.assertEqual(self.runner.run(bot, {"x": 5}), {"x": 5})
+
+    def test_desktop_is_serialized_and_prompts_are_not_bypassed(self):
+        inc = step(capabilities=["desktop_control"])
+        wf = graph(node(inc, "go"))
+        self.register(inc, wf)
+        bot = graph(node(wf, "left"), node(wf, "right"), kind="assistant")
+        worker = self.runner._worker
+        active = threading.Lock()
+
+        def exclusive(*args):
+            self.assertTrue(active.acquire(blocking=False))
+            try:
+                time.sleep(0.1)
+                return worker(*args)
+            finally:
+                active.release()
+
+        with patch.object(self.runner, "_worker", exclusive):
+            self.assertEqual(self.runner.run(bot, {"x": 10}), {"x": 11})
+        wf["nodes"][0]["confirm_required"] = True
+        self.assert_code("USER_CANCELLED", bot)
+
+
+if __name__ == "__main__":
+    unittest.main()

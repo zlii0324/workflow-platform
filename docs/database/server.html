@@ -1,0 +1,4333 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>服务端数据库设计</title><style>body{font:16px/1.7 system-ui,sans-serif;color:#203348;background:#f4f7f9;margin:auto;max-width:1080px;padding:4vw}h1{font-size:2.1rem}h2,h3{margin-top:3em;color:#115367}h3{border-top:3px solid #23867d;padding-top:1em}h4{margin:2em 0 0;color:#115367;font-size:1.2em}table{border-collapse:collapse;min-width:100%;background:white;table-layout:auto;width:100%}col{width:auto!important}td,th{padding:8px 12px;text-align:left;overflow-wrap:anywhere;border-bottom:1px solid #dce5e8}th{background:#163c53;color:white}td:first-child{font-weight:600}h4+ p{color:#24556b}h2{font-size:1.32em}h1{color:#153e59}body{background:white}a{word-break:break-word}th{white-space:nowrap}nav{overflow-x:auto;white-space:nowrap}svg{height:auto!important}h2,h3{scroll-margin-top:76px}tr:nth-child(even){background:#ecf2f4}a{color:#00706a}.chart{padding:16px;background:white;overflow:auto;border:1px solid #dce5e8;border-radius:12px}svg{max-width:100%;height:auto;min-width:540px;display:block;margin:auto}code{overflow-wrap:anywhere}nav{position:sticky;top:0;background:#163c53;padding:.5em;z-index:1}nav a{color:white;margin:0 1em}a[id],h2,h3{scroll-margin-top:75px}@media print{nav{display:none}tr,svg{break-inside:avoid}body{font-size:10pt}h3,h4{break-after:avoid}}</style><body><nav><a href="#">回到顶部</a><a href="#directory">表目录</a><a href="#erd">关系图</a><a href="#check">事务规则</a><a href="#upgrade">升级与验收</a></nav><h1 id="服务端数据库设计">服务端数据库设计</h1>
+<p>工作流平台 v1.2　/　逻辑设计与 SQLite 建表草案　/　43 张表 · 13 张分区 ERD · 257 个字段</p>
+<p>开发使用独立 SQLite，测试使用 OceanBase。只接收用户明确选择的资源及依赖。负责组织、授权、审核、分发和平台审计，禁止加载或执行用户脚本。</p>
+<h2 id="本版变更">本版变更</h2>
+<p>沿用 v1.1 的 34 张表，新增 9 张。按《工作流平台设计与步骤规范 v1.2》第 5、6、7、8、9 节设计。表结构是建议实现，阈值是可调整的策略初值。</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>主题</th>
+<th>涉及的表</th>
+<th>变化</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>两端共同新增</td>
+<td><a href="#t_step_requirement">t_step_requirement</a>、<a href="#t_step_wheel">t_step_wheel</a></td>
+<td>记录原生程序、驱动和桌面前提，按目标环境锁定安装文件</td>
+</tr>
+<tr class="even">
+<td>限定授权</td>
+<td><a href="#t_dependency_grant">t_dependency_grant</a>、<a href="#t_distribution_path">t_distribution_path</a></td>
+<td>依赖所有者限定入口与路径，快照保留每次放行依据</td>
+</tr>
+<tr class="odd">
+<td>两种时限</td>
+<td><a href="#t_execution_policy">t_execution_policy</a>、<a href="#t_permit_issue">t_permit_issue</a>、<a href="#t_download_ticket">t_download_ticket</a></td>
+<td>运行许可和一次性下载凭证分别签发和撤销</td>
+</tr>
+<tr class="even">
+<td>发布与准入</td>
+<td><a href="#t_review">t_review</a>、<a href="#t_model_access">t_model_access</a>、<a href="#t_package_approval">t_package_approval</a></td>
+<td>审核绑定内容摘要，单独维护模型与安装包准入</td>
+</tr>
+</tbody>
+</table>
+<p><strong>核心关系</strong>　资源身份一对多关联版本。步骤版本有一个运行配置和一个脚本索引。流程版本通过节点引用步骤版本，助手版本通过节点引用流程版本。控制边决定先后，参数映射决定数据来源。整条链可多次引用同一版本，但每个节点实例仍有独立的路径和参数。</p>
+<h2 id="如何读这份设计">01　如何读这份设计</h2>
+<p>步骤是代码块，流程引用步骤，助手引用流程。三个层级共用资源身份和版本表。一个节点表示一次引用，节点不是新增资源。流程和助手只保存关系与参数绑定，数据库不存 Python 正文。</p>
+<p><strong>跨端边界</strong>　两端分别维护相同业务含义的 21 张核心表。对外用资源 UUID 与三段版本号定位，库内 ID 不跨端复用。传输时用父版本、节点编号、参数方向和路径重建映射。按分类编码及标签名匹配字典。先写步骤，再写流程、助手。内容摘要相同则复用，冲突则拒绝覆盖。</p>
+<p><strong>标记</strong>　PK 为主键，UK 为唯一组合，FK 为外键。复合键按列出现顺序配对。所有必填字段都需显式赋值，无隐式数据库默认值。除注明可空外全部 NOT NULL。HTML 版深色图框为本模块，浅色为关联模块。点击图中表名可定位到字段字典。表格的逻辑类型后列出 SQLite 存储类型。</p>
+<p><strong>数据约定</strong>　标识使用应用生成的稳定字符串。UUID 规范化为 36 位文本，摘要为 64 位十六进制。时间以固定精度 UTC ISO 8601 文本保存，布尔只接受 0 或 1，正数为正整数，计数为非负整数。SQLite 的长度、日期和规范化规则由服务层补验。所有外键限制直接删除，先处理引用及保留策略。</p>
+<p><strong>JSON 边界</strong>　仅用于类型化默认值、固定值、递归约束和 UI 扩展。SQL NULL 表示未配置，JSON null 表示显式空值。类型、参数说明、来源、权限及关联均独立建模。禁止将密钥写入默认值、映射或日志。</p>
+<h2  id="directory">02　表目录</h2>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>模块</th>
+<th>数据表</th>
+<th>每行的业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>组织与功能权限</td>
+<td><a href="#t_department">t_department</a></td>
+<td>部门</td>
+</tr>
+<tr class="even">
+<td>组织与功能权限</td>
+<td><a href="#t_user">t_user</a></td>
+<td>用户</td>
+</tr>
+<tr class="odd">
+<td>组织与功能权限</td>
+<td><a href="#t_role">t_role</a></td>
+<td>角色</td>
+</tr>
+<tr class="even">
+<td>组织与功能权限</td>
+<td><a href="#t_permission">t_permission</a></td>
+<td>权限动作</td>
+</tr>
+<tr class="odd">
+<td>组织与功能权限</td>
+<td><a href="#t_user_role">t_user_role</a></td>
+<td>用户角色</td>
+</tr>
+<tr class="even">
+<td>组织与功能权限</td>
+<td><a href="#t_role_permission">t_role_permission</a></td>
+<td>角色权限</td>
+</tr>
+<tr class="odd">
+<td>资源、分类与版本</td>
+<td><a href="#t_category">t_category</a></td>
+<td>资源分类</td>
+</tr>
+<tr class="even">
+<td>资源、分类与版本</td>
+<td><a href="#t_tag">t_tag</a></td>
+<td>检索标签</td>
+</tr>
+<tr class="odd">
+<td>资源、分类与版本</td>
+<td><a href="#t_resource">t_resource</a></td>
+<td>资源身份</td>
+</tr>
+<tr class="even">
+<td>资源、分类与版本</td>
+<td><a href="#t_resource_version">t_resource_version</a></td>
+<td>资源版本</td>
+</tr>
+<tr class="odd">
+<td>资源、分类与版本</td>
+<td><a href="#t_resource_tag">t_resource_tag</a></td>
+<td>版本标签</td>
+</tr>
+<tr class="even">
+<td>调用说明与参数</td>
+<td><a href="#t_resource_scenario">t_resource_scenario</a></td>
+<td>使用场景</td>
+</tr>
+<tr class="odd">
+<td>调用说明与参数</td>
+<td><a href="#t_resource_parameter">t_resource_parameter</a></td>
+<td>参数定义</td>
+</tr>
+<tr class="even">
+<td>调用说明与参数</td>
+<td><a href="#t_parameter_source">t_parameter_source</a></td>
+<td>参数来源</td>
+</tr>
+<tr class="odd">
+<td>步骤与脚本</td>
+<td><a href="#t_step_version">t_step_version</a></td>
+<td>步骤运行配置</td>
+</tr>
+<tr class="even">
+<td>步骤与脚本</td>
+<td><a href="#t_script_file">t_script_file</a></td>
+<td>脚本索引</td>
+</tr>
+<tr class="odd">
+<td>步骤与脚本</td>
+<td><a href="#t_step_dependency">t_step_dependency</a></td>
+<td>依赖声明</td>
+</tr>
+<tr class="even">
+<td>步骤与脚本</td>
+<td><a href="#t_step_platform">t_step_platform</a></td>
+<td>支持系统</td>
+</tr>
+<tr class="odd">
+<td>步骤与脚本</td>
+<td><a href="#t_step_capability">t_step_capability</a></td>
+<td>本机操作能力</td>
+</tr>
+<tr class="even">
+<td>流程编排</td>
+<td><a href="#t_workflow_node">t_workflow_node</a></td>
+<td>流程节点</td>
+</tr>
+<tr class="odd">
+<td>流程编排</td>
+<td><a href="#t_workflow_edge">t_workflow_edge</a></td>
+<td>流程连线</td>
+</tr>
+<tr class="even">
+<td>流程编排</td>
+<td><a href="#t_workflow_mapping">t_workflow_mapping</a></td>
+<td>流程参数映射</td>
+</tr>
+<tr class="odd">
+<td>助手编排</td>
+<td><a href="#t_assistant_node">t_assistant_node</a></td>
+<td>助手节点</td>
+</tr>
+<tr class="even">
+<td>助手编排</td>
+<td><a href="#t_assistant_edge">t_assistant_edge</a></td>
+<td>助手连线</td>
+</tr>
+<tr class="odd">
+<td>助手编排</td>
+<td><a href="#t_assistant_mapping">t_assistant_mapping</a></td>
+<td>助手参数映射</td>
+</tr>
+<tr class="even">
+<td>授权与审核</td>
+<td><a href="#t_resource_permission">t_resource_permission</a></td>
+<td>资源授权</td>
+</tr>
+<tr class="odd">
+<td>授权与审核</td>
+<td><a href="#t_review">t_review</a></td>
+<td>版本审核</td>
+</tr>
+<tr class="even">
+<td>分发与审计</td>
+<td><a href="#t_distribution">t_distribution</a></td>
+<td>分发请求</td>
+</tr>
+<tr class="odd">
+<td>分发与审计</td>
+<td><a href="#t_distribution_item">t_distribution_item</a></td>
+<td>授权版本清单</td>
+</tr>
+<tr class="even">
+<td>分发与审计</td>
+<td><a href="#t_audit_log">t_audit_log</a></td>
+<td>审计事件</td>
+</tr>
+<tr class="odd">
+<td>模型与平台配置</td>
+<td><a href="#t_prompt">t_prompt</a></td>
+<td>提示词模板</td>
+</tr>
+<tr class="even">
+<td>模型与平台配置</td>
+<td><a href="#t_prompt_version">t_prompt_version</a></td>
+<td>提示词修订</td>
+</tr>
+<tr class="odd">
+<td>模型与平台配置</td>
+<td><a href="#t_prompt_selection">t_prompt_selection</a></td>
+<td>当前提示词</td>
+</tr>
+<tr class="even">
+<td>模型与平台配置</td>
+<td><a href="#t_system_config">t_system_config</a></td>
+<td>平台策略</td>
+</tr>
+<tr class="odd">
+<td>原生环境与依赖锁定</td>
+<td><a href="#t_step_requirement">t_step_requirement</a></td>
+<td>宿主环境前提（新增）</td>
+</tr>
+<tr class="even">
+<td>原生环境与依赖锁定</td>
+<td><a href="#t_step_wheel">t_step_wheel</a></td>
+<td>锁定依赖文件（新增）</td>
+</tr>
+<tr class="odd">
+<td>调用链授权</td>
+<td><a href="#t_dependency_grant">t_dependency_grant</a></td>
+<td>限定调用链授权（新增）</td>
+</tr>
+<tr class="even">
+<td>调用链授权</td>
+<td><a href="#t_distribution_path">t_distribution_path</a></td>
+<td>分发路径快照（新增）</td>
+</tr>
+<tr class="odd">
+<td>运行与下载策略</td>
+<td><a href="#t_execution_policy">t_execution_policy</a></td>
+<td>共享版本运行策略（新增）</td>
+</tr>
+<tr class="even">
+<td>运行与下载策略</td>
+<td><a href="#t_permit_issue">t_permit_issue</a></td>
+<td>执行许可签发（新增）</td>
+</tr>
+<tr class="odd">
+<td>运行与下载策略</td>
+<td><a href="#t_download_ticket">t_download_ticket</a></td>
+<td>短时下载凭证（新增）</td>
+</tr>
+<tr class="even">
+<td>模型与安装包准入</td>
+<td><a href="#t_model_access">t_model_access</a></td>
+<td>模型白名单（新增）</td>
+</tr>
+<tr class="odd">
+<td>模型与安装包准入</td>
+<td><a href="#t_package_approval">t_package_approval</a></td>
+<td>安装包准入（新增）</td>
+</tr>
+</tbody>
+</table>
+<h2 id="分区-erd-与逐表字典"><a id="erd"></a>03　分区 ERD 与逐表字典</h2>
+<p>按外键展示父端和子端基数。图中的 0..1 与 0..N 为物理允许范围，完整可用版本还要通过第 04 节的业务校验。图中字段名指向子表，复合外键见图下字典。</p>
+<h3 id="组织与功能权限">3.1　组织与功能权限</h3>
+<div class="chart">
+<svg width="610pt" height="243pt"
+ viewBox="0.00 0.00 610.00 243.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 239)">
+<title>G</title>
+<!-- department -->
+<g data-id="node1" class="node">
+<title>department</title>
+<g data-id="a_node1"><a xlink:href="#t_department" xlink:title="部门\nt_department">
+<path fill="#115367" stroke="#115367" d="M100,-190C100,-190 12,-190 12,-190 6,-190 0,-184 0,-178 0,-178 0,-162 0,-162 0,-156 6,-150 12,-150 12,-150 100,-150 100,-150 106,-150 112,-156 112,-162 112,-162 112,-178 112,-178 112,-184 106,-190 100,-190"/>
+<text text-anchor="middle" x="56" y="-173.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">部门</text>
+<text text-anchor="middle" x="56" y="-159.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_department</text>
+</a>
+</g>
+</g>
+<!-- department&#45;&gt;department -->
+<g data-id="edge1" class="edge">
+<title>department&#45;&gt;department</title>
+<path fill="none" stroke="#617c96" d="M35.09,-190.35C30.82,-202.08 37.79,-213 56,-213 70.79,-213 78.17,-205.79 78.12,-196.8"/>
+<polygon fill="#617c96" stroke="#617c96" points="80.35,-196.32 76.91,-190.35 75.88,-197.16 80.35,-196.32"/>
+<text text-anchor="middle" x="56" y="-227" font-family="DejaVu Sans" font-size="10.00" fill="#395672">parent_id</text>
+<text text-anchor="middle" x="56" y="-216" font-family="DejaVu Sans" font-size="10.00" fill="#395672">0..1 → 0..N</text>
+</g>
+<!-- user -->
+<g data-id="node2" class="node">
+<title>user</title>
+<g data-id="a_node2"><a xlink:href="#t_user" xlink:title="用户\nt_user">
+<path fill="#115367" stroke="#115367" d="M309,-190C309,-190 269,-190 269,-190 263,-190 257,-184 257,-178 257,-178 257,-162 257,-162 257,-156 263,-150 269,-150 269,-150 309,-150 309,-150 315,-150 321,-156 321,-162 321,-162 321,-178 321,-178 321,-184 315,-190 309,-190"/>
+<text text-anchor="middle" x="289" y="-173.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">用户</text>
+<text text-anchor="middle" x="289" y="-159.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_user</text>
+</a>
+</g>
+</g>
+<!-- department&#45;&gt;user -->
+<g data-id="edge2" class="edge">
+<title>department&#45;&gt;user</title>
+<path fill="none" stroke="#617c96" d="M112.04,-170C154.62,-170 212.49,-170 250.04,-170"/>
+<polygon fill="#617c96" stroke="#617c96" points="250.3,-172.28 256.8,-170 250.3,-167.73 250.3,-172.28"/>
+<text text-anchor="middle" x="174" y="-184" font-family="DejaVu Sans" font-size="10.00" fill="#395672">department_id</text>
+<text text-anchor="middle" x="174" y="-173" font-family="DejaVu Sans" font-size="10.00" fill="#395672">0..1 → 0..N</text>
+</g>
+<!-- user_role -->
+<g data-id="node5" class="node">
+<title>user_role</title>
+<g data-id="a_node5"><a xlink:href="#t_user_role" xlink:title="用户角色\nt_user_role">
+<path fill="#115367" stroke="#115367" d="M569,-155C569,-155 496,-155 496,-155 490,-155 484,-149 484,-143 484,-143 484,-127 484,-127 484,-121 490,-115 496,-115 496,-115 569,-115 569,-115 575,-115 581,-121 581,-127 581,-127 581,-143 581,-143 581,-149 575,-155 569,-155"/>
+<text text-anchor="middle" x="532.5" y="-138.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">用户角色</text>
+<text text-anchor="middle" x="532.5" y="-124.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_user_role</text>
+</a>
+</g>
+</g>
+<!-- user&#45;&gt;user_role -->
+<g data-id="edge3" class="edge">
+<title>user&#45;&gt;user_role</title>
+<path fill="none" stroke="#617c96" d="M321.08,-165.5C360.5,-159.78 429.13,-149.84 477.27,-142.86"/>
+<polygon fill="#617c96" stroke="#617c96" points="477.81,-145.08 483.92,-141.9 477.16,-140.58 477.81,-145.08"/>
+<text text-anchor="middle" x="402.5" y="-172" font-family="DejaVu Sans" font-size="10.00" fill="#395672">user_id</text>
+<text text-anchor="middle" x="402.5" y="-161" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- role -->
+<g data-id="node3" class="node">
+<title>role</title>
+<g data-id="a_node3"><a xlink:href="#t_role" xlink:title="角色\nt_role">
+<path fill="#115367" stroke="#115367" d="M308,-115C308,-115 270,-115 270,-115 264,-115 258,-109 258,-103 258,-103 258,-87 258,-87 258,-81 264,-75 270,-75 270,-75 308,-75 308,-75 314,-75 320,-81 320,-87 320,-87 320,-103 320,-103 320,-109 314,-115 308,-115"/>
+<text text-anchor="middle" x="289" y="-98.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">角色</text>
+<text text-anchor="middle" x="289" y="-84.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_role</text>
+</a>
+</g>
+</g>
+<!-- role&#45;&gt;user_role -->
+<g data-id="edge4" class="edge">
+<title>role&#45;&gt;user_role</title>
+<path fill="none" stroke="#617c96" d="M320.1,-99.99C359.35,-106.49 428.7,-117.97 477.24,-126.01"/>
+<polygon fill="#617c96" stroke="#617c96" points="477.16,-128.31 483.94,-127.12 477.9,-123.82 477.16,-128.31"/>
+<text text-anchor="middle" x="402.5" y="-133" font-family="DejaVu Sans" font-size="10.00" fill="#395672">role_id</text>
+<text text-anchor="middle" x="402.5" y="-122" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- role_permission -->
+<g data-id="node6" class="node">
+<title>role_permission</title>
+<g data-id="a_node6"><a xlink:href="#t_role_permission" xlink:title="角色权限\nt_role_permission">
+<path fill="#115367" stroke="#115367" d="M590,-74C590,-74 475,-74 475,-74 469,-74 463,-68 463,-62 463,-62 463,-46 463,-46 463,-40 469,-34 475,-34 475,-34 590,-34 590,-34 596,-34 602,-40 602,-46 602,-46 602,-62 602,-62 602,-68 596,-74 590,-74"/>
+<text text-anchor="middle" x="532.5" y="-57.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">角色权限</text>
+<text text-anchor="middle" x="532.5" y="-43.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_role_permission</text>
+</a>
+</g>
+</g>
+<!-- role&#45;&gt;role_permission -->
+<g data-id="edge5" class="edge">
+<title>role&#45;&gt;role_permission</title>
+<path fill="none" stroke="#617c96" d="M320.36,-89.45C334.78,-86.84 352.27,-83.71 368,-81 396.74,-76.05 428.36,-70.78 456.07,-66.23"/>
+<polygon fill="#617c96" stroke="#617c96" points="456.61,-68.45 462.65,-65.15 455.87,-63.96 456.61,-68.45"/>
+<text text-anchor="middle" x="402.5" y="-95" font-family="DejaVu Sans" font-size="10.00" fill="#395672">role_id</text>
+<text text-anchor="middle" x="402.5" y="-84" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- permission -->
+<g data-id="node4" class="node">
+<title>permission</title>
+<g data-id="a_node4"><a xlink:href="#t_permission" xlink:title="权限动作\nt_permission">
+<path fill="#115367" stroke="#115367" d="M330,-40C330,-40 248,-40 248,-40 242,-40 236,-34 236,-28 236,-28 236,-12 236,-12 236,-6 242,0 248,0 248,0 330,0 330,0 336,0 342,-6 342,-12 342,-12 342,-28 342,-28 342,-34 336,-40 330,-40"/>
+<text text-anchor="middle" x="289" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">权限动作</text>
+<text text-anchor="middle" x="289" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_permission</text>
+</a>
+</g>
+</g>
+<!-- permission&#45;&gt;role_permission -->
+<g data-id="edge6" class="edge">
+<title>permission&#45;&gt;role_permission</title>
+<path fill="none" stroke="#617c96" d="M342.08,-15.66C370.36,-14.39 405.82,-14.56 437,-20 451.15,-22.47 465.98,-26.87 479.59,-31.7"/>
+<polygon fill="#617c96" stroke="#617c96" points="478.86,-33.86 485.74,-33.95 480.42,-29.58 478.86,-33.86"/>
+<text text-anchor="middle" x="402.5" y="-34" font-family="DejaVu Sans" font-size="10.00" fill="#395672">permission_id</text>
+<text text-anchor="middle" x="402.5" y="-23" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+</g>
+</svg>
+
+</div>
+<p><a id="t_department"></a></p>
+<h4 id="t_department-部门">t_department　部门</h4>
+<p>一级部门或其直属二级部门。根部门的上级为空，服务层限制深度及循环。</p>
+<p>维护方：组织及账号服务。保留规则：离职禁用账号，清理当前关联，保留审计所需身份。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>code</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>组织编码</td>
+</tr>
+<tr class="odd">
+<td>name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>部门名称</td>
+</tr>
+<tr class="even">
+<td>parent_id FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>上级部门</td>
+</tr>
+<tr class="odd">
+<td>is_active</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>是否启用</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (code)　<strong>查询索引</strong> (parent_id)</p>
+<ul>
+<li>(parent_id) → <a href="#t_department">t_department</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_department">t_department</a>（parent_id）、<a href="#t_user">t_user</a>（department_id）</p>
+<p><a id="t_user"></a></p>
+<h4 id="t_user-用户">t_user　用户</h4>
+<p>一个平台账号。人员关联最下级所属部门，管理员可无部门及工号。禁用保留历史。</p>
+<p>维护方：组织及账号服务。保留规则：离职禁用账号，清理当前关联，保留审计所需身份。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>user_uuid</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>平台身份UUID</td>
+</tr>
+<tr class="odd">
+<td>login_name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>规范化登录名</td>
+</tr>
+<tr class="even">
+<td>employee_no</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>工号保留前导零</td>
+</tr>
+<tr class="odd">
+<td>display_name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>姓名</td>
+</tr>
+<tr class="even">
+<td>email</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>联系邮箱</td>
+</tr>
+<tr class="odd">
+<td>department_id FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>所属部门</td>
+</tr>
+<tr class="even">
+<td>password_hash</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>Werkzeug密码哈希</td>
+</tr>
+<tr class="odd">
+<td>is_active</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>是否可登录</td>
+</tr>
+<tr class="even">
+<td>created_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>创建时刻</td>
+</tr>
+<tr class="odd">
+<td>updated_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>资料更新时间</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (user_uuid)、(login_name)、(employee_no)　<strong>查询索引</strong> (department_id,is_active)</p>
+<ul>
+<li>(department_id) → <a href="#t_department">t_department</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_user_role">t_user_role</a>（user_id）、<a href="#t_resource">t_resource</a>（owner_id）、<a href="#t_resource_permission">t_resource_permission</a>（user_id）、<a href="#t_resource_permission">t_resource_permission</a>（granted_by）、<a href="#t_review">t_review</a>（submitted_by）、<a href="#t_review">t_review</a>（reviewer_id）、<a href="#t_distribution">t_distribution</a>（user_id）、<a href="#t_audit_log">t_audit_log</a>（actor_id）、<a href="#t_prompt_version">t_prompt_version</a>（author_id）、<a href="#t_prompt_selection">t_prompt_selection</a>（selected_by）、<a href="#t_system_config">t_system_config</a>（updated_by）、<a href="#t_dependency_grant">t_dependency_grant</a>（granted_by）、<a href="#t_dependency_grant">t_dependency_grant</a>（revoked_by）、<a href="#t_execution_policy">t_execution_policy</a>（updated_by）、<a href="#t_permit_issue">t_permit_issue</a>（user_id）、<a href="#t_model_access">t_model_access</a>（updated_by）、<a href="#t_package_approval">t_package_approval</a>（updated_by）</p>
+<p><a id="t_role"></a></p>
+<h4 id="t_role-角色">t_role　角色</h4>
+<p>一个可分配的角色。权限代码由平台统一维护。</p>
+<p>维护方：组织及账号服务。保留规则：离职禁用账号，清理当前关联，保留审计所需身份。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>code</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>稳定业务代码</td>
+</tr>
+<tr class="odd">
+<td>name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>显示名称</td>
+</tr>
+<tr class="even">
+<td>description</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>说明</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (code)</p>
+<p><strong>被引用于</strong>　<a href="#t_user_role">t_user_role</a>（role_id）、<a href="#t_role_permission">t_role_permission</a>（role_id）</p>
+<p><a id="t_permission"></a></p>
+<h4 id="t_permission-权限动作">t_permission　权限动作</h4>
+<p>一个可分配的权限动作。权限代码由平台统一维护。</p>
+<p>维护方：组织及账号服务。保留规则：离职禁用账号，清理当前关联，保留审计所需身份。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>code</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>稳定业务代码</td>
+</tr>
+<tr class="odd">
+<td>name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>显示名称</td>
+</tr>
+<tr class="even">
+<td>description</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>说明</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (code)</p>
+<p><strong>被引用于</strong>　<a href="#t_role_permission">t_role_permission</a>（permission_id）、<a href="#t_resource_permission">t_resource_permission</a>（permission_id）</p>
+<p><a id="t_user_role"></a></p>
+<h4 id="t_user_role-用户角色">t_user_role　用户角色</h4>
+<p>一人可有多角色，撤销时移除关联并记审计。</p>
+<p>维护方：组织及账号服务。保留规则：离职禁用账号，清理当前关联，保留审计所需身份。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>user_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>平台用户</td>
+</tr>
+<tr class="even">
+<td>role_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>角色</td>
+</tr>
+<tr class="odd">
+<td>created_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>创建时刻</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (user_id,role_id)　<strong>查询索引</strong> (role_id)</p>
+<ul>
+<li>(user_id) → <a href="#t_user">t_user</a> (id)</li>
+<li>(role_id) → <a href="#t_role">t_role</a> (id)</li>
+</ul>
+<p><a id="t_role_permission"></a></p>
+<h4 id="t_role_permission-角色权限">t_role_permission　角色权限</h4>
+<p>定义角色能执行的功能动作，不代替具体资源的授权。</p>
+<p>维护方：组织及账号服务。保留规则：离职禁用账号，清理当前关联，保留审计所需身份。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>role_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>角色</td>
+</tr>
+<tr class="even">
+<td>permission_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>动作</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (role_id,permission_id)</p>
+<ul>
+<li>(role_id) → <a href="#t_role">t_role</a> (id)</li>
+<li>(permission_id) → <a href="#t_permission">t_permission</a> (id)</li>
+</ul>
+<h3 id="资源分类与版本">3.2　资源、分类与版本</h3>
+<div class="chart">
+<svg width="736pt" height="139pt"
+ viewBox="0.00 0.00 736.00 139.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 135)">
+<title>G</title>
+<!-- category -->
+<g data-id="node1" class="node">
+<title>category</title>
+<g data-id="a_node1"><a xlink:href="#t_category" xlink:title="资源分类\nt_category">
+<path fill="#115367" stroke="#115367" d="M239.5,-131C239.5,-131 173.5,-131 173.5,-131 167.5,-131 161.5,-125 161.5,-119 161.5,-119 161.5,-103 161.5,-103 161.5,-97 167.5,-91 173.5,-91 173.5,-91 239.5,-91 239.5,-91 245.5,-91 251.5,-97 251.5,-103 251.5,-103 251.5,-119 251.5,-119 251.5,-125 245.5,-131 239.5,-131"/>
+<text text-anchor="middle" x="206.5" y="-114.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源分类</text>
+<text text-anchor="middle" x="206.5" y="-100.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_category</text>
+</a>
+</g>
+</g>
+<!-- resource_version -->
+<g data-id="node4" class="node">
+<title>resource_version</title>
+<g data-id="a_node4"><a xlink:href="#t_resource_version" xlink:title="资源版本\nt_resource_version">
+<path fill="#115367" stroke="#115367" d="M495,-103C495,-103 374,-103 374,-103 368,-103 362,-97 362,-91 362,-91 362,-75 362,-75 362,-69 368,-63 374,-63 374,-63 495,-63 495,-63 501,-63 507,-69 507,-75 507,-75 507,-91 507,-91 507,-97 501,-103 495,-103"/>
+<text text-anchor="middle" x="434.5" y="-86.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源版本</text>
+<text text-anchor="middle" x="434.5" y="-72.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_version</text>
+</a>
+</g>
+</g>
+<!-- category&#45;&gt;resource_version -->
+<g data-id="edge3" class="edge">
+<title>category&#45;&gt;resource_version</title>
+<path fill="none" stroke="#617c96" d="M251.61,-105.53C281,-101.89 320.43,-97.01 355.07,-92.72"/>
+<polygon fill="#617c96" stroke="#617c96" points="355.76,-94.92 361.93,-91.87 355.2,-90.41 355.76,-94.92"/>
+<text text-anchor="middle" x="307" y="-115" font-family="DejaVu Sans" font-size="10.00" fill="#395672">category_id</text>
+<text text-anchor="middle" x="307" y="-104" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- tag -->
+<g data-id="node2" class="node">
+<title>tag</title>
+<g data-id="a_node2"><a xlink:href="#t_tag" xlink:title="检索标签\nt_tag">
+<path fill="#115367" stroke="#115367" d="M460.5,-40C460.5,-40 408.5,-40 408.5,-40 402.5,-40 396.5,-34 396.5,-28 396.5,-28 396.5,-12 396.5,-12 396.5,-6 402.5,0 408.5,0 408.5,0 460.5,0 460.5,0 466.5,0 472.5,-6 472.5,-12 472.5,-12 472.5,-28 472.5,-28 472.5,-34 466.5,-40 460.5,-40"/>
+<text text-anchor="middle" x="434.5" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">检索标签</text>
+<text text-anchor="middle" x="434.5" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_tag</text>
+</a>
+</g>
+</g>
+<!-- resource_tag -->
+<g data-id="node5" class="node">
+<title>resource_tag</title>
+<g data-id="a_node5"><a xlink:href="#t_resource_tag" xlink:title="版本标签\nt_resource_tag">
+<path fill="#115367" stroke="#115367" d="M716,-65C716,-65 622,-65 622,-65 616,-65 610,-59 610,-53 610,-53 610,-37 610,-37 610,-31 616,-25 622,-25 622,-25 716,-25 716,-25 722,-25 728,-31 728,-37 728,-37 728,-53 728,-53 728,-59 722,-65 716,-65"/>
+<text text-anchor="middle" x="669" y="-48.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">版本标签</text>
+<text text-anchor="middle" x="669" y="-34.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_tag</text>
+</a>
+</g>
+</g>
+<!-- tag&#45;&gt;resource_tag -->
+<g data-id="edge5" class="edge">
+<title>tag&#45;&gt;resource_tag</title>
+<path fill="none" stroke="#617c96" d="M472.58,-19.63C502.72,-19.78 546.27,-21.01 584,-26 590.34,-26.84 596.9,-27.93 603.44,-29.16"/>
+<polygon fill="#617c96" stroke="#617c96" points="603.14,-31.42 609.95,-30.43 604.01,-26.95 603.14,-31.42"/>
+<text text-anchor="middle" x="558.5" y="-40" font-family="DejaVu Sans" font-size="10.00" fill="#395672">tag_id</text>
+<text text-anchor="middle" x="558.5" y="-29" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource -->
+<g data-id="node3" class="node">
+<title>resource</title>
+<g data-id="a_node3"><a xlink:href="#t_resource" xlink:title="资源身份\nt_resource">
+<path fill="#115367" stroke="#115367" d="M240,-68C240,-68 173,-68 173,-68 167,-68 161,-62 161,-56 161,-56 161,-40 161,-40 161,-34 167,-28 173,-28 173,-28 240,-28 240,-28 246,-28 252,-34 252,-40 252,-40 252,-56 252,-56 252,-62 246,-68 240,-68"/>
+<text text-anchor="middle" x="206.5" y="-51.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源身份</text>
+<text text-anchor="middle" x="206.5" y="-37.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource</text>
+</a>
+</g>
+</g>
+<!-- resource&#45;&gt;resource_version -->
+<g data-id="edge2" class="edge">
+<title>resource&#45;&gt;resource_version</title>
+<path fill="none" stroke="#617c96" d="M252.15,-54.91C281.46,-59.45 320.59,-65.51 355,-70.84"/>
+<polygon fill="#617c96" stroke="#617c96" points="355.04,-73.15 361.81,-71.9 355.74,-68.65 355.04,-73.15"/>
+<text text-anchor="middle" x="307" y="-81" font-family="DejaVu Sans" font-size="10.00" fill="#395672">resource_id</text>
+<text text-anchor="middle" x="307" y="-70" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version&#45;&gt;resource_tag -->
+<g data-id="edge4" class="edge">
+<title>resource_version&#45;&gt;resource_tag</title>
+<path fill="none" stroke="#617c96" d="M507.15,-71.29C537.79,-66.28 573.3,-60.48 603.15,-55.6"/>
+<polygon fill="#617c96" stroke="#617c96" points="603.78,-57.8 609.82,-54.51 603.04,-53.31 603.78,-57.8"/>
+<text text-anchor="middle" x="558.5" y="-80" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="558.5" y="-69" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user -->
+<g data-id="node6" class="node">
+<title>user</title>
+<g data-id="a_node6"><a xlink:href="#t_user" xlink:title="用户\nt_user">
+<path fill="#e3edf4" stroke="#e3edf4" d="M52,-68C52,-68 12,-68 12,-68 6,-68 0,-62 0,-56 0,-56 0,-40 0,-40 0,-34 6,-28 12,-28 12,-28 52,-28 52,-28 58,-28 64,-34 64,-40 64,-40 64,-56 64,-56 64,-62 58,-68 52,-68"/>
+<text text-anchor="middle" x="32" y="-51.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">用户</text>
+<text text-anchor="middle" x="32" y="-37.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_user</text>
+</a>
+</g>
+</g>
+<!-- user&#45;&gt;resource -->
+<g data-id="edge1" class="edge">
+<title>user&#45;&gt;resource</title>
+<path fill="none" stroke="#617c96" d="M64.24,-48C89.33,-48 125.09,-48 154.35,-48"/>
+<polygon fill="#617c96" stroke="#617c96" points="154.36,-50.28 160.86,-48 154.36,-45.73 154.36,-50.28"/>
+<text text-anchor="middle" x="112.5" y="-62" font-family="DejaVu Sans" font-size="10.00" fill="#395672">owner_id</text>
+<text text-anchor="middle" x="112.5" y="-51" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+</g>
+</svg>
+
+</div>
+<p><a id="t_category"></a></p>
+<h4 id="t_category-资源分类">t_category　资源分类</h4>
+<p>一个分类可用于多个版本，以稳定编码跨库匹配。</p>
+<p>维护方：资源服务。保留规则：先归档，版本及分类无引用且保留期结束后才清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>code</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>分类编码</td>
+</tr>
+<tr class="odd">
+<td>name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>显示名</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (code)</p>
+<p><strong>被引用于</strong>　<a href="#t_resource_version">t_resource_version</a>（category_id）</p>
+<p><a id="t_tag"></a></p>
+<h4 id="t_tag-检索标签">t_tag　检索标签</h4>
+<p>一个规范化标签，跨库按名称去重。</p>
+<p>维护方：资源服务。保留规则：先归档，版本及分类无引用且保留期结束后才清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>标签名称</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (name)</p>
+<p><strong>被引用于</strong>　<a href="#t_resource_tag">t_resource_tag</a>（tag_id）</p>
+<p><a id="t_resource"></a></p>
+<h4 id="t_resource-资源身份">t_resource　资源身份</h4>
+<p>每行一个步骤、流程或助手。类型固定，所有权可转移。资源身份跨版本不变。</p>
+<p>维护方：资源服务。保留规则：先归档，版本及分类无引用且保留期结束后才清理。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>resource_uuid</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>跨端UUID</td>
+</tr>
+<tr class="odd">
+<td>resource_type</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>资源层级（step / workflow / assistant）</td>
+</tr>
+<tr class="even">
+<td>owner_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>当前所有者</td>
+</tr>
+<tr class="odd">
+<td>created_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>创建时刻</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (resource_uuid)　<strong>查询索引</strong> (owner_id,resource_type)</p>
+<ul>
+<li>(owner_id) → <a href="#t_user">t_user</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_resource_version">t_resource_version</a>（resource_id）、<a href="#t_resource_permission">t_resource_permission</a>（resource_id）</p>
+<p><a id="t_resource_version"></a></p>
+<h4 id="t_resource_version-资源版本">t_resource_version　资源版本</h4>
+<p>每行是一个冻结版本。按三段数字比较版本号，禁止字符串排序。状态独立于上传进度。</p>
+<p>维护方：资源服务。保留规则：先归档，版本及分类无引用且保留期结束后才清理。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>resource_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>所属资源</td>
+</tr>
+<tr class="odd">
+<td>version_no</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>规范化三段版本</td>
+</tr>
+<tr class="even">
+<td>spec_version</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>协议版本</td>
+</tr>
+<tr class="odd">
+<td>category_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>分类</td>
+</tr>
+<tr class="even">
+<td>name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>中文名称</td>
+</tr>
+<tr class="odd">
+<td>name_en</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>英文名称</td>
+</tr>
+<tr class="even">
+<td>description</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>功能与副作用</td>
+</tr>
+<tr class="odd">
+<td>description_en</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>英文描述</td>
+</tr>
+<tr class="even">
+<td>input_note</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>输入总说明</td>
+</tr>
+<tr class="odd">
+<td>output_note</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>结果及空值语义</td>
+</tr>
+<tr class="even">
+<td>changelog</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>变更说明</td>
+</tr>
+<tr class="odd">
+<td>content_hash</td>
+<td>摘要 / TEXT</td>
+<td>否</td>
+<td>规范化内容摘要</td>
+</tr>
+<tr class="even">
+<td>status</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>生命周期（ready / deprecated / disabled / archived）</td>
+</tr>
+<tr class="odd">
+<td>created_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>创建时刻</td>
+</tr>
+<tr class="even">
+<td>updated_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>最近状态变更</td>
+</tr>
+<tr class="odd">
+<td>uploaded_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>服务器接收时刻</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (resource_id,version_no)　<strong>查询索引</strong> (category_id,status)</p>
+<ul>
+<li>(resource_id) → <a href="#t_resource">t_resource</a> (id)</li>
+<li>(category_id) → <a href="#t_category">t_category</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_resource_tag">t_resource_tag</a>（version_id）、<a href="#t_resource_scenario">t_resource_scenario</a>（version_id）、<a href="#t_resource_parameter">t_resource_parameter</a>（version_id）、<a href="#t_step_version">t_step_version</a>（version_id）、<a href="#t_workflow_node">t_workflow_node</a>（parent_id）、<a href="#t_workflow_node">t_workflow_node</a>（child_id）、<a href="#t_workflow_mapping">t_workflow_mapping</a>（parent_id）、<a href="#t_assistant_node">t_assistant_node</a>（parent_id）、<a href="#t_assistant_node">t_assistant_node</a>（child_id）、<a href="#t_assistant_mapping">t_assistant_mapping</a>（parent_id）、<a href="#t_review">t_review</a>（version_id）、<a href="#t_distribution">t_distribution</a>（root_version_id）、<a href="#t_distribution_item">t_distribution_item</a>（version_id）、<a href="#t_dependency_grant">t_dependency_grant</a>（root_version_id）、<a href="#t_dependency_grant">t_dependency_grant</a>（target_version_id）、<a href="#t_execution_policy">t_execution_policy</a>（version_id）、<a href="#t_permit_issue">t_permit_issue</a>（root_version_id）</p>
+<p><a id="t_resource_tag"></a></p>
+<h4 id="t_resource_tag-版本标签">t_resource_tag　版本标签</h4>
+<p>版本和标签的多对多关联。</p>
+<p>维护方：资源服务。保留规则：先归档，版本及分类无引用且保留期结束后才清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>所属资源版本</td>
+</tr>
+<tr class="even">
+<td>tag_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>标签</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (version_id,tag_id)　<strong>查询索引</strong> (tag_id)</p>
+<ul>
+<li>(version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+<li>(tag_id) → <a href="#t_tag">t_tag</a> (id)</li>
+</ul>
+<h3 id="调用说明与参数">3.3　调用说明与参数</h3>
+<div class="chart">
+<svg width="685pt" height="111pt"
+ viewBox="0.00 0.00 685.00 111.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 107)">
+<title>G</title>
+<!-- resource_scenario -->
+<g data-id="node1" class="node">
+<title>resource_scenario</title>
+<g data-id="a_node1"><a xlink:href="#t_resource_scenario" xlink:title="使用场景\nt_resource_scenario">
+<path fill="#115367" stroke="#115367" d="M392.5,-103C392.5,-103 265.5,-103 265.5,-103 259.5,-103 253.5,-97 253.5,-91 253.5,-91 253.5,-75 253.5,-75 253.5,-69 259.5,-63 265.5,-63 265.5,-63 392.5,-63 392.5,-63 398.5,-63 404.5,-69 404.5,-75 404.5,-75 404.5,-91 404.5,-91 404.5,-97 398.5,-103 392.5,-103"/>
+<text text-anchor="middle" x="329" y="-86.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">使用场景</text>
+<text text-anchor="middle" x="329" y="-72.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_scenario</text>
+</a>
+</g>
+</g>
+<!-- resource_parameter -->
+<g data-id="node2" class="node">
+<title>resource_parameter</title>
+<g data-id="a_node2"><a xlink:href="#t_resource_parameter" xlink:title="参数定义\nt_resource_parameter">
+<path fill="#115367" stroke="#115367" d="M398,-40C398,-40 260,-40 260,-40 254,-40 248,-34 248,-28 248,-28 248,-12 248,-12 248,-6 254,0 260,0 260,0 398,0 398,0 404,0 410,-6 410,-12 410,-12 410,-28 410,-28 410,-34 404,-40 398,-40"/>
+<text text-anchor="middle" x="329" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">参数定义</text>
+<text text-anchor="middle" x="329" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_parameter</text>
+</a>
+</g>
+</g>
+<!-- parameter_source -->
+<g data-id="node3" class="node">
+<title>parameter_source</title>
+<g data-id="a_node3"><a xlink:href="#t_parameter_source" xlink:title="参数来源\nt_parameter_source">
+<path fill="#115367" stroke="#115367" d="M665,-40C665,-40 540,-40 540,-40 534,-40 528,-34 528,-28 528,-28 528,-12 528,-12 528,-6 534,0 540,0 540,0 665,0 665,0 671,0 677,-6 677,-12 677,-12 677,-28 677,-28 677,-34 671,-40 665,-40"/>
+<text text-anchor="middle" x="602.5" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">参数来源</text>
+<text text-anchor="middle" x="602.5" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_parameter_source</text>
+</a>
+</g>
+</g>
+<!-- resource_parameter&#45;&gt;parameter_source -->
+<g data-id="edge3" class="edge">
+<title>resource_parameter&#45;&gt;parameter_source</title>
+<path fill="none" stroke="#617c96" d="M410.36,-20C445.25,-20 486.03,-20 520.94,-20"/>
+<polygon fill="#617c96" stroke="#617c96" points="521.34,-22.28 527.84,-20 521.34,-17.73 521.34,-22.28"/>
+<text text-anchor="middle" x="469" y="-34" font-family="DejaVu Sans" font-size="10.00" fill="#395672">parameter_id</text>
+<text text-anchor="middle" x="469" y="-23" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version -->
+<g data-id="node4" class="node">
+<title>resource_version</title>
+<g data-id="a_node4"><a xlink:href="#t_resource_version" xlink:title="资源版本\nt_resource_version">
+<path fill="#e3edf4" stroke="#e3edf4" d="M133,-72C133,-72 12,-72 12,-72 6,-72 0,-66 0,-60 0,-60 0,-44 0,-44 0,-38 6,-32 12,-32 12,-32 133,-32 133,-32 139,-32 145,-38 145,-44 145,-44 145,-60 145,-60 145,-66 139,-72 133,-72"/>
+<text text-anchor="middle" x="72.5" y="-55.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">资源版本</text>
+<text text-anchor="middle" x="72.5" y="-41.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_resource_version</text>
+</a>
+</g>
+</g>
+<!-- resource_version&#45;&gt;resource_scenario -->
+<g data-id="edge1" class="edge">
+<title>resource_version&#45;&gt;resource_scenario</title>
+<path fill="none" stroke="#617c96" d="M145.07,-60.72C176.77,-64.58 214.22,-69.14 246.94,-73.13"/>
+<polygon fill="#617c96" stroke="#617c96" points="246.7,-75.39 253.42,-73.92 247.25,-70.87 246.7,-75.39"/>
+<text text-anchor="middle" x="196.5" y="-83" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="196.5" y="-72" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version&#45;&gt;resource_parameter -->
+<g data-id="edge2" class="edge">
+<title>resource_version&#45;&gt;resource_parameter</title>
+<path fill="none" stroke="#617c96" d="M145.07,-40.61C153.79,-39.34 162.59,-38.1 171,-37 193.64,-34.03 218.16,-31.2 240.95,-28.72"/>
+<polygon fill="#617c96" stroke="#617c96" points="241.43,-30.96 247.64,-28 240.94,-26.44 241.43,-30.96"/>
+<text text-anchor="middle" x="196.5" y="-51" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="196.5" y="-40" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+</g>
+</svg>
+
+</div>
+<p><a id="t_resource_scenario"></a></p>
+<h4 id="t_resource_scenario-使用场景">t_resource_scenario　使用场景</h4>
+<p>每行一个场景。每个可调用版本至少一条，由发布事务校验。</p>
+<p>维护方：版本提交服务。保留规则：跟随不可变版本保留，清除映射后才能清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>所属资源版本</td>
+</tr>
+<tr class="even">
+<td>position PK</td>
+<td>正数 / INTEGER</td>
+<td>否</td>
+<td>显示顺序</td>
+</tr>
+<tr class="odd">
+<td>scenario_text</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>任务意图与适用条件</td>
+</tr>
+<tr class="even">
+<td>exclusion_note</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>不适用边界</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (version_id,position)</p>
+<ul>
+<li>(version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+</ul>
+<p><a id="t_resource_parameter"></a></p>
+<h4 id="t_resource_parameter-参数定义">t_resource_parameter　参数定义</h4>
+<p>每行一个公开输入或输出字段，含嵌套属性。完整路径标识层次，空接口由版本的总说明解释。</p>
+<p>维护方：版本提交服务。保留规则：跟随不可变版本保留，清除映射后才能清理。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>version_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>所属资源版本</td>
+</tr>
+<tr class="odd">
+<td>direction</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>参数方向（input / output）</td>
+</tr>
+<tr class="even">
+<td>field_path</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>JSON指针路径</td>
+</tr>
+<tr class="odd">
+<td>title</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>显示名</td>
+</tr>
+<tr class="even">
+<td>description</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>参数含义及空值语义</td>
+</tr>
+<tr class="odd">
+<td>data_type</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>基本类型（string / integer / number / boolean / array / object / null）</td>
+</tr>
+<tr class="even">
+<td>business_type</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>文件等业务类型</td>
+</tr>
+<tr class="odd">
+<td>unit</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>单位</td>
+</tr>
+<tr class="even">
+<td>is_required</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>是否必填</td>
+</tr>
+<tr class="odd">
+<td>is_nullable</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>是否允许空值</td>
+</tr>
+<tr class="even">
+<td>is_sensitive</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>是否脱敏</td>
+</tr>
+<tr class="odd">
+<td>default_json</td>
+<td>JSON / TEXT</td>
+<td>是</td>
+<td>类型化默认值</td>
+</tr>
+<tr class="even">
+<td>rules_json</td>
+<td>JSON / TEXT</td>
+<td>是</td>
+<td>范围枚举与数组限制</td>
+</tr>
+<tr class="odd">
+<td>ui_json</td>
+<td>JSON / TEXT</td>
+<td>是</td>
+<td>表单组件与布局</td>
+</tr>
+<tr class="even">
+<td>position</td>
+<td>计数 / INTEGER</td>
+<td>否</td>
+<td>显示序号</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (version_id,direction,field_path)</p>
+<ul>
+<li>(version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_parameter_source">t_parameter_source</a>（parameter_id）、<a href="#t_workflow_mapping">t_workflow_mapping</a>（target_param）、<a href="#t_workflow_mapping">t_workflow_mapping</a>（source_param）、<a href="#t_assistant_mapping">t_assistant_mapping</a>（target_param）、<a href="#t_assistant_mapping">t_assistant_mapping</a>（source_param）</p>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>substr(field_path,1,1)='/'</code></li>
+<li><code>is_sensitive=0 OR default_json IS NULL</code></li>
+</ul>
+<p><a id="t_parameter_source"></a></p>
+<h4 id="t_parameter_source-参数来源">t_parameter_source　参数来源</h4>
+<p>输入允许的来源白名单。输出不建记录，保存时验证选定来源在白名单内。</p>
+<p>维护方：版本提交服务。保留规则：跟随不可变版本保留，清除映射后才能清理。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>parameter_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>输入参数</td>
+</tr>
+<tr class="even">
+<td>source_kind PK</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>允许的绑定方式（constant / upstream / parent_input / context / user_input / credential / default）</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (parameter_id,source_kind)</p>
+<ul>
+<li>(parameter_id) → <a href="#t_resource_parameter">t_resource_parameter</a> (id)</li>
+</ul>
+<h3 id="步骤与脚本">3.4　步骤与脚本</h3>
+<div class="chart">
+<svg width="624pt" height="237pt"
+ viewBox="0.00 0.00 624.00 237.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 233)">
+<title>G</title>
+<!-- step_version -->
+<g data-id="node1" class="node">
+<title>step_version</title>
+<g data-id="a_node1"><a xlink:href="#t_step_version" xlink:title="步骤运行配置\nt_step_version">
+<path fill="#115367" stroke="#115367" d="M353,-134C353,-134 260,-134 260,-134 254,-134 248,-128 248,-122 248,-122 248,-106 248,-106 248,-100 254,-94 260,-94 260,-94 353,-94 353,-94 359,-94 365,-100 365,-106 365,-106 365,-122 365,-122 365,-128 359,-134 353,-134"/>
+<text text-anchor="middle" x="306.5" y="-117.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">步骤运行配置</text>
+<text text-anchor="middle" x="306.5" y="-103.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_step_version</text>
+</a>
+</g>
+</g>
+<!-- script_file -->
+<g data-id="node2" class="node">
+<title>script_file</title>
+<g data-id="a_node2"><a xlink:href="#t_script_file" xlink:title="脚本索引\nt_script_file">
+<path fill="#115367" stroke="#115367" d="M579,-229C579,-229 505,-229 505,-229 499,-229 493,-223 493,-217 493,-217 493,-201 493,-201 493,-195 499,-189 505,-189 505,-189 579,-189 579,-189 585,-189 591,-195 591,-201 591,-201 591,-217 591,-217 591,-223 585,-229 579,-229"/>
+<text text-anchor="middle" x="542" y="-212.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">脚本索引</text>
+<text text-anchor="middle" x="542" y="-198.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_script_file</text>
+</a>
+</g>
+</g>
+<!-- step_version&#45;&gt;script_file -->
+<g data-id="edge2" class="edge">
+<title>step_version&#45;&gt;script_file</title>
+<path fill="none" stroke="#617c96" d="M342.66,-134.1C357.34,-142.08 374.74,-151.01 391,-158 422.01,-171.34 457.75,-183.61 486.57,-192.77"/>
+<polygon fill="#617c96" stroke="#617c96" points="486.11,-195.01 492.99,-194.8 487.47,-190.67 486.11,-195.01"/>
+<text text-anchor="middle" x="416.5" y="-190" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="416.5" y="-179" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..1</text>
+</g>
+<!-- step_dependency -->
+<g data-id="node3" class="node">
+<title>step_dependency</title>
+<g data-id="a_node3"><a xlink:href="#t_step_dependency" xlink:title="依赖声明\nt_step_dependency">
+<path fill="#115367" stroke="#115367" d="M604,-166C604,-166 480,-166 480,-166 474,-166 468,-160 468,-154 468,-154 468,-138 468,-138 468,-132 474,-126 480,-126 480,-126 604,-126 604,-126 610,-126 616,-132 616,-138 616,-138 616,-154 616,-154 616,-160 610,-166 604,-166"/>
+<text text-anchor="middle" x="542" y="-149.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">依赖声明</text>
+<text text-anchor="middle" x="542" y="-135.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_step_dependency</text>
+</a>
+</g>
+</g>
+<!-- step_version&#45;&gt;step_dependency -->
+<g data-id="edge3" class="edge">
+<title>step_version&#45;&gt;step_dependency</title>
+<path fill="none" stroke="#617c96" d="M365.22,-121.91C394.09,-125.87 429.5,-130.72 460.95,-135.03"/>
+<polygon fill="#617c96" stroke="#617c96" points="460.85,-137.31 467.6,-135.94 461.47,-132.8 460.85,-137.31"/>
+<text text-anchor="middle" x="416.5" y="-145" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="416.5" y="-134" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- step_platform -->
+<g data-id="node4" class="node">
+<title>step_platform</title>
+<g data-id="a_node4"><a xlink:href="#t_step_platform" xlink:title="支持系统\nt_step_platform">
+<path fill="#115367" stroke="#115367" d="M592,-103C592,-103 492,-103 492,-103 486,-103 480,-97 480,-91 480,-91 480,-75 480,-75 480,-69 486,-63 492,-63 492,-63 592,-63 592,-63 598,-63 604,-69 604,-75 604,-75 604,-91 604,-91 604,-97 598,-103 592,-103"/>
+<text text-anchor="middle" x="542" y="-86.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">支持系统</text>
+<text text-anchor="middle" x="542" y="-72.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_step_platform</text>
+</a>
+</g>
+</g>
+<!-- step_version&#45;&gt;step_platform -->
+<g data-id="edge4" class="edge">
+<title>step_version&#45;&gt;step_platform</title>
+<path fill="none" stroke="#617c96" d="M365.27,-100.56C373.87,-98.85 382.64,-97.26 391,-96 417.81,-91.97 447.51,-89.07 473.37,-87.04"/>
+<polygon fill="#617c96" stroke="#617c96" points="473.55,-89.31 479.85,-86.55 473.2,-84.78 473.55,-89.31"/>
+<text text-anchor="middle" x="416.5" y="-110" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="416.5" y="-99" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- step_capability -->
+<g data-id="node5" class="node">
+<title>step_capability</title>
+<g data-id="a_node5"><a xlink:href="#t_step_capability" xlink:title="本机操作能力\nt_step_capability">
+<path fill="#115367" stroke="#115367" d="M596,-40C596,-40 488,-40 488,-40 482,-40 476,-34 476,-28 476,-28 476,-12 476,-12 476,-6 482,0 488,0 488,0 596,0 596,0 602,0 608,-6 608,-12 608,-12 608,-28 608,-28 608,-34 602,-40 596,-40"/>
+<text text-anchor="middle" x="542" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">本机操作能力</text>
+<text text-anchor="middle" x="542" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_step_capability</text>
+</a>
+</g>
+</g>
+<!-- step_version&#45;&gt;step_capability -->
+<g data-id="edge5" class="edge">
+<title>step_version&#45;&gt;step_capability</title>
+<path fill="none" stroke="#617c96" d="M336.2,-93.81C351.85,-83.5 371.87,-71.4 391,-63 415.81,-52.11 444.13,-43.16 469.43,-36.3"/>
+<polygon fill="#617c96" stroke="#617c96" points="470.1,-38.48 475.8,-34.61 468.93,-34.08 470.1,-38.48"/>
+<text text-anchor="middle" x="416.5" y="-77" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="416.5" y="-66" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version -->
+<g data-id="node6" class="node">
+<title>resource_version</title>
+<g data-id="a_node6"><a xlink:href="#t_resource_version" xlink:title="资源版本\nt_resource_version">
+<path fill="#e3edf4" stroke="#e3edf4" d="M133,-134C133,-134 12,-134 12,-134 6,-134 0,-128 0,-122 0,-122 0,-106 0,-106 0,-100 6,-94 12,-94 12,-94 133,-94 133,-94 139,-94 145,-100 145,-106 145,-106 145,-122 145,-122 145,-128 139,-134 133,-134"/>
+<text text-anchor="middle" x="72.5" y="-117.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">资源版本</text>
+<text text-anchor="middle" x="72.5" y="-103.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_resource_version</text>
+</a>
+</g>
+</g>
+<!-- resource_version&#45;&gt;step_version -->
+<g data-id="edge1" class="edge">
+<title>resource_version&#45;&gt;step_version</title>
+<path fill="none" stroke="#617c96" d="M145,-114C175.7,-114 211.29,-114 241.15,-114"/>
+<polygon fill="#617c96" stroke="#617c96" points="241.33,-116.28 247.83,-114 241.33,-111.73 241.33,-116.28"/>
+<text text-anchor="middle" x="196.5" y="-128" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="196.5" y="-117" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..1</text>
+</g>
+</g>
+</svg>
+
+</div>
+<p><a id="t_step_version"></a></p>
+<h4 id="t_step_version-步骤运行配置">t_step_version　步骤运行配置</h4>
+<p>仅步骤版本可有此明细，主键同时引用公共版本。协议固定 Python、main.py 与 execute。</p>
+<p>维护方：步骤服务。保留规则：随版本冻结，所有引用释放后再删除文件及索引。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>所属资源版本</td>
+</tr>
+<tr class="even">
+<td>python_spec</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>Python版本约束</td>
+</tr>
+<tr class="odd">
+<td>timeout_seconds</td>
+<td>正数 / INTEGER</td>
+<td>否</td>
+<td>单次超时秒数</td>
+</tr>
+<tr class="even">
+<td>max_retries</td>
+<td>计数 / INTEGER</td>
+<td>否</td>
+<td>额外尝试次数</td>
+</tr>
+<tr class="odd">
+<td>retry_interval_seconds</td>
+<td>计数 / INTEGER</td>
+<td>否</td>
+<td>重试等待秒数</td>
+</tr>
+<tr class="even">
+<td>is_idempotent</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>是否幂等</td>
+</tr>
+<tr class="odd">
+<td>is_confirmation_required</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>是否强制确认</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (version_id)</p>
+<ul>
+<li>(version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_script_file">t_script_file</a>（version_id）、<a href="#t_step_dependency">t_step_dependency</a>（version_id）、<a href="#t_step_platform">t_step_platform</a>（version_id）、<a href="#t_step_capability">t_step_capability</a>（version_id）</p>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>is_idempotent=1 OR max_retries=0</code></li>
+</ul>
+<p><a id="t_script_file"></a></p>
+<h4 id="t_script_file-脚本索引">t_script_file　脚本索引</h4>
+<p>每个完整步骤版本恰有一个脚本。只存索引，步骤即代码块。</p>
+<p>维护方：步骤服务。保留规则：随版本冻结，所有引用释放后再删除文件及索引。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>步骤版本</td>
+</tr>
+<tr class="even">
+<td>storage_key</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>服务端文件相对键或OSS键</td>
+</tr>
+<tr class="odd">
+<td>sha256</td>
+<td>摘要 / TEXT</td>
+<td>否</td>
+<td>脚本字节摘要</td>
+</tr>
+<tr class="even">
+<td>size_bytes</td>
+<td>计数 / INTEGER</td>
+<td>否</td>
+<td>文件字节数</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (version_id)　<strong>UK</strong> (storage_key)</p>
+<ul>
+<li>(version_id) → <a href="#t_step_version">t_step_version</a> (version_id)</li>
+</ul>
+<p><a id="t_step_dependency"></a></p>
+<h4 id="t_step_dependency-依赖声明">t_step_dependency　依赖声明</h4>
+<p>每个步骤版本每个规范化包名只允许一个精确版本。</p>
+<p>维护方：步骤服务。保留规则：随版本冻结，所有引用释放后再删除文件及索引。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>步骤版本</td>
+</tr>
+<tr class="even">
+<td>package_name PK</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>规范化包名</td>
+</tr>
+<tr class="odd">
+<td>package_version</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>锁定版本</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (version_id,package_name)</p>
+<ul>
+<li>(version_id) → <a href="#t_step_version">t_step_version</a> (version_id)</li>
+</ul>
+<p><a id="t_step_platform"></a></p>
+<h4 id="t_step_platform-支持系统">t_step_platform　支持系统</h4>
+<p>一行一个可运行系统，发布至少选一个。</p>
+<p>维护方：步骤服务。保留规则：随版本冻结，所有引用释放后再删除文件及索引。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>步骤版本</td>
+</tr>
+<tr class="even">
+<td>platform PK</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>系统（windows / macos）</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (version_id,platform)</p>
+<ul>
+<li>(version_id) → <a href="#t_step_version">t_step_version</a> (version_id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_step_requirement">t_step_requirement</a>（version_id,platform）、<a href="#t_step_wheel">t_step_wheel</a>（version_id,platform）</p>
+<p><a id="t_step_capability"></a></p>
+<h4 id="t_step_capability-本机操作能力">t_step_capability　本机操作能力</h4>
+<p>只登记声明需要的能力，缺行表示未声明。与平台角色权限分开。</p>
+<p>维护方：步骤服务。保留规则：随版本冻结，所有引用释放后再删除文件及索引。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>步骤版本</td>
+</tr>
+<tr class="even">
+<td>capability PK</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>操作能力（file_read / file_write / file_delete / network / clipboard / desktop_control / subprocess / database）</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (version_id,capability)</p>
+<ul>
+<li>(version_id) → <a href="#t_step_version">t_step_version</a> (version_id)</li>
+</ul>
+<h3 id="流程编排">3.5　流程编排</h3>
+<div class="chart">
+<svg width="693pt" height="300pt"
+ viewBox="0.00 0.00 693.00 300.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 296)">
+<title>G</title>
+<!-- workflow_node -->
+<g data-id="node1" class="node">
+<title>workflow_node</title>
+<g data-id="a_node1"><a xlink:href="#t_workflow_node" xlink:title="流程节点\nt_workflow_node">
+<path fill="#115367" stroke="#115367" d="M379.5,-207C379.5,-207 268.5,-207 268.5,-207 262.5,-207 256.5,-201 256.5,-195 256.5,-195 256.5,-179 256.5,-179 256.5,-173 262.5,-167 268.5,-167 268.5,-167 379.5,-167 379.5,-167 385.5,-167 391.5,-173 391.5,-179 391.5,-179 391.5,-195 391.5,-195 391.5,-201 385.5,-207 379.5,-207"/>
+<text text-anchor="middle" x="324" y="-190.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">流程节点</text>
+<text text-anchor="middle" x="324" y="-176.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_workflow_node</text>
+</a>
+</g>
+</g>
+<!-- workflow_edge -->
+<g data-id="node2" class="node">
+<title>workflow_edge</title>
+<g data-id="a_node2"><a xlink:href="#t_workflow_edge" xlink:title="流程连线\nt_workflow_edge">
+<path fill="#115367" stroke="#115367" d="M660.5,-282C660.5,-282 551.5,-282 551.5,-282 545.5,-282 539.5,-276 539.5,-270 539.5,-270 539.5,-254 539.5,-254 539.5,-248 545.5,-242 551.5,-242 551.5,-242 660.5,-242 660.5,-242 666.5,-242 672.5,-248 672.5,-254 672.5,-254 672.5,-270 672.5,-270 672.5,-276 666.5,-282 660.5,-282"/>
+<text text-anchor="middle" x="606" y="-265.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">流程连线</text>
+<text text-anchor="middle" x="606" y="-251.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_workflow_edge</text>
+</a>
+</g>
+</g>
+<!-- workflow_node&#45;&gt;workflow_edge -->
+<g data-id="edge3" class="edge">
+<title>workflow_node&#45;&gt;workflow_edge</title>
+<path fill="none" stroke="#617c96" d="M346.06,-207.23C366.09,-224.97 397.99,-249.52 431,-260 463.26,-270.24 500.61,-271.9 532.41,-270.53"/>
+<polygon fill="#617c96" stroke="#617c96" points="532.73,-272.79 539.11,-270.19 532.5,-268.24 532.73,-272.79"/>
+<text text-anchor="middle" x="466" y="-284" font-family="DejaVu Sans" font-size="10.00" fill="#395672">from_node</text>
+<text text-anchor="middle" x="466" y="-273" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- workflow_node&#45;&gt;workflow_edge -->
+<g data-id="edge4" class="edge">
+<title>workflow_node&#45;&gt;workflow_edge</title>
+<path fill="none" stroke="#617c96" d="M391.51,-204.11C424.48,-212.66 464.87,-223.24 501,-233 511.36,-235.8 522.29,-238.8 533.02,-241.76"/>
+<polygon fill="#617c96" stroke="#617c96" points="532.43,-243.96 539.3,-243.51 533.65,-239.58 532.43,-243.96"/>
+<text text-anchor="middle" x="466" y="-247" font-family="DejaVu Sans" font-size="10.00" fill="#395672">to_node</text>
+<text text-anchor="middle" x="466" y="-236" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- workflow_mapping -->
+<g data-id="node3" class="node">
+<title>workflow_mapping</title>
+<g data-id="a_node3"><a xlink:href="#t_workflow_mapping" xlink:title="流程参数映射\nt_workflow_mapping">
+<path fill="#115367" stroke="#115367" d="M673,-117C673,-117 539,-117 539,-117 533,-117 527,-111 527,-105 527,-105 527,-89 527,-89 527,-83 533,-77 539,-77 539,-77 673,-77 673,-77 679,-77 685,-83 685,-89 685,-89 685,-105 685,-105 685,-111 679,-117 673,-117"/>
+<text text-anchor="middle" x="606" y="-100.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">流程参数映射</text>
+<text text-anchor="middle" x="606" y="-86.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_workflow_mapping</text>
+</a>
+</g>
+</g>
+<!-- workflow_node&#45;&gt;workflow_mapping -->
+<g data-id="edge8" class="edge">
+<title>workflow_node&#45;&gt;workflow_mapping</title>
+<path fill="none" stroke="#617c96" d="M391.72,-182.96C425.28,-179.39 466.13,-172.67 501,-160 526.75,-150.64 553.13,-134.58 572.87,-121.02"/>
+<polygon fill="#617c96" stroke="#617c96" points="574.23,-122.85 578.26,-117.26 571.62,-119.11 574.23,-122.85"/>
+<text text-anchor="middle" x="466" y="-190" font-family="DejaVu Sans" font-size="10.00" fill="#395672">target_node</text>
+<text text-anchor="middle" x="466" y="-179" font-family="DejaVu Sans" font-size="10.00" fill="#395672">0..1 → 0..N</text>
+</g>
+<!-- workflow_node&#45;&gt;workflow_mapping -->
+<g data-id="edge9" class="edge">
+<title>workflow_node&#45;&gt;workflow_mapping</title>
+<path fill="none" stroke="#617c96" d="M358.82,-166.83C379.14,-155.47 405.86,-141.82 431,-133 459.41,-123.03 491.46,-115.42 520.23,-109.84"/>
+<polygon fill="#617c96" stroke="#617c96" points="520.74,-112.05 526.7,-108.6 519.89,-107.58 520.74,-112.05"/>
+<text text-anchor="middle" x="466" y="-147" font-family="DejaVu Sans" font-size="10.00" fill="#395672">source_node</text>
+<text text-anchor="middle" x="466" y="-136" font-family="DejaVu Sans" font-size="10.00" fill="#395672">0..1 → 0..N</text>
+</g>
+<!-- resource_version -->
+<g data-id="node4" class="node">
+<title>resource_version</title>
+<g data-id="a_node4"><a xlink:href="#t_resource_version" xlink:title="资源版本\nt_resource_version">
+<path fill="#e3edf4" stroke="#e3edf4" d="M133,-157C133,-157 12,-157 12,-157 6,-157 0,-151 0,-145 0,-145 0,-129 0,-129 0,-123 6,-117 12,-117 12,-117 133,-117 133,-117 139,-117 145,-123 145,-129 145,-129 145,-145 145,-145 145,-151 139,-157 133,-157"/>
+<text text-anchor="middle" x="72.5" y="-140.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">资源版本</text>
+<text text-anchor="middle" x="72.5" y="-126.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_resource_version</text>
+</a>
+</g>
+</g>
+<!-- resource_version&#45;&gt;workflow_node -->
+<g data-id="edge1" class="edge">
+<title>resource_version&#45;&gt;workflow_node</title>
+<path fill="none" stroke="#617c96" d="M145.02,-154.35C153.75,-156.33 162.57,-158.26 171,-160 196.54,-165.28 224.62,-170.44 249.63,-174.82"/>
+<polygon fill="#617c96" stroke="#617c96" points="249.46,-177.1 256.26,-175.97 250.24,-172.62 249.46,-177.1"/>
+<text text-anchor="middle" x="194" y="-182" font-family="DejaVu Sans" font-size="10.00" fill="#395672">parent_id</text>
+<text text-anchor="middle" x="194" y="-171" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version&#45;&gt;workflow_node -->
+<g data-id="edge2" class="edge">
+<title>resource_version&#45;&gt;workflow_node</title>
+<path fill="none" stroke="#617c96" d="M145.06,-127.69C168.28,-126.6 193.98,-127.47 217,-133 241.86,-138.97 267.46,-151.79 287.27,-163.44"/>
+<polygon fill="#617c96" stroke="#617c96" points="286.22,-165.46 292.97,-166.85 288.56,-161.56 286.22,-165.46"/>
+<text text-anchor="middle" x="194" y="-147" font-family="DejaVu Sans" font-size="10.00" fill="#395672">child_id</text>
+<text text-anchor="middle" x="194" y="-136" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version&#45;&gt;workflow_mapping -->
+<g data-id="edge5" class="edge">
+<title>resource_version&#45;&gt;workflow_mapping</title>
+<path fill="none" stroke="#617c96" d="M145.02,-125.2C153.75,-124 162.57,-122.89 171,-122 291.88,-109.25 432.44,-102.65 520.07,-99.5"/>
+<polygon fill="#617c96" stroke="#617c96" points="520.39,-101.77 526.81,-99.27 520.23,-97.22 520.39,-101.77"/>
+<text text-anchor="middle" x="324" y="-129" font-family="DejaVu Sans" font-size="10.00" fill="#395672">parent_id</text>
+<text text-anchor="middle" x="324" y="-118" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_parameter -->
+<g data-id="node5" class="node">
+<title>resource_parameter</title>
+<g data-id="a_node5"><a xlink:href="#t_resource_parameter" xlink:title="参数定义\nt_resource_parameter">
+<path fill="#e3edf4" stroke="#e3edf4" d="M393,-40C393,-40 255,-40 255,-40 249,-40 243,-34 243,-28 243,-28 243,-12 243,-12 243,-6 249,0 255,0 255,0 393,0 393,0 399,0 405,-6 405,-12 405,-12 405,-28 405,-28 405,-34 399,-40 393,-40"/>
+<text text-anchor="middle" x="324" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">参数定义</text>
+<text text-anchor="middle" x="324" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_resource_parameter</text>
+</a>
+</g>
+</g>
+<!-- resource_parameter&#45;&gt;workflow_mapping -->
+<g data-id="edge6" class="edge">
+<title>resource_parameter&#45;&gt;workflow_mapping</title>
+<path fill="none" stroke="#617c96" d="M405.35,-34.77C435.58,-41 470.11,-48.93 501,-58 517.09,-62.73 534.25,-68.74 549.89,-74.62"/>
+<polygon fill="#617c96" stroke="#617c96" points="549.15,-76.78 556.04,-76.96 550.77,-72.52 549.15,-76.78"/>
+<text text-anchor="middle" x="466" y="-72" font-family="DejaVu Sans" font-size="10.00" fill="#395672">target_param</text>
+<text text-anchor="middle" x="466" y="-61" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_parameter&#45;&gt;workflow_mapping -->
+<g data-id="edge7" class="edge">
+<title>resource_parameter&#45;&gt;workflow_mapping</title>
+<path fill="none" stroke="#617c96" d="M405.28,-5.09C435.98,-2.5 470.85,-3.44 501,-14 533.56,-25.4 563.53,-51.75 582.84,-71.72"/>
+<polygon fill="#617c96" stroke="#617c96" points="581.39,-73.5 587.52,-76.65 584.69,-70.37 581.39,-73.5"/>
+<text text-anchor="middle" x="466" y="-28" font-family="DejaVu Sans" font-size="10.00" fill="#395672">source_param</text>
+<text text-anchor="middle" x="466" y="-17" font-family="DejaVu Sans" font-size="10.00" fill="#395672">0..1 → 0..N</text>
+</g>
+</g>
+</svg>
+
+</div>
+<p><a id="t_workflow_node"></a></p>
+<h4 id="t_workflow_node-流程节点">t_workflow_node　流程节点</h4>
+<p>一个步骤实例锁定一个步骤版本，允许重复引用。按序号串行执行，边必须与序号相符。</p>
+<p>维护方：流程服务。保留规则：随流程版本保留，先移除映射、边，再清理节点。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>parent_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>流程版本</td>
+</tr>
+<tr class="even">
+<td>node_id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>父版本内实例编号</td>
+</tr>
+<tr class="odd">
+<td>child_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>被引用的步骤版本</td>
+</tr>
+<tr class="even">
+<td>position</td>
+<td>正数 / INTEGER</td>
+<td>否</td>
+<td>顺序号</td>
+</tr>
+<tr class="odd">
+<td>label</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>节点别名</td>
+</tr>
+<tr class="even">
+<td>canvas_x</td>
+<td>实数 / REAL</td>
+<td>否</td>
+<td>画布横坐标</td>
+</tr>
+<tr class="odd">
+<td>canvas_y</td>
+<td>实数 / REAL</td>
+<td>否</td>
+<td>画布纵坐标</td>
+</tr>
+<tr class="even">
+<td>is_confirmation_required</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>节点额外确认</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (parent_id,node_id)　<strong>UK</strong> (parent_id,position)　<strong>查询索引</strong> (child_id,parent_id)</p>
+<ul>
+<li>(parent_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+<li>(child_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_workflow_edge">t_workflow_edge</a>（parent_id,from_node）、<a href="#t_workflow_edge">t_workflow_edge</a>（parent_id,to_node）、<a href="#t_workflow_mapping">t_workflow_mapping</a>（parent_id,target_node）、<a href="#t_workflow_mapping">t_workflow_mapping</a>（parent_id,source_node）</p>
+<p><a id="t_workflow_edge"></a></p>
+<h4 id="t_workflow_edge-流程连线">t_workflow_edge　流程连线</h4>
+<p>一个有向控制依赖。两端必须属于同一父版本，禁止自环。全图无环由提交前拓扑检查保证。</p>
+<p>维护方：流程服务。保留规则：随流程版本保留，先移除映射、边，再清理节点。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>parent_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>父版本</td>
+</tr>
+<tr class="even">
+<td>from_node PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>前驱</td>
+</tr>
+<tr class="odd">
+<td>to_node PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>后继</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (parent_id,from_node,to_node)　<strong>查询索引</strong> (parent_id,to_node)</p>
+<ul>
+<li>(parent_id,from_node) → <a href="#t_workflow_node">t_workflow_node</a> (parent_id,node_id)</li>
+<li>(parent_id,to_node) → <a href="#t_workflow_node">t_workflow_node</a> (parent_id,node_id)</li>
+</ul>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>from_node&lt;&gt;to_node</code></li>
+</ul>
+<p><a id="t_workflow_mapping"></a></p>
+<h4 id="t_workflow_mapping-流程参数映射">t_workflow_mapping　流程参数映射</h4>
+<p>每个目标只有一条绑定。目标范围为 @output 时回填父级输出，否则等于目标节点 ID。来源节点为空时可指向父输入或非节点来源。</p>
+<p>维护方：流程服务。保留规则：随流程版本保留，先移除映射、边，再清理节点。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>parent_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>流程版本</td>
+</tr>
+<tr class="even">
+<td>target_scope PK</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>非空目标范围</td>
+</tr>
+<tr class="odd">
+<td>target_node FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>目标实例</td>
+</tr>
+<tr class="even">
+<td>target_param PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>目标参数</td>
+</tr>
+<tr class="odd">
+<td>source_kind</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>来源类别（constant / upstream / parent_input / context / user_input / credential / default）</td>
+</tr>
+<tr class="even">
+<td>source_node FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>来源实例</td>
+</tr>
+<tr class="odd">
+<td>source_param FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>上游输出或父输入</td>
+</tr>
+<tr class="even">
+<td>constant_json</td>
+<td>JSON / TEXT</td>
+<td>是</td>
+<td>类型化固定值</td>
+</tr>
+<tr class="odd">
+<td>reference_key</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>上下文键或凭据别名</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (parent_id,target_scope,target_param)　<strong>查询索引</strong> (parent_id,source_node)</p>
+<ul>
+<li>(parent_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+<li>(target_param) → <a href="#t_resource_parameter">t_resource_parameter</a> (id)</li>
+<li>(source_param) → <a href="#t_resource_parameter">t_resource_parameter</a> (id)</li>
+<li>(parent_id,target_node) → <a href="#t_workflow_node">t_workflow_node</a> (parent_id,node_id)</li>
+<li>(parent_id,source_node) → <a href="#t_workflow_node">t_workflow_node</a> (parent_id,node_id)</li>
+</ul>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>(target_node IS NULL AND target_scope='@output') OR (target_node IS NOT NULL AND target_scope=target_node AND target_scope&lt;&gt;'@output')</code></li>
+<li><code>(source_kind='upstream')=(source_node IS NOT NULL)</code></li>
+<li><code>(source_kind IN ('upstream','parent_input'))=(source_param IS NOT NULL)</code></li>
+<li><code>(source_kind='constant')=(constant_json IS NOT NULL)</code></li>
+<li><code>(source_kind IN ('context','credential'))=(reference_key IS NOT NULL)</code></li>
+</ul>
+<h3 id="助手编排">3.6　助手编排</h3>
+<div class="chart">
+<svg width="690pt" height="300pt"
+ viewBox="0.00 0.00 690.00 300.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 296)">
+<title>G</title>
+<!-- assistant_node -->
+<g data-id="node1" class="node">
+<title>assistant_node</title>
+<g data-id="a_node1"><a xlink:href="#t_assistant_node" xlink:title="助手节点\nt_assistant_node">
+<path fill="#115367" stroke="#115367" d="M378,-207C378,-207 270,-207 270,-207 264,-207 258,-201 258,-195 258,-195 258,-179 258,-179 258,-173 264,-167 270,-167 270,-167 378,-167 378,-167 384,-167 390,-173 390,-179 390,-179 390,-195 390,-195 390,-201 384,-207 378,-207"/>
+<text text-anchor="middle" x="324" y="-190.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">助手节点</text>
+<text text-anchor="middle" x="324" y="-176.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_assistant_node</text>
+</a>
+</g>
+</g>
+<!-- assistant_edge -->
+<g data-id="node2" class="node">
+<title>assistant_edge</title>
+<g data-id="a_node2"><a xlink:href="#t_assistant_edge" xlink:title="助手连线\nt_assistant_edge">
+<path fill="#115367" stroke="#115367" d="M657.5,-282C657.5,-282 551.5,-282 551.5,-282 545.5,-282 539.5,-276 539.5,-270 539.5,-270 539.5,-254 539.5,-254 539.5,-248 545.5,-242 551.5,-242 551.5,-242 657.5,-242 657.5,-242 663.5,-242 669.5,-248 669.5,-254 669.5,-254 669.5,-270 669.5,-270 669.5,-276 663.5,-282 657.5,-282"/>
+<text text-anchor="middle" x="604.5" y="-265.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">助手连线</text>
+<text text-anchor="middle" x="604.5" y="-251.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_assistant_edge</text>
+</a>
+</g>
+</g>
+<!-- assistant_node&#45;&gt;assistant_edge -->
+<g data-id="edge3" class="edge">
+<title>assistant_node&#45;&gt;assistant_edge</title>
+<path fill="none" stroke="#617c96" d="M346.06,-207.23C366.09,-224.97 397.99,-249.52 431,-260 463.38,-270.28 500.93,-271.84 532.72,-270.39"/>
+<polygon fill="#617c96" stroke="#617c96" points="533.04,-272.65 539.41,-270.04 532.8,-268.11 533.04,-272.65"/>
+<text text-anchor="middle" x="466" y="-284" font-family="DejaVu Sans" font-size="10.00" fill="#395672">from_node</text>
+<text text-anchor="middle" x="466" y="-273" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- assistant_node&#45;&gt;assistant_edge -->
+<g data-id="edge4" class="edge">
+<title>assistant_node&#45;&gt;assistant_edge</title>
+<path fill="none" stroke="#617c96" d="M390.28,-203.73C423.47,-212.32 464.43,-223.05 501,-233 511.37,-235.82 522.31,-238.86 533.03,-241.86"/>
+<polygon fill="#617c96" stroke="#617c96" points="532.44,-244.06 539.31,-243.63 533.67,-239.68 532.44,-244.06"/>
+<text text-anchor="middle" x="466" y="-247" font-family="DejaVu Sans" font-size="10.00" fill="#395672">to_node</text>
+<text text-anchor="middle" x="466" y="-236" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- assistant_mapping -->
+<g data-id="node3" class="node">
+<title>assistant_mapping</title>
+<g data-id="a_node3"><a xlink:href="#t_assistant_mapping" xlink:title="助手参数映射\nt_assistant_mapping">
+<path fill="#115367" stroke="#115367" d="M670,-117C670,-117 539,-117 539,-117 533,-117 527,-111 527,-105 527,-105 527,-89 527,-89 527,-83 533,-77 539,-77 539,-77 670,-77 670,-77 676,-77 682,-83 682,-89 682,-89 682,-105 682,-105 682,-111 676,-117 670,-117"/>
+<text text-anchor="middle" x="604.5" y="-100.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">助手参数映射</text>
+<text text-anchor="middle" x="604.5" y="-86.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_assistant_mapping</text>
+</a>
+</g>
+</g>
+<!-- assistant_node&#45;&gt;assistant_mapping -->
+<g data-id="edge8" class="edge">
+<title>assistant_node&#45;&gt;assistant_mapping</title>
+<path fill="none" stroke="#617c96" d="M390.08,-183.23C423.96,-179.73 465.59,-172.99 501,-160 526.23,-150.74 552,-134.87 571.39,-121.38"/>
+<polygon fill="#617c96" stroke="#617c96" points="573.19,-122.88 577.19,-117.27 570.57,-119.17 573.19,-122.88"/>
+<text text-anchor="middle" x="466" y="-191" font-family="DejaVu Sans" font-size="10.00" fill="#395672">target_node</text>
+<text text-anchor="middle" x="466" y="-180" font-family="DejaVu Sans" font-size="10.00" fill="#395672">0..1 → 0..N</text>
+</g>
+<!-- assistant_node&#45;&gt;assistant_mapping -->
+<g data-id="edge9" class="edge">
+<title>assistant_node&#45;&gt;assistant_mapping</title>
+<path fill="none" stroke="#617c96" d="M358.82,-166.85C379.15,-155.49 405.87,-141.85 431,-133 459.44,-122.99 491.54,-115.35 520.28,-109.74"/>
+<polygon fill="#617c96" stroke="#617c96" points="520.78,-111.96 526.74,-108.5 519.93,-107.49 520.78,-111.96"/>
+<text text-anchor="middle" x="466" y="-147" font-family="DejaVu Sans" font-size="10.00" fill="#395672">source_node</text>
+<text text-anchor="middle" x="466" y="-136" font-family="DejaVu Sans" font-size="10.00" fill="#395672">0..1 → 0..N</text>
+</g>
+<!-- resource_version -->
+<g data-id="node4" class="node">
+<title>resource_version</title>
+<g data-id="a_node4"><a xlink:href="#t_resource_version" xlink:title="资源版本\nt_resource_version">
+<path fill="#e3edf4" stroke="#e3edf4" d="M133,-157C133,-157 12,-157 12,-157 6,-157 0,-151 0,-145 0,-145 0,-129 0,-129 0,-123 6,-117 12,-117 12,-117 133,-117 133,-117 139,-117 145,-123 145,-129 145,-129 145,-145 145,-145 145,-151 139,-157 133,-157"/>
+<text text-anchor="middle" x="72.5" y="-140.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">资源版本</text>
+<text text-anchor="middle" x="72.5" y="-126.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_resource_version</text>
+</a>
+</g>
+</g>
+<!-- resource_version&#45;&gt;assistant_node -->
+<g data-id="edge1" class="edge">
+<title>resource_version&#45;&gt;assistant_node</title>
+<path fill="none" stroke="#617c96" d="M145.02,-154.35C153.75,-156.33 162.57,-158.26 171,-160 197.02,-165.38 225.69,-170.64 251.04,-175.07"/>
+<polygon fill="#617c96" stroke="#617c96" points="250.96,-177.36 257.76,-176.23 251.74,-172.88 250.96,-177.36"/>
+<text text-anchor="middle" x="194" y="-182" font-family="DejaVu Sans" font-size="10.00" fill="#395672">parent_id</text>
+<text text-anchor="middle" x="194" y="-171" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version&#45;&gt;assistant_node -->
+<g data-id="edge2" class="edge">
+<title>resource_version&#45;&gt;assistant_node</title>
+<path fill="none" stroke="#617c96" d="M145.06,-127.69C168.28,-126.6 193.98,-127.47 217,-133 241.86,-138.97 267.46,-151.79 287.27,-163.44"/>
+<polygon fill="#617c96" stroke="#617c96" points="286.22,-165.46 292.97,-166.85 288.56,-161.56 286.22,-165.46"/>
+<text text-anchor="middle" x="194" y="-147" font-family="DejaVu Sans" font-size="10.00" fill="#395672">child_id</text>
+<text text-anchor="middle" x="194" y="-136" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version&#45;&gt;assistant_mapping -->
+<g data-id="edge5" class="edge">
+<title>resource_version&#45;&gt;assistant_mapping</title>
+<path fill="none" stroke="#617c96" d="M145.02,-125.2C153.75,-124 162.57,-122.89 171,-122 292.01,-109.22 432.81,-102.61 520.05,-99.47"/>
+<polygon fill="#617c96" stroke="#617c96" points="520.34,-101.74 526.76,-99.24 520.18,-97.19 520.34,-101.74"/>
+<text text-anchor="middle" x="324" y="-128" font-family="DejaVu Sans" font-size="10.00" fill="#395672">parent_id</text>
+<text text-anchor="middle" x="324" y="-117" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_parameter -->
+<g data-id="node5" class="node">
+<title>resource_parameter</title>
+<g data-id="a_node5"><a xlink:href="#t_resource_parameter" xlink:title="参数定义\nt_resource_parameter">
+<path fill="#e3edf4" stroke="#e3edf4" d="M393,-40C393,-40 255,-40 255,-40 249,-40 243,-34 243,-28 243,-28 243,-12 243,-12 243,-6 249,0 255,0 255,0 393,0 393,0 399,0 405,-6 405,-12 405,-12 405,-28 405,-28 405,-34 399,-40 393,-40"/>
+<text text-anchor="middle" x="324" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">参数定义</text>
+<text text-anchor="middle" x="324" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_resource_parameter</text>
+</a>
+</g>
+</g>
+<!-- resource_parameter&#45;&gt;assistant_mapping -->
+<g data-id="edge6" class="edge">
+<title>resource_parameter&#45;&gt;assistant_mapping</title>
+<path fill="none" stroke="#617c96" d="M405.37,-34.69C435.61,-40.91 470.13,-48.85 501,-58 516.73,-62.66 533.49,-68.61 548.8,-74.44"/>
+<polygon fill="#617c96" stroke="#617c96" points="548.38,-76.72 555.26,-76.93 550.02,-72.47 548.38,-76.72"/>
+<text text-anchor="middle" x="466" y="-72" font-family="DejaVu Sans" font-size="10.00" fill="#395672">target_param</text>
+<text text-anchor="middle" x="466" y="-61" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_parameter&#45;&gt;assistant_mapping -->
+<g data-id="edge7" class="edge">
+<title>resource_parameter&#45;&gt;assistant_mapping</title>
+<path fill="none" stroke="#617c96" d="M405.32,-4.98C436.03,-2.38 470.88,-3.34 501,-14 533.24,-25.41 562.74,-51.76 581.74,-71.73"/>
+<polygon fill="#617c96" stroke="#617c96" points="580.24,-73.45 586.33,-76.65 583.56,-70.35 580.24,-73.45"/>
+<text text-anchor="middle" x="466" y="-28" font-family="DejaVu Sans" font-size="10.00" fill="#395672">source_param</text>
+<text text-anchor="middle" x="466" y="-17" font-family="DejaVu Sans" font-size="10.00" fill="#395672">0..1 → 0..N</text>
+</g>
+</g>
+</svg>
+
+</div>
+<p><a id="t_assistant_node"></a></p>
+<h4 id="t_assistant_node-助手节点">t_assistant_node　助手节点</h4>
+<p>一个流程实例锁定一个流程版本，允许重复引用。按边调度，序号仅用于展示。无前驱的分支可并行。</p>
+<p>维护方：助手服务。保留规则：随助手版本保留，先移除映射、边，再清理节点。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>parent_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>助手版本</td>
+</tr>
+<tr class="even">
+<td>node_id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>父版本内实例编号</td>
+</tr>
+<tr class="odd">
+<td>child_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>被引用的流程版本</td>
+</tr>
+<tr class="even">
+<td>position</td>
+<td>正数 / INTEGER</td>
+<td>否</td>
+<td>顺序号</td>
+</tr>
+<tr class="odd">
+<td>label</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>节点别名</td>
+</tr>
+<tr class="even">
+<td>canvas_x</td>
+<td>实数 / REAL</td>
+<td>否</td>
+<td>画布横坐标</td>
+</tr>
+<tr class="odd">
+<td>canvas_y</td>
+<td>实数 / REAL</td>
+<td>否</td>
+<td>画布纵坐标</td>
+</tr>
+<tr class="even">
+<td>is_confirmation_required</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>节点额外确认</td>
+</tr>
+<tr class="odd">
+<td>join_policy</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>等待策略（all_success / all_done）</td>
+</tr>
+<tr class="even">
+<td>failure_policy</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>失败策略（stop / continue）</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (parent_id,node_id)　<strong>UK</strong> (parent_id,position)　<strong>查询索引</strong> (child_id,parent_id)</p>
+<ul>
+<li>(parent_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+<li>(child_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_assistant_edge">t_assistant_edge</a>（parent_id,from_node）、<a href="#t_assistant_edge">t_assistant_edge</a>（parent_id,to_node）、<a href="#t_assistant_mapping">t_assistant_mapping</a>（parent_id,target_node）、<a href="#t_assistant_mapping">t_assistant_mapping</a>（parent_id,source_node）</p>
+<p><a id="t_assistant_edge"></a></p>
+<h4 id="t_assistant_edge-助手连线">t_assistant_edge　助手连线</h4>
+<p>一个有向控制依赖。两端必须属于同一父版本，禁止自环。全图无环由提交前拓扑检查保证。</p>
+<p>维护方：助手服务。保留规则：随助手版本保留，先移除映射、边，再清理节点。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>parent_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>父版本</td>
+</tr>
+<tr class="even">
+<td>from_node PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>前驱</td>
+</tr>
+<tr class="odd">
+<td>to_node PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>后继</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (parent_id,from_node,to_node)　<strong>查询索引</strong> (parent_id,to_node)</p>
+<ul>
+<li>(parent_id,from_node) → <a href="#t_assistant_node">t_assistant_node</a> (parent_id,node_id)</li>
+<li>(parent_id,to_node) → <a href="#t_assistant_node">t_assistant_node</a> (parent_id,node_id)</li>
+</ul>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>from_node&lt;&gt;to_node</code></li>
+</ul>
+<p><a id="t_assistant_mapping"></a></p>
+<h4 id="t_assistant_mapping-助手参数映射">t_assistant_mapping　助手参数映射</h4>
+<p>每个目标只有一条绑定。目标范围为 @output 时回填父级输出，否则等于目标节点 ID。来源节点为空时可指向父输入或非节点来源。</p>
+<p>维护方：助手服务。保留规则：随助手版本保留，先移除映射、边，再清理节点。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>parent_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>助手版本</td>
+</tr>
+<tr class="even">
+<td>target_scope PK</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>非空目标范围</td>
+</tr>
+<tr class="odd">
+<td>target_node FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>目标实例</td>
+</tr>
+<tr class="even">
+<td>target_param PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>目标参数</td>
+</tr>
+<tr class="odd">
+<td>source_kind</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>来源类别（constant / upstream / parent_input / context / user_input / credential / default）</td>
+</tr>
+<tr class="even">
+<td>source_node FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>来源实例</td>
+</tr>
+<tr class="odd">
+<td>source_param FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>上游输出或父输入</td>
+</tr>
+<tr class="even">
+<td>constant_json</td>
+<td>JSON / TEXT</td>
+<td>是</td>
+<td>类型化固定值</td>
+</tr>
+<tr class="odd">
+<td>reference_key</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>上下文键或凭据别名</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (parent_id,target_scope,target_param)　<strong>查询索引</strong> (parent_id,source_node)</p>
+<ul>
+<li>(parent_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+<li>(target_param) → <a href="#t_resource_parameter">t_resource_parameter</a> (id)</li>
+<li>(source_param) → <a href="#t_resource_parameter">t_resource_parameter</a> (id)</li>
+<li>(parent_id,target_node) → <a href="#t_assistant_node">t_assistant_node</a> (parent_id,node_id)</li>
+<li>(parent_id,source_node) → <a href="#t_assistant_node">t_assistant_node</a> (parent_id,node_id)</li>
+</ul>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>(target_node IS NULL AND target_scope='@output') OR (target_node IS NOT NULL AND target_scope=target_node AND target_scope&lt;&gt;'@output')</code></li>
+<li><code>(source_kind='upstream')=(source_node IS NOT NULL)</code></li>
+<li><code>(source_kind IN ('upstream','parent_input'))=(source_param IS NOT NULL)</code></li>
+<li><code>(source_kind='constant')=(constant_json IS NOT NULL)</code></li>
+<li><code>(source_kind IN ('context','credential'))=(reference_key IS NOT NULL)</code></li>
+</ul>
+<h3 id="授权与审核">3.7　授权与审核</h3>
+<div class="chart">
+<svg width="442pt" height="361pt"
+ viewBox="0.00 0.00 442.00 361.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 357)">
+<title>G</title>
+<!-- resource_permission -->
+<g data-id="node1" class="node">
+<title>resource_permission</title>
+<g data-id="a_node1"><a xlink:href="#t_resource_permission" xlink:title="资源授权\nt_resource_permission">
+<path fill="#115367" stroke="#115367" d="M422,-265C422,-265 278,-265 278,-265 272,-265 266,-259 266,-253 266,-253 266,-237 266,-237 266,-231 272,-225 278,-225 278,-225 422,-225 422,-225 428,-225 434,-231 434,-237 434,-237 434,-253 434,-253 434,-259 428,-265 422,-265"/>
+<text text-anchor="middle" x="350" y="-248.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源授权</text>
+<text text-anchor="middle" x="350" y="-234.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_permission</text>
+</a>
+</g>
+</g>
+<!-- review -->
+<g data-id="node2" class="node">
+<title>review</title>
+<g data-id="a_node2"><a xlink:href="#t_review" xlink:title="版本审核\nt_review">
+<path fill="#115367" stroke="#115367" d="M377.5,-90C377.5,-90 322.5,-90 322.5,-90 316.5,-90 310.5,-84 310.5,-78 310.5,-78 310.5,-62 310.5,-62 310.5,-56 316.5,-50 322.5,-50 322.5,-50 377.5,-50 377.5,-50 383.5,-50 389.5,-56 389.5,-62 389.5,-62 389.5,-78 389.5,-78 389.5,-84 383.5,-90 377.5,-90"/>
+<text text-anchor="middle" x="350" y="-73.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">版本审核</text>
+<text text-anchor="middle" x="350" y="-59.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_review</text>
+</a>
+</g>
+</g>
+<!-- resource -->
+<g data-id="node3" class="node">
+<title>resource</title>
+<g data-id="a_node3"><a xlink:href="#t_resource" xlink:title="资源身份\nt_resource">
+<path fill="#e3edf4" stroke="#e3edf4" d="M106,-290C106,-290 39,-290 39,-290 33,-290 27,-284 27,-278 27,-278 27,-262 27,-262 27,-256 33,-250 39,-250 39,-250 106,-250 106,-250 112,-250 118,-256 118,-262 118,-262 118,-278 118,-278 118,-284 112,-290 106,-290"/>
+<text text-anchor="middle" x="72.5" y="-273.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">资源身份</text>
+<text text-anchor="middle" x="72.5" y="-259.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_resource</text>
+</a>
+</g>
+</g>
+<!-- resource&#45;&gt;resource_permission -->
+<g data-id="edge1" class="edge">
+<title>resource&#45;&gt;resource_permission</title>
+<path fill="none" stroke="#617c96" d="M118.07,-265.96C156.1,-262.5 211.98,-257.43 259.24,-253.14"/>
+<polygon fill="#617c96" stroke="#617c96" points="259.59,-255.4 265.85,-252.55 259.17,-250.87 259.59,-255.4"/>
+<text text-anchor="middle" x="205.5" y="-274" font-family="DejaVu Sans" font-size="10.00" fill="#395672">resource_id</text>
+<text text-anchor="middle" x="205.5" y="-263" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user -->
+<g data-id="node4" class="node">
+<title>user</title>
+<g data-id="a_node4"><a xlink:href="#t_user" xlink:title="用户\nt_user">
+<path fill="#e3edf4" stroke="#e3edf4" d="M92.5,-165C92.5,-165 52.5,-165 52.5,-165 46.5,-165 40.5,-159 40.5,-153 40.5,-153 40.5,-137 40.5,-137 40.5,-131 46.5,-125 52.5,-125 52.5,-125 92.5,-125 92.5,-125 98.5,-125 104.5,-131 104.5,-137 104.5,-137 104.5,-153 104.5,-153 104.5,-159 98.5,-165 92.5,-165"/>
+<text text-anchor="middle" x="72.5" y="-148.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">用户</text>
+<text text-anchor="middle" x="72.5" y="-134.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_user</text>
+</a>
+</g>
+</g>
+<!-- user&#45;&gt;resource_permission -->
+<g data-id="edge2" class="edge">
+<title>user&#45;&gt;resource_permission</title>
+<path fill="none" stroke="#617c96" d="M104.65,-145.52C138.94,-147.03 195.14,-152.3 240,-170 270.33,-181.97 300.55,-203.73 321.44,-220.74"/>
+<polygon fill="#617c96" stroke="#617c96" points="320.09,-222.57 326.55,-224.95 322.98,-219.06 320.09,-222.57"/>
+<text text-anchor="middle" x="205.5" y="-184" font-family="DejaVu Sans" font-size="10.00" fill="#395672">user_id</text>
+<text text-anchor="middle" x="205.5" y="-173" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user&#45;&gt;resource_permission -->
+<g data-id="edge4" class="edge">
+<title>user&#45;&gt;resource_permission</title>
+<path fill="none" stroke="#617c96" d="M104.93,-162.21C123.74,-172.06 148.32,-184.18 171,-193 200.55,-204.49 233.72,-214.84 263.33,-223.22"/>
+<polygon fill="#617c96" stroke="#617c96" points="262.72,-225.41 269.6,-224.98 263.95,-221.03 262.72,-225.41"/>
+<text text-anchor="middle" x="205.5" y="-229" font-family="DejaVu Sans" font-size="10.00" fill="#395672">granted_by</text>
+<text text-anchor="middle" x="205.5" y="-218" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user&#45;&gt;review -->
+<g data-id="edge6" class="edge">
+<title>user&#45;&gt;review</title>
+<path fill="none" stroke="#617c96" d="M104.57,-136.54C153.21,-123.3 247.59,-97.61 303.78,-82.31"/>
+<polygon fill="#617c96" stroke="#617c96" points="304.42,-84.49 310.1,-80.59 303.23,-80.1 304.42,-84.49"/>
+<text text-anchor="middle" x="205.5" y="-131" font-family="DejaVu Sans" font-size="10.00" fill="#395672">submitted_by</text>
+<text text-anchor="middle" x="205.5" y="-120" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user&#45;&gt;review -->
+<g data-id="edge7" class="edge">
+<title>user&#45;&gt;review</title>
+<path fill="none" stroke="#617c96" d="M93.41,-124.75C111.75,-107.62 140.65,-84.26 171,-74 214.28,-59.37 266.92,-60.3 303.68,-63.7"/>
+<polygon fill="#617c96" stroke="#617c96" points="303.66,-65.98 310.36,-64.36 304.11,-61.46 303.66,-65.98"/>
+<text text-anchor="middle" x="205.5" y="-88" font-family="DejaVu Sans" font-size="10.00" fill="#395672">reviewer_id</text>
+<text text-anchor="middle" x="205.5" y="-77" font-family="DejaVu Sans" font-size="10.00" fill="#395672">0..1 → 0..N</text>
+</g>
+<!-- permission -->
+<g data-id="node5" class="node">
+<title>permission</title>
+<g data-id="a_node5"><a xlink:href="#t_permission" xlink:title="权限动作\nt_permission">
+<path fill="#e3edf4" stroke="#e3edf4" d="M113.5,-353C113.5,-353 31.5,-353 31.5,-353 25.5,-353 19.5,-347 19.5,-341 19.5,-341 19.5,-325 19.5,-325 19.5,-319 25.5,-313 31.5,-313 31.5,-313 113.5,-313 113.5,-313 119.5,-313 125.5,-319 125.5,-325 125.5,-325 125.5,-341 125.5,-341 125.5,-347 119.5,-353 113.5,-353"/>
+<text text-anchor="middle" x="72.5" y="-336.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">权限动作</text>
+<text text-anchor="middle" x="72.5" y="-322.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_permission</text>
+</a>
+</g>
+</g>
+<!-- permission&#45;&gt;resource_permission -->
+<g data-id="edge3" class="edge">
+<title>permission&#45;&gt;resource_permission</title>
+<path fill="none" stroke="#617c96" d="M125.64,-320C158.66,-311.42 202.12,-299.5 240,-287 257.67,-281.17 276.67,-274.13 293.78,-267.49"/>
+<polygon fill="#617c96" stroke="#617c96" points="294.76,-269.54 299.99,-265.06 293.11,-265.31 294.76,-269.54"/>
+<text text-anchor="middle" x="205.5" y="-321" font-family="DejaVu Sans" font-size="10.00" fill="#395672">permission_id</text>
+<text text-anchor="middle" x="205.5" y="-310" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version -->
+<g data-id="node6" class="node">
+<title>resource_version</title>
+<g data-id="a_node6"><a xlink:href="#t_resource_version" xlink:title="资源版本\nt_resource_version">
+<path fill="#e3edf4" stroke="#e3edf4" d="M133,-40C133,-40 12,-40 12,-40 6,-40 0,-34 0,-28 0,-28 0,-12 0,-12 0,-6 6,0 12,0 12,0 133,0 133,0 139,0 145,-6 145,-12 145,-12 145,-28 145,-28 145,-34 139,-40 133,-40"/>
+<text text-anchor="middle" x="72.5" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">资源版本</text>
+<text text-anchor="middle" x="72.5" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_resource_version</text>
+</a>
+</g>
+</g>
+<!-- resource_version&#45;&gt;review -->
+<g data-id="edge5" class="edge">
+<title>resource_version&#45;&gt;review</title>
+<path fill="none" stroke="#617c96" d="M145.11,-13.33C174.78,-12.29 209.36,-13.31 240,-20 264.07,-25.26 289.17,-36.33 309.21,-46.73"/>
+<polygon fill="#617c96" stroke="#617c96" points="308.18,-48.76 314.99,-49.78 310.31,-44.74 308.18,-48.76"/>
+<text text-anchor="middle" x="205.5" y="-34" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="205.5" y="-23" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+</g>
+</svg>
+
+</div>
+<p><a id="t_resource_permission"></a></p>
+<h4 id="t_resource_permission-资源授权">t_resource_permission　资源授权</h4>
+<p>按人、资源、动作授权。部门仅用于筛选，批量授权展开为具体人员。撤销删除当前授权并保留审计。</p>
+<p>维护方：访问控制与审核服务。保留规则：撤权清理当前授权并记审计，审核历史随版本保留。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>resource_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>授权资源</td>
+</tr>
+<tr class="even">
+<td>user_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>平台用户</td>
+</tr>
+<tr class="odd">
+<td>permission_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>动作</td>
+</tr>
+<tr class="even">
+<td>granted_by FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>授权人</td>
+</tr>
+<tr class="odd">
+<td>granted_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>授权时间</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (resource_id,user_id,permission_id)　<strong>查询索引</strong> (user_id,permission_id,resource_id)</p>
+<ul>
+<li>(resource_id) → <a href="#t_resource">t_resource</a> (id)</li>
+<li>(user_id) → <a href="#t_user">t_user</a> (id)</li>
+<li>(permission_id) → <a href="#t_permission">t_permission</a> (id)</li>
+<li>(granted_by) → <a href="#t_user">t_user</a> (id)</li>
+</ul>
+<p><a id="t_review"></a></p>
+<h4 id="t_review-版本审核">t_review　版本审核</h4>
+<p>每次送审锁定内容摘要。旧记录未留摘要可供追溯，但不能作为新分发的审核证据，需复核。</p>
+<p>维护方：访问控制与审核服务。保留规则：撤权清理当前授权并记审计，审核历史随版本保留。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>version_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>所属资源版本</td>
+</tr>
+<tr class="odd">
+<td>round_no</td>
+<td>正数 / INTEGER</td>
+<td>否</td>
+<td>审核轮次</td>
+</tr>
+<tr class="even">
+<td>submitted_by FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>提交人</td>
+</tr>
+<tr class="odd">
+<td>reviewer_id FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>审核人</td>
+</tr>
+<tr class="even">
+<td>status</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>结论（pending / approved / rejected）</td>
+</tr>
+<tr class="odd">
+<td>opinion</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>意见</td>
+</tr>
+<tr class="even">
+<td>created_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>创建时刻</td>
+</tr>
+<tr class="odd">
+<td>reviewed_at</td>
+<td>时间 / TEXT</td>
+<td>是</td>
+<td>决定时间</td>
+</tr>
+<tr class="even">
+<td>reviewed_hash</td>
+<td>摘要 / TEXT</td>
+<td>是</td>
+<td>审核内容摘要旧记录可空</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (version_id,round_no)　<strong>查询索引</strong> (status,created_at)</p>
+<ul>
+<li>(version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+<li>(submitted_by) → <a href="#t_user">t_user</a> (id)</li>
+<li>(reviewer_id) → <a href="#t_user">t_user</a> (id)</li>
+</ul>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>(status='pending')=(reviewed_at IS NULL)</code></li>
+<li><code>status='pending' OR reviewer_id IS NOT NULL</code></li>
+</ul>
+<h3 id="分发与审计">3.8　分发与审计</h3>
+<div class="chart">
+<svg width="662pt" height="175pt"
+ viewBox="0.00 0.00 662.00 175.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 171)">
+<title>G</title>
+<!-- distribution -->
+<g data-id="node1" class="node">
+<title>distribution</title>
+<g data-id="a_node1"><a xlink:href="#t_distribution" xlink:title="分发请求\nt_distribution">
+<path fill="#115367" stroke="#115367" d="M373,-113C373,-113 285,-113 285,-113 279,-113 273,-107 273,-101 273,-101 273,-85 273,-85 273,-79 279,-73 285,-73 285,-73 373,-73 373,-73 379,-73 385,-79 385,-85 385,-85 385,-101 385,-101 385,-107 379,-113 373,-113"/>
+<text text-anchor="middle" x="329" y="-96.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">分发请求</text>
+<text text-anchor="middle" x="329" y="-82.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_distribution</text>
+</a>
+</g>
+</g>
+<!-- distribution_item -->
+<g data-id="node2" class="node">
+<title>distribution_item</title>
+<g data-id="a_node2"><a xlink:href="#t_distribution_item" xlink:title="授权版本清单\nt_distribution_item">
+<path fill="#115367" stroke="#115367" d="M642,-152C642,-152 519,-152 519,-152 513,-152 507,-146 507,-140 507,-140 507,-124 507,-124 507,-118 513,-112 519,-112 519,-112 642,-112 642,-112 648,-112 654,-118 654,-124 654,-124 654,-140 654,-140 654,-146 648,-152 642,-152"/>
+<text text-anchor="middle" x="580.5" y="-135.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">授权版本清单</text>
+<text text-anchor="middle" x="580.5" y="-121.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_distribution_item</text>
+</a>
+</g>
+</g>
+<!-- distribution&#45;&gt;distribution_item -->
+<g data-id="edge3" class="edge">
+<title>distribution&#45;&gt;distribution_item</title>
+<path fill="none" stroke="#617c96" d="M385.06,-101.61C418.84,-106.89 462.66,-113.74 500.14,-119.6"/>
+<polygon fill="#617c96" stroke="#617c96" points="499.81,-121.85 506.58,-120.6 500.51,-117.35 499.81,-121.85"/>
+<text text-anchor="middle" x="446" y="-129" font-family="DejaVu Sans" font-size="10.00" fill="#395672">distribution_id</text>
+<text text-anchor="middle" x="446" y="-118" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- audit_log -->
+<g data-id="node3" class="node">
+<title>audit_log</title>
+<g data-id="a_node3"><a xlink:href="#t_audit_log" xlink:title="审计事件\nt_audit_log">
+<path fill="#115367" stroke="#115367" d="M365.5,-40C365.5,-40 292.5,-40 292.5,-40 286.5,-40 280.5,-34 280.5,-28 280.5,-28 280.5,-12 280.5,-12 280.5,-6 286.5,0 292.5,0 292.5,0 365.5,0 365.5,0 371.5,0 377.5,-6 377.5,-12 377.5,-12 377.5,-28 377.5,-28 377.5,-34 371.5,-40 365.5,-40"/>
+<text text-anchor="middle" x="329" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">审计事件</text>
+<text text-anchor="middle" x="329" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_audit_log</text>
+</a>
+</g>
+</g>
+<!-- user -->
+<g data-id="node4" class="node">
+<title>user</title>
+<g data-id="a_node4"><a xlink:href="#t_user" xlink:title="用户\nt_user">
+<path fill="#e3edf4" stroke="#e3edf4" d="M92.5,-74C92.5,-74 52.5,-74 52.5,-74 46.5,-74 40.5,-68 40.5,-62 40.5,-62 40.5,-46 40.5,-46 40.5,-40 46.5,-34 52.5,-34 52.5,-34 92.5,-34 92.5,-34 98.5,-34 104.5,-40 104.5,-46 104.5,-46 104.5,-62 104.5,-62 104.5,-68 98.5,-74 92.5,-74"/>
+<text text-anchor="middle" x="72.5" y="-57.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">用户</text>
+<text text-anchor="middle" x="72.5" y="-43.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_user</text>
+</a>
+</g>
+</g>
+<!-- user&#45;&gt;distribution -->
+<g data-id="edge1" class="edge">
+<title>user&#45;&gt;distribution</title>
+<path fill="none" stroke="#617c96" d="M104.77,-55.15C139.69,-56.83 197.79,-60.82 247,-70 253.36,-71.19 259.94,-72.65 266.48,-74.26"/>
+<polygon fill="#617c96" stroke="#617c96" points="266.13,-76.52 272.99,-75.91 267.25,-72.11 266.13,-76.52"/>
+<text text-anchor="middle" x="209" y="-84" font-family="DejaVu Sans" font-size="10.00" fill="#395672">user_id</text>
+<text text-anchor="middle" x="209" y="-73" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user&#45;&gt;audit_log -->
+<g data-id="edge5" class="edge">
+<title>user&#45;&gt;audit_log</title>
+<path fill="none" stroke="#617c96" d="M104.84,-40.05C123.62,-32.46 148.2,-23.86 171,-20 204.73,-14.29 243.12,-14.18 273.5,-15.55"/>
+<polygon fill="#617c96" stroke="#617c96" points="273.64,-17.83 280.25,-15.88 273.87,-13.29 273.64,-17.83"/>
+<text text-anchor="middle" x="209" y="-34" font-family="DejaVu Sans" font-size="10.00" fill="#395672">actor_id</text>
+<text text-anchor="middle" x="209" y="-23" font-family="DejaVu Sans" font-size="10.00" fill="#395672">0..1 → 0..N</text>
+</g>
+<!-- resource_version -->
+<g data-id="node5" class="node">
+<title>resource_version</title>
+<g data-id="a_node5"><a xlink:href="#t_resource_version" xlink:title="资源版本\nt_resource_version">
+<path fill="#e3edf4" stroke="#e3edf4" d="M133,-155C133,-155 12,-155 12,-155 6,-155 0,-149 0,-143 0,-143 0,-127 0,-127 0,-121 6,-115 12,-115 12,-115 133,-115 133,-115 139,-115 145,-121 145,-127 145,-127 145,-143 145,-143 145,-149 139,-155 133,-155"/>
+<text text-anchor="middle" x="72.5" y="-138.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">资源版本</text>
+<text text-anchor="middle" x="72.5" y="-124.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_resource_version</text>
+</a>
+</g>
+</g>
+<!-- resource_version&#45;&gt;distribution -->
+<g data-id="edge2" class="edge">
+<title>resource_version&#45;&gt;distribution</title>
+<path fill="none" stroke="#617c96" d="M145.07,-123.19C183.13,-116.91 229.47,-109.26 265.99,-103.23"/>
+<polygon fill="#617c96" stroke="#617c96" points="266.65,-105.43 272.69,-102.13 265.9,-100.94 266.65,-105.43"/>
+<text text-anchor="middle" x="209" y="-131" font-family="DejaVu Sans" font-size="10.00" fill="#395672">root_version_id</text>
+<text text-anchor="middle" x="209" y="-120" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version&#45;&gt;distribution_item -->
+<g data-id="edge4" class="edge">
+<title>resource_version&#45;&gt;distribution_item</title>
+<path fill="none" stroke="#617c96" d="M145.08,-141.55C153.8,-142.15 162.6,-142.66 171,-143 228.5,-145.36 371.6,-147.77 481,-142 487.31,-141.67 493.83,-141.22 500.39,-140.71"/>
+<polygon fill="#617c96" stroke="#617c96" points="500.65,-142.97 506.94,-140.17 500.28,-138.43 500.65,-142.97"/>
+<text text-anchor="middle" x="329" y="-159" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="329" y="-148" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+</g>
+</svg>
+
+</div>
+<p><a id="t_distribution"></a></p>
+<h4 id="t_distribution-分发请求">t_distribution　分发请求</h4>
+<p>一次授权成功的下载请求，短时包过期后清理文件。令牌本身不入库。</p>
+<p>维护方：分发与审计服务。保留规则：临时文件过期清理，快照和审计按留存期清理。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>request_uuid</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>外部请求编号</td>
+</tr>
+<tr class="odd">
+<td>user_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>平台用户</td>
+</tr>
+<tr class="even">
+<td>root_version_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>入口版本</td>
+</tr>
+<tr class="odd">
+<td>status</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>制包状态（queued / building / ready / failed / expired）</td>
+</tr>
+<tr class="even">
+<td>authorized_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>受理授权时刻</td>
+</tr>
+<tr class="odd">
+<td>expires_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>临时包清理截止</td>
+</tr>
+<tr class="even">
+<td>package_key</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>临时包存储键</td>
+</tr>
+<tr class="odd">
+<td>package_hash</td>
+<td>摘要 / TEXT</td>
+<td>是</td>
+<td>包完整性摘要</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (request_uuid)　<strong>查询索引</strong> (status,expires_at)</p>
+<ul>
+<li>(user_id) → <a href="#t_user">t_user</a> (id)</li>
+<li>(root_version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_distribution_item">t_distribution_item</a>（distribution_id）、<a href="#t_download_ticket">t_download_ticket</a>（distribution_id）</p>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>expires_at&gt;authorized_at</code></li>
+</ul>
+<p><a id="t_distribution_item"></a></p>
+<h4 id="t_distribution_item-授权版本清单">t_distribution_item　授权版本清单</h4>
+<p>每行一个受理时锁定的版本，含入口。重复引用同一版本只打包一次。</p>
+<p>维护方：分发与审计服务。保留规则：临时文件过期清理，快照和审计按留存期清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>distribution_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>所属请求</td>
+</tr>
+<tr class="even">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>所属资源版本</td>
+</tr>
+<tr class="odd">
+<td>content_hash</td>
+<td>摘要 / TEXT</td>
+<td>否</td>
+<td>受理时冻结的内容摘要</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (distribution_id,version_id)　<strong>查询索引</strong> (version_id)</p>
+<ul>
+<li>(distribution_id) → <a href="#t_distribution">t_distribution</a> (id)</li>
+<li>(version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_distribution_path">t_distribution_path</a>（distribution_id,target_version_id）</p>
+<p><a id="t_audit_log"></a></p>
+<h4 id="t_audit_log-审计事件">t_audit_log　审计事件</h4>
+<p>只追加平台行为。对象采用外部快照编号，允许记录登录失败或对象已删除的历史。</p>
+<p>维护方：分发与审计服务。保留规则：临时文件过期清理，快照和审计按留存期清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>actor_id FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>操作者或系统</td>
+</tr>
+<tr class="odd">
+<td>action_code</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>行为</td>
+</tr>
+<tr class="even">
+<td>target_type</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>对象类型</td>
+</tr>
+<tr class="odd">
+<td>target_key</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>对象快照标识</td>
+</tr>
+<tr class="even">
+<td>request_uuid</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>请求关联号</td>
+</tr>
+<tr class="odd">
+<td>outcome</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>结果（success / failure）</td>
+</tr>
+<tr class="even">
+<td>reason_code</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>原因码</td>
+</tr>
+<tr class="odd">
+<td>occurred_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>发生时刻</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>查询索引</strong> (actor_id,occurred_at)、(target_type,target_key,occurred_at)</p>
+<ul>
+<li>(actor_id) → <a href="#t_user">t_user</a> (id)</li>
+</ul>
+<h3 id="模型与平台配置">3.9　模型与平台配置</h3>
+<div class="chart">
+<svg width="597pt" height="232pt"
+ viewBox="0.00 0.00 597.00 232.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 228)">
+<title>G</title>
+<!-- prompt -->
+<g data-id="node1" class="node">
+<title>prompt</title>
+<g data-id="a_node1"><a xlink:href="#t_prompt" xlink:title="提示词模板\nt_prompt">
+<path fill="#115367" stroke="#115367" d="M76,-217C76,-217 12,-217 12,-217 6,-217 0,-211 0,-205 0,-205 0,-189 0,-189 0,-183 6,-177 12,-177 12,-177 76,-177 76,-177 82,-177 88,-183 88,-189 88,-189 88,-205 88,-205 88,-211 82,-217 76,-217"/>
+<text text-anchor="middle" x="44" y="-200.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">提示词模板</text>
+<text text-anchor="middle" x="44" y="-186.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_prompt</text>
+</a>
+</g>
+</g>
+<!-- prompt_version -->
+<g data-id="node2" class="node">
+<title>prompt_version</title>
+<g data-id="a_node2"><a xlink:href="#t_prompt_version" xlink:title="提示词修订\nt_prompt_version">
+<path fill="#115367" stroke="#115367" d="M323,-171C323,-171 210,-171 210,-171 204,-171 198,-165 198,-159 198,-159 198,-143 198,-143 198,-137 204,-131 210,-131 210,-131 323,-131 323,-131 329,-131 335,-137 335,-143 335,-143 335,-159 335,-159 335,-165 329,-171 323,-171"/>
+<text text-anchor="middle" x="266.5" y="-154.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">提示词修订</text>
+<text text-anchor="middle" x="266.5" y="-140.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_prompt_version</text>
+</a>
+</g>
+</g>
+<!-- prompt&#45;&gt;prompt_version -->
+<g data-id="edge1" class="edge">
+<title>prompt&#45;&gt;prompt_version</title>
+<path fill="none" stroke="#617c96" d="M88.28,-184.43C96.77,-182.14 105.64,-179.89 114,-178 139,-172.34 166.53,-167.14 191.19,-162.83"/>
+<polygon fill="#617c96" stroke="#617c96" points="191.72,-165.05 197.73,-161.7 190.94,-160.57 191.72,-165.05"/>
+<text text-anchor="middle" x="143" y="-192" font-family="DejaVu Sans" font-size="10.00" fill="#395672">prompt_id</text>
+<text text-anchor="middle" x="143" y="-181" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- prompt_selection -->
+<g data-id="node3" class="node">
+<title>prompt_selection</title>
+<g data-id="a_node3"><a xlink:href="#t_prompt_selection" xlink:title="当前提示词\nt_prompt_selection">
+<path fill="#115367" stroke="#115367" d="M577,-171C577,-171 453,-171 453,-171 447,-171 441,-165 441,-159 441,-159 441,-143 441,-143 441,-137 447,-131 453,-131 453,-131 577,-131 577,-131 583,-131 589,-137 589,-143 589,-143 589,-159 589,-159 589,-165 583,-171 577,-171"/>
+<text text-anchor="middle" x="515" y="-154.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">当前提示词</text>
+<text text-anchor="middle" x="515" y="-140.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_prompt_selection</text>
+</a>
+</g>
+</g>
+<!-- prompt&#45;&gt;prompt_selection -->
+<g data-id="edge3" class="edge">
+<title>prompt&#45;&gt;prompt_selection</title>
+<path fill="none" stroke="#617c96" d="M88.05,-199.88C96.64,-200.35 105.6,-200.76 114,-201 248.11,-204.88 283.01,-202.06 415,-178 423.24,-176.5 431.79,-174.64 440.27,-172.6"/>
+<polygon fill="#617c96" stroke="#617c96" points="440.95,-174.77 446.72,-171.01 439.87,-170.35 440.95,-174.77"/>
+<text text-anchor="middle" x="266.5" y="-216" font-family="DejaVu Sans" font-size="10.00" fill="#395672">prompt_id</text>
+<text text-anchor="middle" x="266.5" y="-205" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..1</text>
+</g>
+<!-- prompt_version&#45;&gt;prompt_selection -->
+<g data-id="edge5" class="edge">
+<title>prompt_version&#45;&gt;prompt_selection</title>
+<path fill="none" stroke="#617c96" d="M335.18,-151C365.79,-151 402.17,-151 434.11,-151"/>
+<polygon fill="#617c96" stroke="#617c96" points="434.35,-153.28 440.85,-151 434.35,-148.73 434.35,-153.28"/>
+<text text-anchor="middle" x="388" y="-165" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_no</text>
+<text text-anchor="middle" x="388" y="-154" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- system_config -->
+<g data-id="node4" class="node">
+<title>system_config</title>
+<g data-id="a_node4"><a xlink:href="#t_system_config" xlink:title="平台策略\nt_system_config">
+<path fill="#115367" stroke="#115367" d="M317,-40C317,-40 216,-40 216,-40 210,-40 204,-34 204,-28 204,-28 204,-12 204,-12 204,-6 210,0 216,0 216,0 317,0 317,0 323,0 329,-6 329,-12 329,-12 329,-28 329,-28 329,-34 323,-40 317,-40"/>
+<text text-anchor="middle" x="266.5" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">平台策略</text>
+<text text-anchor="middle" x="266.5" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_system_config</text>
+</a>
+</g>
+</g>
+<!-- user -->
+<g data-id="node5" class="node">
+<title>user</title>
+<g data-id="a_node5"><a xlink:href="#t_user" xlink:title="用户\nt_user">
+<path fill="#e3edf4" stroke="#e3edf4" d="M64,-106C64,-106 24,-106 24,-106 18,-106 12,-100 12,-94 12,-94 12,-78 12,-78 12,-72 18,-66 24,-66 24,-66 64,-66 64,-66 70,-66 76,-72 76,-78 76,-78 76,-94 76,-94 76,-100 70,-106 64,-106"/>
+<text text-anchor="middle" x="44" y="-89.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">用户</text>
+<text text-anchor="middle" x="44" y="-75.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_user</text>
+</a>
+</g>
+</g>
+<!-- user&#45;&gt;prompt_version -->
+<g data-id="edge2" class="edge">
+<title>user&#45;&gt;prompt_version</title>
+<path fill="none" stroke="#617c96" d="M76.12,-95.18C105.99,-103.98 152.22,-117.61 191.52,-129.19"/>
+<polygon fill="#617c96" stroke="#617c96" points="190.89,-131.38 197.77,-131.03 192.18,-127.01 190.89,-131.38"/>
+<text text-anchor="middle" x="143" y="-136" font-family="DejaVu Sans" font-size="10.00" fill="#395672">author_id</text>
+<text text-anchor="middle" x="143" y="-125" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user&#45;&gt;prompt_selection -->
+<g data-id="edge4" class="edge">
+<title>user&#45;&gt;prompt_selection</title>
+<path fill="none" stroke="#617c96" d="M76.16,-84.79C129.55,-83.28 241.8,-82.52 335,-98 375.03,-104.65 418.72,-117.47 452.92,-128.84"/>
+<polygon fill="#617c96" stroke="#617c96" points="452.3,-131.03 459.19,-130.94 453.75,-126.72 452.3,-131.03"/>
+<text text-anchor="middle" x="266.5" y="-112" font-family="DejaVu Sans" font-size="10.00" fill="#395672">selected_by</text>
+<text text-anchor="middle" x="266.5" y="-101" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user&#45;&gt;system_config -->
+<g data-id="edge6" class="edge">
+<title>user&#45;&gt;system_config</title>
+<path fill="none" stroke="#617c96" d="M75.53,-65.8C87.16,-58.91 100.79,-51.75 114,-47 140.42,-37.49 170.68,-31.24 197.17,-27.18"/>
+<polygon fill="#617c96" stroke="#617c96" points="197.73,-29.39 203.82,-26.19 197.06,-24.89 197.73,-29.39"/>
+<text text-anchor="middle" x="143" y="-61" font-family="DejaVu Sans" font-size="10.00" fill="#395672">updated_by</text>
+<text text-anchor="middle" x="143" y="-50" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+</g>
+</svg>
+
+</div>
+<p><a id="t_prompt"></a></p>
+<h4 id="t_prompt-提示词模板">t_prompt　提示词模板</h4>
+<p>每个功能和语言对应一个模板身份。</p>
+<p>维护方：管理端配置服务。保留规则：历史修订供回退，活动引用解除后才可清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>purpose</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>业务功能</td>
+</tr>
+<tr class="odd">
+<td>locale</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>语言（zh-CN / en-US）</td>
+</tr>
+<tr class="even">
+<td>name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>显示名</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (purpose,locale)</p>
+<p><strong>被引用于</strong>　<a href="#t_prompt_version">t_prompt_version</a>（prompt_id）、<a href="#t_prompt_selection">t_prompt_selection</a>（prompt_id）</p>
+<p><a id="t_prompt_version"></a></p>
+<h4 id="t_prompt_version-提示词修订">t_prompt_version　提示词修订</h4>
+<p>模板的一次不可变修订。回滚通过更改选用关系完成。</p>
+<p>维护方：管理端配置服务。保留规则：历史修订供回退，活动引用解除后才可清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>prompt_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>提示词</td>
+</tr>
+<tr class="even">
+<td>version_no PK</td>
+<td>正数 / INTEGER</td>
+<td>否</td>
+<td>修订序号</td>
+</tr>
+<tr class="odd">
+<td>body</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>模板正文</td>
+</tr>
+<tr class="even">
+<td>author_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>作者</td>
+</tr>
+<tr class="odd">
+<td>created_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>创建时刻</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (prompt_id,version_no)</p>
+<ul>
+<li>(prompt_id) → <a href="#t_prompt">t_prompt</a> (id)</li>
+<li>(author_id) → <a href="#t_user">t_user</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_prompt_selection">t_prompt_selection</a>（prompt_id,version_no）</p>
+<p><a id="t_prompt_selection"></a></p>
+<h4 id="t_prompt_selection-当前提示词">t_prompt_selection　当前提示词</h4>
+<p>每个模板至多一条当前选择。用复合外键阻止选中其他模板的修订。</p>
+<p>维护方：管理端配置服务。保留规则：历史修订供回退，活动引用解除后才可清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>prompt_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>模板</td>
+</tr>
+<tr class="even">
+<td>version_no FK</td>
+<td>正数 / INTEGER</td>
+<td>否</td>
+<td>选用版本</td>
+</tr>
+<tr class="odd">
+<td>selected_by FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>操作人</td>
+</tr>
+<tr class="even">
+<td>selected_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>生效时间</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (prompt_id)</p>
+<ul>
+<li>(prompt_id) → <a href="#t_prompt">t_prompt</a> (id)</li>
+<li>(selected_by) → <a href="#t_user">t_user</a> (id)</li>
+<li>(prompt_id,version_no) → <a href="#t_prompt_version">t_prompt_version</a> (prompt_id,version_no)</li>
+</ul>
+<p><a id="t_system_config"></a></p>
+<h4 id="t_system_config-平台策略">t_system_config　平台策略</h4>
+<p>仅存受控的非敏感运行策略。数据库连接及部署秘密来自环境变量。</p>
+<p>维护方：管理端配置服务。保留规则：历史修订供回退，活动引用解除后才可清理。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>config_key PK</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>策略键</td>
+</tr>
+<tr class="even">
+<td>value_type</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>值类型（string / integer / boolean）</td>
+</tr>
+<tr class="odd">
+<td>config_value</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>按声明类型解析的值</td>
+</tr>
+<tr class="even">
+<td>updated_by FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>维护人</td>
+</tr>
+<tr class="odd">
+<td>updated_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>修改时间</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (config_key)</p>
+<ul>
+<li>(updated_by) → <a href="#t_user">t_user</a> (id)</li>
+</ul>
+<h3 id="原生环境与依赖锁定">3.10　原生环境与依赖锁定</h3>
+<div class="chart">
+<svg width="377pt" height="111pt"
+ viewBox="0.00 0.00 377.00 111.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 107)">
+<title>G</title>
+<!-- step_requirement -->
+<g data-id="node1" class="node">
+<title>step_requirement</title>
+<g data-id="a_node1"><a xlink:href="#t_step_requirement" xlink:title="宿主环境前提\nt_step_requirement">
+<path fill="#115367" stroke="#115367" d="M357,-103C357,-103 231,-103 231,-103 225,-103 219,-97 219,-91 219,-91 219,-75 219,-75 219,-69 225,-63 231,-63 231,-63 357,-63 357,-63 363,-63 369,-69 369,-75 369,-75 369,-91 369,-91 369,-97 363,-103 357,-103"/>
+<text text-anchor="middle" x="294" y="-86.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">宿主环境前提</text>
+<text text-anchor="middle" x="294" y="-72.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_step_requirement</text>
+</a>
+</g>
+</g>
+<!-- step_wheel -->
+<g data-id="node2" class="node">
+<title>step_wheel</title>
+<g data-id="a_node2"><a xlink:href="#t_step_wheel" xlink:title="锁定依赖文件\nt_step_wheel">
+<path fill="#115367" stroke="#115367" d="M336.5,-40C336.5,-40 251.5,-40 251.5,-40 245.5,-40 239.5,-34 239.5,-28 239.5,-28 239.5,-12 239.5,-12 239.5,-6 245.5,0 251.5,0 251.5,0 336.5,0 336.5,0 342.5,0 348.5,-6 348.5,-12 348.5,-12 348.5,-28 348.5,-28 348.5,-34 342.5,-40 336.5,-40"/>
+<text text-anchor="middle" x="294" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">锁定依赖文件</text>
+<text text-anchor="middle" x="294" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_step_wheel</text>
+</a>
+</g>
+</g>
+<!-- step_platform -->
+<g data-id="node3" class="node">
+<title>step_platform</title>
+<g data-id="a_node3"><a xlink:href="#t_step_platform" xlink:title="支持系统\nt_step_platform">
+<path fill="#e3edf4" stroke="#e3edf4" d="M112,-71C112,-71 12,-71 12,-71 6,-71 0,-65 0,-59 0,-59 0,-43 0,-43 0,-37 6,-31 12,-31 12,-31 112,-31 112,-31 118,-31 124,-37 124,-43 124,-43 124,-59 124,-59 124,-65 118,-71 112,-71"/>
+<text text-anchor="middle" x="62" y="-54.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">支持系统</text>
+<text text-anchor="middle" x="62" y="-40.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_step_platform</text>
+</a>
+</g>
+</g>
+<!-- step_platform&#45;&gt;step_requirement -->
+<g data-id="edge1" class="edge">
+<title>step_platform&#45;&gt;step_requirement</title>
+<path fill="none" stroke="#617c96" d="M124.03,-59.49C151.13,-63.26 183.39,-67.75 212.43,-71.79"/>
+<polygon fill="#617c96" stroke="#617c96" points="212.21,-74.06 218.96,-72.7 212.84,-69.55 212.21,-74.06"/>
+<text text-anchor="middle" x="171.5" y="-82" font-family="DejaVu Sans" font-size="10.00" fill="#395672">platform</text>
+<text text-anchor="middle" x="171.5" y="-71" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- step_platform&#45;&gt;step_wheel -->
+<g data-id="edge2" class="edge">
+<title>step_platform&#45;&gt;step_wheel</title>
+<path fill="none" stroke="#617c96" d="M124.16,-37.44C132.81,-35.79 141.61,-34.25 150,-33 176.94,-29 206.92,-26.05 232.45,-23.98"/>
+<polygon fill="#617c96" stroke="#617c96" points="232.88,-26.23 239.18,-23.44 232.52,-21.69 232.88,-26.23"/>
+<text text-anchor="middle" x="171.5" y="-47" font-family="DejaVu Sans" font-size="10.00" fill="#395672">platform</text>
+<text text-anchor="middle" x="171.5" y="-36" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+</g>
+</svg>
+
+</div>
+<p><a id="t_step_requirement"></a></p>
+<h4 id="t_step_requirement-宿主环境前提">t_step_requirement　宿主环境前提</h4>
+<p>每行表示某一步骤在指定系统需要的一项外部条件。仅描述要求，不保存用户机器的实际路径、账号或检测结果。</p>
+<p>维护方：步骤发布与导入服务。保留规则：随步骤版本冻结，更新依赖须新建版本。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>步骤版本</td>
+</tr>
+<tr class="even">
+<td>platform PK FK</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>目标系统（windows / macos）</td>
+</tr>
+<tr class="odd">
+<td>requirement_kind PK</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>前提类型（application / driver / session / permission）</td>
+</tr>
+<tr class="even">
+<td>requirement_key PK</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>稳定标识</td>
+</tr>
+<tr class="odd">
+<td>version_spec</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>需要的版本范围</td>
+</tr>
+<tr class="even">
+<td>instruction</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>缺失时的处理提示</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (version_id,platform,requirement_kind,requirement_key)</p>
+<ul>
+<li>(version_id,platform) → <a href="#t_step_platform">t_step_platform</a> (version_id,platform)</li>
+</ul>
+<p><a id="t_step_wheel"></a></p>
+<h4 id="t_step_wheel-锁定依赖文件">t_step_wheel　锁定依赖文件</h4>
+<p>每行一个步骤在特定目标环境下选定的直接或间接依赖安装包。依赖声明和解析结果分开。相同安装包允许被多个版本引用。</p>
+<p>维护方：步骤发布与导入服务。保留规则：随步骤版本冻结，更新依赖须新建版本。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>步骤版本</td>
+</tr>
+<tr class="even">
+<td>platform PK FK</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>操作系统（windows / macos）</td>
+</tr>
+<tr class="odd">
+<td>cpu_arch PK</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>规范架构名</td>
+</tr>
+<tr class="even">
+<td>python_abi PK</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>目标解释器ABI</td>
+</tr>
+<tr class="odd">
+<td>package_name PK</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>规范包名</td>
+</tr>
+<tr class="even">
+<td>package_version</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>精确版本</td>
+</tr>
+<tr class="odd">
+<td>is_direct</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>是否直接依赖</td>
+</tr>
+<tr class="even">
+<td>wheel_name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>发行文件名</td>
+</tr>
+<tr class="odd">
+<td>sha256</td>
+<td>摘要 / TEXT</td>
+<td>否</td>
+<td>安装文件摘要</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (version_id,platform,cpu_arch,python_abi,package_name)　<strong>查询索引</strong> (sha256)</p>
+<ul>
+<li>(version_id,platform) → <a href="#t_step_platform">t_step_platform</a> (version_id,platform)</li>
+</ul>
+<h3 id="调用链授权">3.11　调用链授权</h3>
+<div class="chart">
+<svg width="736pt" height="139pt"
+ viewBox="0.00 0.00 736.00 139.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 135)">
+<title>G</title>
+<!-- category -->
+<g data-id="node1" class="node">
+<title>category</title>
+<g data-id="a_node1"><a xlink:href="#t_category" xlink:title="资源分类\nt_category">
+<path fill="#115367" stroke="#115367" d="M239.5,-131C239.5,-131 173.5,-131 173.5,-131 167.5,-131 161.5,-125 161.5,-119 161.5,-119 161.5,-103 161.5,-103 161.5,-97 167.5,-91 173.5,-91 173.5,-91 239.5,-91 239.5,-91 245.5,-91 251.5,-97 251.5,-103 251.5,-103 251.5,-119 251.5,-119 251.5,-125 245.5,-131 239.5,-131"/>
+<text text-anchor="middle" x="206.5" y="-114.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源分类</text>
+<text text-anchor="middle" x="206.5" y="-100.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_category</text>
+</a>
+</g>
+</g>
+<!-- resource_version -->
+<g data-id="node4" class="node">
+<title>resource_version</title>
+<g data-id="a_node4"><a xlink:href="#t_resource_version" xlink:title="资源版本\nt_resource_version">
+<path fill="#115367" stroke="#115367" d="M495,-103C495,-103 374,-103 374,-103 368,-103 362,-97 362,-91 362,-91 362,-75 362,-75 362,-69 368,-63 374,-63 374,-63 495,-63 495,-63 501,-63 507,-69 507,-75 507,-75 507,-91 507,-91 507,-97 501,-103 495,-103"/>
+<text text-anchor="middle" x="434.5" y="-86.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源版本</text>
+<text text-anchor="middle" x="434.5" y="-72.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_version</text>
+</a>
+</g>
+</g>
+<!-- category&#45;&gt;resource_version -->
+<g data-id="edge3" class="edge">
+<title>category&#45;&gt;resource_version</title>
+<path fill="none" stroke="#617c96" d="M251.61,-105.53C281,-101.89 320.43,-97.01 355.07,-92.72"/>
+<polygon fill="#617c96" stroke="#617c96" points="355.76,-94.92 361.93,-91.87 355.2,-90.41 355.76,-94.92"/>
+<text text-anchor="middle" x="307" y="-115" font-family="DejaVu Sans" font-size="10.00" fill="#395672">category_id</text>
+<text text-anchor="middle" x="307" y="-104" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- tag -->
+<g data-id="node2" class="node">
+<title>tag</title>
+<g data-id="a_node2"><a xlink:href="#t_tag" xlink:title="检索标签\nt_tag">
+<path fill="#115367" stroke="#115367" d="M460.5,-40C460.5,-40 408.5,-40 408.5,-40 402.5,-40 396.5,-34 396.5,-28 396.5,-28 396.5,-12 396.5,-12 396.5,-6 402.5,0 408.5,0 408.5,0 460.5,0 460.5,0 466.5,0 472.5,-6 472.5,-12 472.5,-12 472.5,-28 472.5,-28 472.5,-34 466.5,-40 460.5,-40"/>
+<text text-anchor="middle" x="434.5" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">检索标签</text>
+<text text-anchor="middle" x="434.5" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_tag</text>
+</a>
+</g>
+</g>
+<!-- resource_tag -->
+<g data-id="node5" class="node">
+<title>resource_tag</title>
+<g data-id="a_node5"><a xlink:href="#t_resource_tag" xlink:title="版本标签\nt_resource_tag">
+<path fill="#115367" stroke="#115367" d="M716,-65C716,-65 622,-65 622,-65 616,-65 610,-59 610,-53 610,-53 610,-37 610,-37 610,-31 616,-25 622,-25 622,-25 716,-25 716,-25 722,-25 728,-31 728,-37 728,-37 728,-53 728,-53 728,-59 722,-65 716,-65"/>
+<text text-anchor="middle" x="669" y="-48.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">版本标签</text>
+<text text-anchor="middle" x="669" y="-34.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_tag</text>
+</a>
+</g>
+</g>
+<!-- tag&#45;&gt;resource_tag -->
+<g data-id="edge5" class="edge">
+<title>tag&#45;&gt;resource_tag</title>
+<path fill="none" stroke="#617c96" d="M472.58,-19.63C502.72,-19.78 546.27,-21.01 584,-26 590.34,-26.84 596.9,-27.93 603.44,-29.16"/>
+<polygon fill="#617c96" stroke="#617c96" points="603.14,-31.42 609.95,-30.43 604.01,-26.95 603.14,-31.42"/>
+<text text-anchor="middle" x="558.5" y="-40" font-family="DejaVu Sans" font-size="10.00" fill="#395672">tag_id</text>
+<text text-anchor="middle" x="558.5" y="-29" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource -->
+<g data-id="node3" class="node">
+<title>resource</title>
+<g data-id="a_node3"><a xlink:href="#t_resource" xlink:title="资源身份\nt_resource">
+<path fill="#115367" stroke="#115367" d="M240,-68C240,-68 173,-68 173,-68 167,-68 161,-62 161,-56 161,-56 161,-40 161,-40 161,-34 167,-28 173,-28 173,-28 240,-28 240,-28 246,-28 252,-34 252,-40 252,-40 252,-56 252,-56 252,-62 246,-68 240,-68"/>
+<text text-anchor="middle" x="206.5" y="-51.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源身份</text>
+<text text-anchor="middle" x="206.5" y="-37.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource</text>
+</a>
+</g>
+</g>
+<!-- resource&#45;&gt;resource_version -->
+<g data-id="edge2" class="edge">
+<title>resource&#45;&gt;resource_version</title>
+<path fill="none" stroke="#617c96" d="M252.15,-54.91C281.46,-59.45 320.59,-65.51 355,-70.84"/>
+<polygon fill="#617c96" stroke="#617c96" points="355.04,-73.15 361.81,-71.9 355.74,-68.65 355.04,-73.15"/>
+<text text-anchor="middle" x="307" y="-81" font-family="DejaVu Sans" font-size="10.00" fill="#395672">resource_id</text>
+<text text-anchor="middle" x="307" y="-70" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version&#45;&gt;resource_tag -->
+<g data-id="edge4" class="edge">
+<title>resource_version&#45;&gt;resource_tag</title>
+<path fill="none" stroke="#617c96" d="M507.15,-71.29C537.79,-66.28 573.3,-60.48 603.15,-55.6"/>
+<polygon fill="#617c96" stroke="#617c96" points="603.78,-57.8 609.82,-54.51 603.04,-53.31 603.78,-57.8"/>
+<text text-anchor="middle" x="558.5" y="-80" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="558.5" y="-69" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user -->
+<g data-id="node6" class="node">
+<title>user</title>
+<g data-id="a_node6"><a xlink:href="#t_user" xlink:title="用户\nt_user">
+<path fill="#e3edf4" stroke="#e3edf4" d="M52,-68C52,-68 12,-68 12,-68 6,-68 0,-62 0,-56 0,-56 0,-40 0,-40 0,-34 6,-28 12,-28 12,-28 52,-28 52,-28 58,-28 64,-34 64,-40 64,-40 64,-56 64,-56 64,-62 58,-68 52,-68"/>
+<text text-anchor="middle" x="32" y="-51.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">用户</text>
+<text text-anchor="middle" x="32" y="-37.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_user</text>
+</a>
+</g>
+</g>
+<!-- user&#45;&gt;resource -->
+<g data-id="edge1" class="edge">
+<title>user&#45;&gt;resource</title>
+<path fill="none" stroke="#617c96" d="M64.24,-48C89.33,-48 125.09,-48 154.35,-48"/>
+<polygon fill="#617c96" stroke="#617c96" points="154.36,-50.28 160.86,-48 154.36,-45.73 154.36,-50.28"/>
+<text text-anchor="middle" x="112.5" y="-62" font-family="DejaVu Sans" font-size="10.00" fill="#395672">owner_id</text>
+<text text-anchor="middle" x="112.5" y="-51" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+</g>
+</svg>
+0
+</div>
+<p><a id="t_dependency_grant"></a></p>
+<h4 id="t_dependency_grant-限定调用链授权">t_dependency_grant　限定调用链授权</h4>
+<p>底层资源所有者对一个入口版本下特定实例路径的间接执行许可。授权范围只覆盖本路径，不直接发给用户。撤销保留原记录，再授时新建。</p>
+<p>维护方：资源授权与分发服务。保留规则：撤销保留原记录，快照到期清除后才允许清理授权历史。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>root_version_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>入口版本</td>
+</tr>
+<tr class="odd">
+<td>node_path</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>从入口到目标的规范节点指针</td>
+</tr>
+<tr class="even">
+<td>target_version_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>依赖版本</td>
+</tr>
+<tr class="odd">
+<td>granted_by FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>依赖所有者</td>
+</tr>
+<tr class="even">
+<td>granted_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>授予时刻</td>
+</tr>
+<tr class="odd">
+<td>revoked_by FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>撤销者</td>
+</tr>
+<tr class="even">
+<td>revoked_at</td>
+<td>时间 / TEXT</td>
+<td>是</td>
+<td>撤销时刻</td>
+</tr>
+<tr class="odd">
+<td>revoke_reason</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>撤销理由</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>查询索引</strong> (target_version_id,revoked_at)</p>
+<ul>
+<li>(root_version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+<li>(target_version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+<li>(granted_by) → <a href="#t_user">t_user</a> (id)</li>
+<li>(revoked_by) → <a href="#t_user">t_user</a> (id)</li>
+</ul>
+<p><strong>被引用于</strong>　<a href="#t_distribution_path">t_distribution_path</a>（grant_id）</p>
+<p><strong>条件唯一索引</strong>　仅 revoked_at 为空的行参与 (root_version_id, node_path) 唯一性检查。</p>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>root_version_id&lt;&gt;target_version_id</code></li>
+<li><code>substr(node_path,1,1)='/' AND length(node_path)&gt;1</code></li>
+<li><code>(revoked_by IS NULL)=(revoked_at IS NULL)</code></li>
+<li><code>(revoke_reason IS NULL)=(revoked_at IS NULL)</code></li>
+<li><code>revoked_at IS NULL OR revoked_at&gt;=granted_at</code></li>
+</ul>
+<p><a id="t_distribution_path"></a></p>
+<h4 id="t_distribution_path-分发路径快照">t_distribution_path　分发路径快照</h4>
+<p>记录一次受理中每条非根调用路径的授权依据。清单按文件版本去重，本表保留各条使用路径。入口自身始终单独检查。</p>
+<p>维护方：资源授权与分发服务。保留规则：撤销保留原记录，快照到期清除后才允许清理授权历史。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>distribution_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>分发请求</td>
+</tr>
+<tr class="even">
+<td>node_path PK</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>规范节点指针</td>
+</tr>
+<tr class="odd">
+<td>target_version_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本次清单中的依赖版本</td>
+</tr>
+<tr class="even">
+<td>basis</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>放行依据（owner / direct / delegated / admin）</td>
+</tr>
+<tr class="odd">
+<td>grant_id FK</td>
+<td>标识 / TEXT</td>
+<td>是</td>
+<td>该次间接授权</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (distribution_id,node_path)　<strong>查询索引</strong> (grant_id)、(distribution_id,target_version_id)</p>
+<ul>
+<li>(grant_id) → <a href="#t_dependency_grant">t_dependency_grant</a> (id)</li>
+<li>(distribution_id,target_version_id) → <a href="#t_distribution_item">t_distribution_item</a> (distribution_id,version_id)</li>
+</ul>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>substr(node_path,1,1)='/' AND length(node_path)&gt;1</code></li>
+<li><code>(basis='delegated')=(grant_id IS NOT NULL)</code></li>
+</ul>
+<h3 id="运行与下载策略">3.12　运行与下载策略</h3>
+<div class="chart">
+<svg width="736pt" height="139pt"
+ viewBox="0.00 0.00 736.00 139.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 135)">
+<title>G</title>
+<!-- category -->
+<g data-id="node1" class="node">
+<title>category</title>
+<g data-id="a_node1"><a xlink:href="#t_category" xlink:title="资源分类\nt_category">
+<path fill="#115367" stroke="#115367" d="M239.5,-131C239.5,-131 173.5,-131 173.5,-131 167.5,-131 161.5,-125 161.5,-119 161.5,-119 161.5,-103 161.5,-103 161.5,-97 167.5,-91 173.5,-91 173.5,-91 239.5,-91 239.5,-91 245.5,-91 251.5,-97 251.5,-103 251.5,-103 251.5,-119 251.5,-119 251.5,-125 245.5,-131 239.5,-131"/>
+<text text-anchor="middle" x="206.5" y="-114.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源分类</text>
+<text text-anchor="middle" x="206.5" y="-100.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_category</text>
+</a>
+</g>
+</g>
+<!-- resource_version -->
+<g data-id="node4" class="node">
+<title>resource_version</title>
+<g data-id="a_node4"><a xlink:href="#t_resource_version" xlink:title="资源版本\nt_resource_version">
+<path fill="#115367" stroke="#115367" d="M495,-103C495,-103 374,-103 374,-103 368,-103 362,-97 362,-91 362,-91 362,-75 362,-75 362,-69 368,-63 374,-63 374,-63 495,-63 495,-63 501,-63 507,-69 507,-75 507,-75 507,-91 507,-91 507,-97 501,-103 495,-103"/>
+<text text-anchor="middle" x="434.5" y="-86.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源版本</text>
+<text text-anchor="middle" x="434.5" y="-72.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_version</text>
+</a>
+</g>
+</g>
+<!-- category&#45;&gt;resource_version -->
+<g data-id="edge3" class="edge">
+<title>category&#45;&gt;resource_version</title>
+<path fill="none" stroke="#617c96" d="M251.61,-105.53C281,-101.89 320.43,-97.01 355.07,-92.72"/>
+<polygon fill="#617c96" stroke="#617c96" points="355.76,-94.92 361.93,-91.87 355.2,-90.41 355.76,-94.92"/>
+<text text-anchor="middle" x="307" y="-115" font-family="DejaVu Sans" font-size="10.00" fill="#395672">category_id</text>
+<text text-anchor="middle" x="307" y="-104" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- tag -->
+<g data-id="node2" class="node">
+<title>tag</title>
+<g data-id="a_node2"><a xlink:href="#t_tag" xlink:title="检索标签\nt_tag">
+<path fill="#115367" stroke="#115367" d="M460.5,-40C460.5,-40 408.5,-40 408.5,-40 402.5,-40 396.5,-34 396.5,-28 396.5,-28 396.5,-12 396.5,-12 396.5,-6 402.5,0 408.5,0 408.5,0 460.5,0 460.5,0 466.5,0 472.5,-6 472.5,-12 472.5,-12 472.5,-28 472.5,-28 472.5,-34 466.5,-40 460.5,-40"/>
+<text text-anchor="middle" x="434.5" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">检索标签</text>
+<text text-anchor="middle" x="434.5" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_tag</text>
+</a>
+</g>
+</g>
+<!-- resource_tag -->
+<g data-id="node5" class="node">
+<title>resource_tag</title>
+<g data-id="a_node5"><a xlink:href="#t_resource_tag" xlink:title="版本标签\nt_resource_tag">
+<path fill="#115367" stroke="#115367" d="M716,-65C716,-65 622,-65 622,-65 616,-65 610,-59 610,-53 610,-53 610,-37 610,-37 610,-31 616,-25 622,-25 622,-25 716,-25 716,-25 722,-25 728,-31 728,-37 728,-37 728,-53 728,-53 728,-59 722,-65 716,-65"/>
+<text text-anchor="middle" x="669" y="-48.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">版本标签</text>
+<text text-anchor="middle" x="669" y="-34.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_tag</text>
+</a>
+</g>
+</g>
+<!-- tag&#45;&gt;resource_tag -->
+<g data-id="edge5" class="edge">
+<title>tag&#45;&gt;resource_tag</title>
+<path fill="none" stroke="#617c96" d="M472.58,-19.63C502.72,-19.78 546.27,-21.01 584,-26 590.34,-26.84 596.9,-27.93 603.44,-29.16"/>
+<polygon fill="#617c96" stroke="#617c96" points="603.14,-31.42 609.95,-30.43 604.01,-26.95 603.14,-31.42"/>
+<text text-anchor="middle" x="558.5" y="-40" font-family="DejaVu Sans" font-size="10.00" fill="#395672">tag_id</text>
+<text text-anchor="middle" x="558.5" y="-29" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource -->
+<g data-id="node3" class="node">
+<title>resource</title>
+<g data-id="a_node3"><a xlink:href="#t_resource" xlink:title="资源身份\nt_resource">
+<path fill="#115367" stroke="#115367" d="M240,-68C240,-68 173,-68 173,-68 167,-68 161,-62 161,-56 161,-56 161,-40 161,-40 161,-34 167,-28 173,-28 173,-28 240,-28 240,-28 246,-28 252,-34 252,-40 252,-40 252,-56 252,-56 252,-62 246,-68 240,-68"/>
+<text text-anchor="middle" x="206.5" y="-51.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源身份</text>
+<text text-anchor="middle" x="206.5" y="-37.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource</text>
+</a>
+</g>
+</g>
+<!-- resource&#45;&gt;resource_version -->
+<g data-id="edge2" class="edge">
+<title>resource&#45;&gt;resource_version</title>
+<path fill="none" stroke="#617c96" d="M252.15,-54.91C281.46,-59.45 320.59,-65.51 355,-70.84"/>
+<polygon fill="#617c96" stroke="#617c96" points="355.04,-73.15 361.81,-71.9 355.74,-68.65 355.04,-73.15"/>
+<text text-anchor="middle" x="307" y="-81" font-family="DejaVu Sans" font-size="10.00" fill="#395672">resource_id</text>
+<text text-anchor="middle" x="307" y="-70" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version&#45;&gt;resource_tag -->
+<g data-id="edge4" class="edge">
+<title>resource_version&#45;&gt;resource_tag</title>
+<path fill="none" stroke="#617c96" d="M507.15,-71.29C537.79,-66.28 573.3,-60.48 603.15,-55.6"/>
+<polygon fill="#617c96" stroke="#617c96" points="603.78,-57.8 609.82,-54.51 603.04,-53.31 603.78,-57.8"/>
+<text text-anchor="middle" x="558.5" y="-80" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="558.5" y="-69" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user -->
+<g data-id="node6" class="node">
+<title>user</title>
+<g data-id="a_node6"><a xlink:href="#t_user" xlink:title="用户\nt_user">
+<path fill="#e3edf4" stroke="#e3edf4" d="M52,-68C52,-68 12,-68 12,-68 6,-68 0,-62 0,-56 0,-56 0,-40 0,-40 0,-34 6,-28 12,-28 12,-28 52,-28 52,-28 58,-28 64,-34 64,-40 64,-40 64,-56 64,-56 64,-62 58,-68 52,-68"/>
+<text text-anchor="middle" x="32" y="-51.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">用户</text>
+<text text-anchor="middle" x="32" y="-37.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_user</text>
+</a>
+</g>
+</g>
+<!-- user&#45;&gt;resource -->
+<g data-id="edge1" class="edge">
+<title>user&#45;&gt;resource</title>
+<path fill="none" stroke="#617c96" d="M64.24,-48C89.33,-48 125.09,-48 154.35,-48"/>
+<polygon fill="#617c96" stroke="#617c96" points="154.36,-50.28 160.86,-48 154.36,-45.73 154.36,-50.28"/>
+<text text-anchor="middle" x="112.5" y="-62" font-family="DejaVu Sans" font-size="10.00" fill="#395672">owner_id</text>
+<text text-anchor="middle" x="112.5" y="-51" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+</g>
+</svg>
+1
+</div>
+<p><a id="t_execution_policy"></a></p>
+<h4 id="t_execution_policy-共享版本运行策略">t_execution_policy　共享版本运行策略</h4>
+<p>每个可共享版本设置一条风险策略。导入入口采用所有依赖中最严格的限制，缺策略不签离线许可。</p>
+<p>维护方：策略与分发服务。保留规则：策略按版本维护，签发记录过期后按审计周期清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>version_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>所属资源版本</td>
+</tr>
+<tr class="even">
+<td>risk_level</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>风险等级（normal / high）</td>
+</tr>
+<tr class="odd">
+<td>offline_seconds</td>
+<td>计数 / INTEGER</td>
+<td>否</td>
+<td>最大离线秒数在线模式为零</td>
+</tr>
+<tr class="even">
+<td>updated_by FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>策略维护者</td>
+</tr>
+<tr class="odd">
+<td>updated_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>调整时间</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (version_id)</p>
+<ul>
+<li>(version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+<li>(updated_by) → <a href="#t_user">t_user</a> (id)</li>
+</ul>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>risk_level&lt;&gt;'high' OR offline_seconds=0</code></li>
+</ul>
+<p><a id="t_permit_issue"></a></p>
+<h4 id="t_permit_issue-执行许可签发">t_permit_issue　执行许可签发</h4>
+<p>每次对账号与入口完成授权复核后登记签发结果。在线许可绑定一次执行请求，禁止重用。离线许可到期前也可能被撤销。</p>
+<p>维护方：策略与分发服务。保留规则：策略按版本维护，签发记录过期后按审计周期清理。</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>permit_uuid PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>公开许可编号</td>
+</tr>
+<tr class="even">
+<td>user_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>平台用户</td>
+</tr>
+<tr class="odd">
+<td>root_version_id FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>入口版本</td>
+</tr>
+<tr class="even">
+<td>scope_hash</td>
+<td>摘要 / TEXT</td>
+<td>否</td>
+<td>完整调用范围摘要</td>
+</tr>
+<tr class="odd">
+<td>policy_mode</td>
+<td>枚举 / TEXT</td>
+<td>否</td>
+<td>签发结论（offline / online_only / denied）</td>
+</tr>
+<tr class="even">
+<td>checked_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>复核时刻</td>
+</tr>
+<tr class="odd">
+<td>valid_until</td>
+<td>时间 / TEXT</td>
+<td>是</td>
+<td>离线截止时刻</td>
+</tr>
+<tr class="even">
+<td>execution_uuid</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>逐次在线请求编号</td>
+</tr>
+<tr class="odd">
+<td>revoked_at</td>
+<td>时间 / TEXT</td>
+<td>是</td>
+<td>撤销时间</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (permit_uuid)　<strong>UK</strong> (execution_uuid)　<strong>查询索引</strong> (user_id,root_version_id,checked_at)</p>
+<ul>
+<li>(user_id) → <a href="#t_user">t_user</a> (id)</li>
+<li>(root_version_id) → <a href="#t_resource_version">t_resource_version</a> (id)</li>
+</ul>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>(policy_mode='offline')=(valid_until IS NOT NULL)</code></li>
+<li><code>valid_until IS NULL OR valid_until&gt;checked_at</code></li>
+<li><code>(policy_mode='online_only')=(execution_uuid IS NOT NULL)</code></li>
+<li><code>revoked_at IS NULL OR revoked_at&gt;=checked_at</code></li>
+</ul>
+<p><a id="t_download_ticket"></a></p>
+<h4 id="t_download_ticket-短时下载凭证">t_download_ticket　短时下载凭证</h4>
+<p>每个完成制包的请求至多签发一次下载凭证。仅存凭证编号与期限，用户与包由所属请求确定。过期重新受理。</p>
+<p>维护方：策略与分发服务。保留规则：策略按版本维护，签发记录过期后按审计周期清理。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>distribution_id PK FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>分发请求</td>
+</tr>
+<tr class="even">
+<td>ticket_uuid</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>公开凭证编号</td>
+</tr>
+<tr class="odd">
+<td>issued_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>签发时刻</td>
+</tr>
+<tr class="even">
+<td>valid_until</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>失效时刻</td>
+</tr>
+<tr class="odd">
+<td>consumed_at</td>
+<td>时间 / TEXT</td>
+<td>是</td>
+<td>首次兑换时刻</td>
+</tr>
+<tr class="even">
+<td>revoked_at</td>
+<td>时间 / TEXT</td>
+<td>是</td>
+<td>紧急失效时刻</td>
+</tr>
+<tr class="odd">
+<td>revoke_reason</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>失效原因</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (distribution_id)　<strong>UK</strong> (ticket_uuid)　<strong>查询索引</strong> (valid_until)</p>
+<ul>
+<li>(distribution_id) → <a href="#t_distribution">t_distribution</a> (id)</li>
+</ul>
+<p>额外 CHECK 约束</p>
+<ul>
+<li><code>valid_until&gt;issued_at</code></li>
+<li><code>consumed_at IS NULL OR (consumed_at&gt;=issued_at AND consumed_at&lt;valid_until)</code></li>
+<li><code>revoked_at IS NULL OR revoked_at&gt;=issued_at</code></li>
+<li><code>(revoked_at IS NULL)=(revoke_reason IS NULL)</code></li>
+<li><code>consumed_at IS NULL OR revoked_at IS NULL</code></li>
+</ul>
+<h3 id="模型与安装包准入">3.13　模型与安装包准入</h3>
+<div class="chart">
+<svg width="736pt" height="139pt"
+ viewBox="0.00 0.00 736.00 139.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g data-id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 135)">
+<title>G</title>
+<!-- category -->
+<g data-id="node1" class="node">
+<title>category</title>
+<g data-id="a_node1"><a xlink:href="#t_category" xlink:title="资源分类\nt_category">
+<path fill="#115367" stroke="#115367" d="M239.5,-131C239.5,-131 173.5,-131 173.5,-131 167.5,-131 161.5,-125 161.5,-119 161.5,-119 161.5,-103 161.5,-103 161.5,-97 167.5,-91 173.5,-91 173.5,-91 239.5,-91 239.5,-91 245.5,-91 251.5,-97 251.5,-103 251.5,-103 251.5,-119 251.5,-119 251.5,-125 245.5,-131 239.5,-131"/>
+<text text-anchor="middle" x="206.5" y="-114.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源分类</text>
+<text text-anchor="middle" x="206.5" y="-100.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_category</text>
+</a>
+</g>
+</g>
+<!-- resource_version -->
+<g data-id="node4" class="node">
+<title>resource_version</title>
+<g data-id="a_node4"><a xlink:href="#t_resource_version" xlink:title="资源版本\nt_resource_version">
+<path fill="#115367" stroke="#115367" d="M495,-103C495,-103 374,-103 374,-103 368,-103 362,-97 362,-91 362,-91 362,-75 362,-75 362,-69 368,-63 374,-63 374,-63 495,-63 495,-63 501,-63 507,-69 507,-75 507,-75 507,-91 507,-91 507,-97 501,-103 495,-103"/>
+<text text-anchor="middle" x="434.5" y="-86.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源版本</text>
+<text text-anchor="middle" x="434.5" y="-72.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_version</text>
+</a>
+</g>
+</g>
+<!-- category&#45;&gt;resource_version -->
+<g data-id="edge3" class="edge">
+<title>category&#45;&gt;resource_version</title>
+<path fill="none" stroke="#617c96" d="M251.61,-105.53C281,-101.89 320.43,-97.01 355.07,-92.72"/>
+<polygon fill="#617c96" stroke="#617c96" points="355.76,-94.92 361.93,-91.87 355.2,-90.41 355.76,-94.92"/>
+<text text-anchor="middle" x="307" y="-115" font-family="DejaVu Sans" font-size="10.00" fill="#395672">category_id</text>
+<text text-anchor="middle" x="307" y="-104" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- tag -->
+<g data-id="node2" class="node">
+<title>tag</title>
+<g data-id="a_node2"><a xlink:href="#t_tag" xlink:title="检索标签\nt_tag">
+<path fill="#115367" stroke="#115367" d="M460.5,-40C460.5,-40 408.5,-40 408.5,-40 402.5,-40 396.5,-34 396.5,-28 396.5,-28 396.5,-12 396.5,-12 396.5,-6 402.5,0 408.5,0 408.5,0 460.5,0 460.5,0 466.5,0 472.5,-6 472.5,-12 472.5,-12 472.5,-28 472.5,-28 472.5,-34 466.5,-40 460.5,-40"/>
+<text text-anchor="middle" x="434.5" y="-23.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">检索标签</text>
+<text text-anchor="middle" x="434.5" y="-9.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_tag</text>
+</a>
+</g>
+</g>
+<!-- resource_tag -->
+<g data-id="node5" class="node">
+<title>resource_tag</title>
+<g data-id="a_node5"><a xlink:href="#t_resource_tag" xlink:title="版本标签\nt_resource_tag">
+<path fill="#115367" stroke="#115367" d="M716,-65C716,-65 622,-65 622,-65 616,-65 610,-59 610,-53 610,-53 610,-37 610,-37 610,-31 616,-25 622,-25 622,-25 716,-25 716,-25 722,-25 728,-31 728,-37 728,-37 728,-53 728,-53 728,-59 722,-65 716,-65"/>
+<text text-anchor="middle" x="669" y="-48.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">版本标签</text>
+<text text-anchor="middle" x="669" y="-34.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource_tag</text>
+</a>
+</g>
+</g>
+<!-- tag&#45;&gt;resource_tag -->
+<g data-id="edge5" class="edge">
+<title>tag&#45;&gt;resource_tag</title>
+<path fill="none" stroke="#617c96" d="M472.58,-19.63C502.72,-19.78 546.27,-21.01 584,-26 590.34,-26.84 596.9,-27.93 603.44,-29.16"/>
+<polygon fill="#617c96" stroke="#617c96" points="603.14,-31.42 609.95,-30.43 604.01,-26.95 603.14,-31.42"/>
+<text text-anchor="middle" x="558.5" y="-40" font-family="DejaVu Sans" font-size="10.00" fill="#395672">tag_id</text>
+<text text-anchor="middle" x="558.5" y="-29" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource -->
+<g data-id="node3" class="node">
+<title>resource</title>
+<g data-id="a_node3"><a xlink:href="#t_resource" xlink:title="资源身份\nt_resource">
+<path fill="#115367" stroke="#115367" d="M240,-68C240,-68 173,-68 173,-68 167,-68 161,-62 161,-56 161,-56 161,-40 161,-40 161,-34 167,-28 173,-28 173,-28 240,-28 240,-28 246,-28 252,-34 252,-40 252,-40 252,-56 252,-56 252,-62 246,-68 240,-68"/>
+<text text-anchor="middle" x="206.5" y="-51.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">资源身份</text>
+<text text-anchor="middle" x="206.5" y="-37.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="white">t_resource</text>
+</a>
+</g>
+</g>
+<!-- resource&#45;&gt;resource_version -->
+<g data-id="edge2" class="edge">
+<title>resource&#45;&gt;resource_version</title>
+<path fill="none" stroke="#617c96" d="M252.15,-54.91C281.46,-59.45 320.59,-65.51 355,-70.84"/>
+<polygon fill="#617c96" stroke="#617c96" points="355.04,-73.15 361.81,-71.9 355.74,-68.65 355.04,-73.15"/>
+<text text-anchor="middle" x="307" y="-81" font-family="DejaVu Sans" font-size="10.00" fill="#395672">resource_id</text>
+<text text-anchor="middle" x="307" y="-70" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- resource_version&#45;&gt;resource_tag -->
+<g data-id="edge4" class="edge">
+<title>resource_version&#45;&gt;resource_tag</title>
+<path fill="none" stroke="#617c96" d="M507.15,-71.29C537.79,-66.28 573.3,-60.48 603.15,-55.6"/>
+<polygon fill="#617c96" stroke="#617c96" points="603.78,-57.8 609.82,-54.51 603.04,-53.31 603.78,-57.8"/>
+<text text-anchor="middle" x="558.5" y="-80" font-family="DejaVu Sans" font-size="10.00" fill="#395672">version_id</text>
+<text text-anchor="middle" x="558.5" y="-69" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+<!-- user -->
+<g data-id="node6" class="node">
+<title>user</title>
+<g data-id="a_node6"><a xlink:href="#t_user" xlink:title="用户\nt_user">
+<path fill="#e3edf4" stroke="#e3edf4" d="M52,-68C52,-68 12,-68 12,-68 6,-68 0,-62 0,-56 0,-56 0,-40 0,-40 0,-34 6,-28 12,-28 12,-28 52,-28 52,-28 58,-28 64,-34 64,-40 64,-40 64,-56 64,-56 64,-62 58,-68 52,-68"/>
+<text text-anchor="middle" x="32" y="-51.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">用户</text>
+<text text-anchor="middle" x="32" y="-37.6" font-family="Noto Sans CJK SC" font-size="13.00" fill="#23435e">t_user</text>
+</a>
+</g>
+</g>
+<!-- user&#45;&gt;resource -->
+<g data-id="edge1" class="edge">
+<title>user&#45;&gt;resource</title>
+<path fill="none" stroke="#617c96" d="M64.24,-48C89.33,-48 125.09,-48 154.35,-48"/>
+<polygon fill="#617c96" stroke="#617c96" points="154.36,-50.28 160.86,-48 154.36,-45.73 154.36,-50.28"/>
+<text text-anchor="middle" x="112.5" y="-62" font-family="DejaVu Sans" font-size="10.00" fill="#395672">owner_id</text>
+<text text-anchor="middle" x="112.5" y="-51" font-family="DejaVu Sans" font-size="10.00" fill="#395672">1 → 0..N</text>
+</g>
+</g>
+</svg>
+2
+</div>
+<p><a id="t_model_access"></a></p>
+<h4 id="t_model_access-模型白名单">t_model_access　模型白名单</h4>
+<p>每行一个经批准的地址和模型组合。客户端配置必须匹配，用户密钥不上传。</p>
+<p>维护方：平台管理员。保留规则：停用后禁止新准入，保留操作审计。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>base_url</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>规范服务地址</td>
+</tr>
+<tr class="odd">
+<td>model_name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>模型标识</td>
+</tr>
+<tr class="even">
+<td>is_enabled</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>是否启用</td>
+</tr>
+<tr class="odd">
+<td>updated_by FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>维护人</td>
+</tr>
+<tr class="even">
+<td>updated_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>更新时间</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (base_url,model_name)</p>
+<ul>
+<li>(updated_by) → <a href="#t_user">t_user</a> (id)</li>
+</ul>
+<p><a id="t_package_approval"></a></p>
+<h4 id="t_package_approval-安装包准入">t_package_approval　安装包准入</h4>
+<p>每行一个受控来源的具体 Wheel 文件。停用只影响后续准入，不能清除引用版本的历史锁定数据。</p>
+<p>维护方：平台管理员。保留规则：停用后禁止新准入，保留操作审计。</p>
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>逻辑类型 / SQLite</th>
+<th>可空</th>
+<th>业务含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>id PK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>本库主键</td>
+</tr>
+<tr class="even">
+<td>source_key</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>受控镜像或离线仓库编码</td>
+</tr>
+<tr class="odd">
+<td>wheel_name</td>
+<td>文本 / TEXT</td>
+<td>否</td>
+<td>文件名</td>
+</tr>
+<tr class="even">
+<td>sha256</td>
+<td>摘要 / TEXT</td>
+<td>否</td>
+<td>获准文件摘要</td>
+</tr>
+<tr class="odd">
+<td>is_enabled</td>
+<td>布尔 / INTEGER</td>
+<td>否</td>
+<td>是否准入</td>
+</tr>
+<tr class="even">
+<td>updated_by FK</td>
+<td>标识 / TEXT</td>
+<td>否</td>
+<td>维护人</td>
+</tr>
+<tr class="odd">
+<td>updated_at</td>
+<td>时间 / TEXT</td>
+<td>否</td>
+<td>更新时间</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PK</strong> (id)　<strong>UK</strong> (source_key,sha256)　<strong>查询索引</strong> (sha256)</p>
+<ul>
+<li>(updated_by) → <a href="#t_user">t_user</a> (id)</li>
+</ul>
+<h2  id="check">04　事务和业务约束</h2>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>操作</th>
+<th>事务边界与失败处理</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>保存版本</td>
+<td>先检查身份与类型，写不可变文件并原子发布，再提交版本及全部关联。文件失败不得提交，事务失败进入孤立文件清理。已保存的内容只读，允许按规则改变状态</td>
+</tr>
+<tr class="even">
+<td>发布检查</td>
+<td>至少一个非空场景，公开参数全部有说明。无输入或输出时总说明解释原因。每个步骤恰有一条运行配置、一条脚本索引和至少一个支持系统。部署前校验脚本摘要</td>
+</tr>
+<tr class="odd">
+<td>组装流程</td>
+<td>父类型必须为 workflow，子类型为 step。至少一个节点，首尾连通，边与排序一致。控制交互由 Runner 处理</td>
+</tr>
+<tr class="even">
+<td>组装助手</td>
+<td>父类型必须为 assistant，子类型为 workflow。至少一个节点。拓扑排序排除环路，按前驱与汇聚策略调度</td>
+</tr>
+<tr class="odd">
+<td>校验映射</td>
+<td>核对源参数属于来源实例输出或父级输入，目标参数属于目标实例输入或父级输出。上游节点必须可达。逐项检查方向、类型、来源白名单、必填覆盖和默认值。禁止同时绑定父对象与其字段造成冲突</td>
+</tr>
+<tr class="even">
+<td>查询与删除</td>
+<td>通过 child_id 反查引用，先查步骤被哪些流程引用，再查上层助手。历史引用存在时只停用。删除按子表先行，审计和文件清理按各自生命周期处理</td>
+</tr>
+</tbody>
+</table>
+<p>以上跨行、跨类型和图结构校验由 Service 在同一提交事务执行。SQLite DDL 约束只覆盖字段、唯一性、外键、相同父版本和部分映射形状。每个连接开启外键。PK 与 UK 已覆盖的前缀不重复建索引。分类状态查资源列表，反向节点索引查影响范围，目标节点索引查前驱。候选索引在真实规模下核对执行计划。</p>
+<h3 id="服务端专属规则">服务端专属规则</h3>
+<ul>
+<li>账号登录后先检查角色动作，再判断资源所有权、管理员全局授权或人员授权。只对同一资源的版本生效。工号只用于查人。角色和资源权限分别以关联表去重。</li>
+<li>授权通过后，在一个一致性事务内写入分发请求与完整依赖清单。打包仅使用该清单，禁止重新查权限。下载令牌绑定用户、包和有效期。过期清理临时包，历史清单按保留策略清除。下载审计不能代表本机运行成功。</li>
+<li>服务端不保留本机执行快照、API Key 或运行环境。CPU、内存与磁盘默认实时采集，不为当前读数单独建表。</li>
+<li>OceanBase 测试环境需确认租户兼容模式、版本及驱动。标识、时间、布尔、索引长度和文本比较规则需映射为目标方言。长参数路径不得仅靠截断前缀保证唯一。以独立 SQL 迁移实测事务、组合外键、CHECK、并发发布和回滚。不直接执行 SQLite 脚本。</li>
+</ul>
+<h2 id="升级运行和验收"><a id="upgrade"></a>05　升级、运行和验收</h2>
+<h3 id="从-v1.1-升级">从 v1.1 升级</h3>
+<p>先备份数据库及对应脚本，检查目标确为上一版建表草案。空库只用完整建表 SQL，旧库只执行一次相应增量脚本。迁移不自动授予权限。失败时回滚事务并恢复配套文件。</p>
+<p>服务端新增 t_review.reviewed_hash。历史记录保持空值，完成复核后再共享。旧分发任务和凭证不补签，升级时结束旧任务。逐版评定风险、补齐授权后再启用新分发。</p>
+<p>新版本将步骤前提、安装文件和声明一起纳入内容摘要。旧锁缺失时不能凭空填值，保留旧版原始摘要，补齐并作为新版本发布。仅使用标准库的步骤允许没有安装包行。</p>
+<h3 id="服务端的权限判定与分发">服务端的权限判定与分发</h3>
+<ol type="1">
+<li><strong>入口</strong>。部门筛选和工号批量选人最终落到具体用户。角色动作、当前用户、资源所有权及直接授权一起校验。间接许可不参与列表检索，不授予编辑、复制或再共享权。上层授权只有在相应依赖所有者已批准时才覆盖其指定链路。</li>
+<li><strong>路径</strong>。node_path 使用按层级拼接的 JSON Pointer 节点 ID，保留大小写并规范转义。从入口固定版本解析，助手到流程、流程到步骤各一段，助手到步骤两段。每段都查实际节点及锁定子版本，最终版本必须等于 target_version_id。拒绝跨图、错层、未知节点和未获授权的任一分支。不同入口、版本或节点路径不能复用许可。依赖所有权转移时复核原授权。</li>
+<li><strong>一次性快照</strong>。请求受理事务同时写入口、按版本去重的 distribution_item 和逐路径 distribution_path。间接放行须核对 grant_id 对应的入口、路径、目标、所有者和有效状态。构建过程仅使用冻结清单，文件内容不重复打包。审核摘要必须与当前版本一致，代码、依赖锁或能力变化重新送审。</li>
+<li><strong>下载凭证 D07</strong>。建议制包成功后签发，取 5 分钟与包清理截止时间中较早者。下载时校验请求人、包、用途及凭证状态并原子兑换。普通撤权影响新请求。紧急停用按清单找出受影响的包，对未签发的任务置失败，对未兑换凭证登记失效，防止并发制包重新发布。30 分钟临时包保留期与下载时间窗分开。</li>
+<li><strong>执行许可 D06</strong>。执行许可签发与下载分开。按最新权限检查整个入口，高风险依赖使全链逐次联网，普通链按最短期限。签发结果以 permit_uuid 跨端对应。高风险仅允许本次 execution_uuid，重复请求不得产生第二次执行权。撤权后更新相关许可并通知在线客户端。离线设备不能实时收回已下载内容。</li>
+<li><strong>策略</strong>。模型地址和模型 ID 成对核准。安装包按受控来源、包名、版本、目标环境和摘要逐一匹配，服务端只登记和核验元数据。服务端不安装脚本依赖。D10 的并发、包大小与超时由部署配置管理。</li>
+</ol>
+<h3 id="oceanbase-测试边界">OceanBase 测试边界</h3>
+<p>开发库使用 SQLite。OceanBase 优先验证 MySQL 兼容租户，生产待定。另写目标库迁移。重点核验大小写敏感路径、时间精度、复合外键、布尔 CHECK、可空唯一键与索引字节上限。SQLite 的有效授权条件唯一索引在目标端建议拆为当前授权唯一表与历史表，或在目标版本实测等价方案。不能将 revoked_at 直接加入唯一键来保证空值唯一。</p>
+<h3 id="跨端关系和边界">跨端关系和边界</h3>
+<ul>
+<li>本地连接的 account_uuid 对应平台 user_uuid。资源用 UUID 与版本号匹配。许可按公开编号对应。两库不建立跨网络外键。</li>
+<li>scope_hash 对应规范化的账号、入口、节点路径、版本与内容摘要、授权依据及策略快照。通过签发服务验证真实性，单独的摘要或本地布尔值不能证明有权限。</li>
+<li>原生 Python 以用户权限运行。平台能决定是否启动，无法靠 SQLite、venv 或声明限制第三方库的每一次文件和网络访问。用户仍可能在平台外运行已取得的源码。</li>
+<li>联调时验证同一步骤经不同路径调用、单独执行被拒、普通及紧急撤销、断网和到期、跨账号重放、变包重审、缺库及桌面冲突。数据库测试只证明结构约束，不代替客户端、服务端联调和终端策略实测。</li>
+</ul>
+</body></html>

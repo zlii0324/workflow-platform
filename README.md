@@ -1,0 +1,87 @@
+# 工作流平台 v1.2 · 远端开发版
+
+这是按 v1.2 规划实现的首个可运行版本。步骤是 Python 代码块，流程串联步骤，助手组合流程。用户可以先在本机保存和运行，再自行选择上传。服务端只负责存储、审核、授权和分发，执行发生在客户端的原生 Python 子进程中。
+
+**最快验证方式**　用 Python 3.13 安装依赖后运行 `python demo.py`。全程使用本机回环地址、临时账号和独立临时目录。演示只处理一段文本，退出时清理临时数据。无须配置模型、连接内网或单独安装 SQLite。
+
+| 查看内容 | 文件 |
+|---|---|
+| 桌面客户端与管理端实测截图 | [客户端](docs/desktop.png) · [管理端](docs/admin.png) |
+| ERD、表用途、字段、约束及关系 | [客户端 29 表](docs/database/client.html) · [服务端 43 表](docs/database/server.html) |
+| SQLite 空库，供只读检查 | [客户端](docs/database/client.db) · [服务端](docs/database/server.db) |
+| 从零建库及 v1.1 升级 SQL | [客户端](client/migration/) · [服务端](server/migration/) |
+| 接口、权限与资源格式 | [开发说明](docs/development.md) |
+| 使用手动上传和分发命令 | [联调步骤](docs/transfer.md) |
+
+## 1　运行演示
+
+在解压后的项目根目录执行。下面任选一种环境。开发时请使用自带 sqlite3 模块的 CPython 3.13。首次安装依赖需要可用的包源。
+
+**Windows PowerShell**
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe demo.py
+```
+
+**macOS 或 Linux**
+
+```bash
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python demo.py
+```
+
+演示先在作者客户端创建“整理空格”和“英文转大写”两个步骤，将其串为一个流程，再生成“报表标题助手”。随后启动独立 HTTP 服务，创建普通成员，完成上传、逐版审核和按路径授权。成员只在目录里看到助手。下载验签后取得执行许可，在客户端运行得到 **HELLO 远端开发版**。最后关闭服务，重新打开成员本地库，验证离线复跑和两份调试快照。
+
+后文 `python` 均指上面的虚拟环境解释器。可激活环境或直接使用绝对路径。
+
+## 2　分别启动组件
+
+### 服务端和管理页
+
+复制 `.env.example` 为根目录的 `.env`，在首次启动前核对开发密码。执行 `python -m server.app`，在同一机器打开 [管理页](http://127.0.0.1:8001/) 或 [健康检查](http://127.0.0.1:8001/api/health)。这些是本机地址。当前源码包没有公开访问地址。
+
+- 本机开发模板中的初始账号为 `admin`，密码为 `Admin123`，仅用于回环地址上的一次性开发测试。首次初始化可自行指定密码。数据库已有管理员时修改环境变量不会覆盖原密码。
+- 管理页提供用户创建、查询、姓名和工号修改、禁用与重启用。可以查看 CPU、内存和硬盘占用，审阅脚本、批准或驳回版本、标记风险、授权、撤销和停用。
+- 默认数据位于 `var/server/`。首次启动生成服务端签名私钥，控制台只显示公钥。私钥与数据库都须妥善保存。不要把运行目录加入版本库或发给客户端。
+- `.env.example.test`、`.env.example.prod` 仅预留配置。开发版只接受 `WF_ENV=dev`。OceanBase 集成和真实生产部署尚未进行。
+
+### 桌面客户端
+
+使用 Node.js 24。在项目根目录将环境变量 `WF_PYTHON` 设置为虚拟环境的 Python 绝对路径。Windows PowerShell 可用 `$env:WF_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path`，macOS 或 Linux 可用 `export WF_PYTHON="$PWD/.venv/bin/python"`。
+
+```bash
+cd desktop
+npm ci
+npm run build
+npm start
+```
+
+第一次运行可选择“载入示例”。打开报表标题助手，选择本机运行，输入 `{"text":"  hello   World  "}`，确认后得到 `{"result":"HELLO WORLD"}`。本机运行不需要登录共享服务器。开发环境安装 Electron 需要对应平台二进制文件，详见 [桌面说明](desktop/README.md)。
+
+在项目根目录运行 `python -m client.cli demo` 也可以直接测试本机库。与临时演示不同，这条命令会在当前用户目录持久保存四个示例版本。默认工作目录为 `~/.workflow-local`，可通过 `WF_CLIENT_HOME` 指定。开发时建议每个账号使用独立目录。
+
+## 3　边界与验证记录
+
+| 范围 | 已实现 | 尚未交付 |
+|---|---|---|
+| 本地编辑 | 新建三级资源，按顺序编排，同名字段自动映射，步骤另存新版本，显示参数与说明 | 自由拖拽连线、草稿恢复、流程和助手图形化修订、完整英文界面 |
+| 执行 | 独立 Python 进程，步骤级输入输出校验，流程串行，助手按依赖并行，超时与关键操作确认，JSONL 日志 | 自动安装依赖、按项目维护虚拟环境、跨进程桌面互斥、完整主机前提检测 |
+| 共享 | REST API 和命令行上传下载、审核、按人员授权、依赖路径授权、离线许可与紧急停用 | 桌面端共享面板、部门批量筛选、完整角色编辑、账号自助维护 |
+| 服务端 | Flask、Waitress、SQLAlchemy ORM、SQLite、文件存储、管理网页 | OceanBase、OSS、正式认证、定时备份与清理、负载测试 |
+| 交付 | 源码、锁定依赖、脚本、空库和数据库文档 | Windows 单文件 EXE、macOS 应用包、集成内置解释器的安装验证、LLM 与提示词管理 |
+
+**执行权限**　脚本在当前操作系统账号下执行，具备该账号可用的权限。用户能查看已下载的本机文件。请先检查所有依赖脚本，只有在信任其行为时才运行。取消或超时无法撤销已经发生的文件或应用修改。开发版只检查已安装的 Python 包及版本。
+
+**远端验证范围**　Linux、Python 3.13、SQLite、Node.js 24。Python 30 项和桌面逻辑 5 项自动测试通过，另通过 HTTP 演示、管理端浏览器联调、桌面页面与 Python CLI 联调、Waitress 启动及登录验证。桌面预览通过 Chromium 和测试桥接完成。Electron 的原生弹窗使用模拟回执，未对 Windows、macOS 或受管设备作实机验收。
+
+```bash
+python -m server.database.check docs/database
+python -m unittest discover -s tests -v
+python demo.py
+cd desktop
+npm test
+npm run build
+```
