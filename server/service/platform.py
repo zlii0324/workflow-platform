@@ -1,3 +1,5 @@
+import re
+
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from server.database.models import now, uid
@@ -8,6 +10,20 @@ from shared.protocol import digest, ensure, key, text, validate, walk
 def allow(test, message="操作未获授权"):
     if not test:
         raise PermissionError(message)
+
+
+def check_requirements(specs):
+    """A pinned execution graph cannot require two versions of the same distribution."""
+    versions = {}
+    for spec in specs:
+        if spec["kind"] != "step":
+            continue
+        for dep in spec.get("dependencies", []):
+            name = re.sub(r"[-_.]+", "-", dep["name"]).lower()
+            version = dep["version"]
+            ensure(
+                versions.setdefault(name, version) == version, f"依赖版本冲突：{name}"
+            )
 
 
 def bootstrap(r, login, pwd):
@@ -143,6 +159,7 @@ class Platform:
             items, key=lambda x: ["step", "workflow", "assistant"].index(x["kind"])
         ):
             validate(obj, resolve)
+            check_requirements(spec for _, spec in walk(obj, self.repo.load))
             existing = self.r.one("resource", resource_uuid=obj["uuid"])
             if existing and existing.owner_id != self.user.id:
                 # Third-party resources are referenced, never silently republished.
@@ -164,10 +181,13 @@ class Platform:
             self.r.audit(self.user, "upload", "version", vid)
         return result
 
-    def manage(self, vid, op, data):
+    def manage(self, vid, op, data, *, resolved=None):
         r = self.r
         v = r.get("resource_version", vid)
-        ensure(v.status == "ready", "版本已停用")
+        if op in ("share", "delegate"):
+            ensure(type(data.get("revoke", False)) is bool, "撤销标记无效")
+        if op not in ("share", "delegate") or data.get("revoke") is not True:
+            ensure(v.status == "ready", "版本已停用")
         if op == "review":
             allow(self.admin)
             ensure(
@@ -233,7 +253,8 @@ class Platform:
         elif op == "delegate":
             allow(self.admin or self.visible(v))
             path = data["path"]
-            resolved = dict(walk(self.spec(v), self.repo.load))
+            if resolved is None:
+                resolved = dict(walk(self.spec(v), self.repo.load))
             ensure(path and path in resolved, "无效实例路径")
             target = r.get(
                 "resource_version", self.repo.version_id(*key(resolved[path]))
@@ -248,7 +269,10 @@ class Platform:
                     grant.revoked_by = self.user.id
                     grant.revoke_reason = "owner revoked"
             elif not grant:
-                allow(self.approved(target))
+                allow(
+                    self.approved(target) and target.status == "ready",
+                    "依赖未审核或已停用",
+                )
                 r.add(
                     "dependency_grant",
                     id=uid(),
@@ -313,6 +337,7 @@ class Platform:
                         grant_id=gid,
                     )
                 )
+        check_requirements(spec for _, spec in items.values())
         return items, paths, limit
 
 

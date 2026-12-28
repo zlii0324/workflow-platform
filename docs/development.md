@@ -39,11 +39,15 @@
 | POST | /api/users/{id}/password | 管理员提交 password，重置普通用户密码或修改本人密码 |
 | DELETE | /api/users/{id} | 管理员删除普通用户，释放账号和工号，保留资源归属和审计历史 |
 | GET | /api/metrics | CPU、内存和存储占用 |
-| GET, POST | /api/resources | 当前用户可见资源或提交 items，上传失败整批回滚 |
+| GET | /api/library | 共享库元数据、使用场景、输入输出、审核与风险状态 |
+| POST | /api/resources/preflight | 仅接收 uuid、version、kind 和 hash 清单，返回缺失、复用、冲突或无权分发 |
+| GET, POST | /api/resources | 当前用户可见资源。桌面提交完整 manifest 和缺失项 items，按闭包原子校验，失败回滚 |
+| GET | /api/resources/{id}/access | 返回本账号可以管理的共享对象及依赖路径 |
+| POST | /api/resources/{id}/recipients | 已审核资源所有者提交 query，精确匹配账号、姓名或工号 |
 | GET | /api/resources/{id} | 仅所有者与管理员可查看版本原始定义 |
 | POST | /api/resources/{id}/review | 管理员提交 approved 和 high_risk |
-| POST | /api/resources/{id}/share | 指定 user_id，revoke 为 true 时撤销，对该资源的已审核版本生效 |
-| POST | /api/resources/{id}/delegate | 依赖所有者对根版本下的指定 path 授权或撤销 |
+| POST | /api/resources/{id}/share | 指定 user_id 或由所有者批量提交 user_ids，revoke 为 true 时撤销，对该资源的已审核版本生效 |
+| POST | /api/resources/{id}/delegate | 依赖所有者对根版本下的指定 path 或 paths 授权或撤销 |
 | POST | /api/resources/{id}/disable | 停用版本，同时撤销涉及该版本的未使用下载凭证 |
 | POST | /api/resources/{id}/prepare | 受理并确认完整调用路径，生成签名清单和一次性票据 |
 | POST | /api/download | 提交 ticket，原用户限次领取 ZIP |

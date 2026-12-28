@@ -114,7 +114,21 @@ class Resources:
     def list(self) -> list[dict]:
         """Metadata only. The service filters these rows by request identity."""
         v = self.tables["t_resource_version"]
-        rows = self.session.execute(self._query().order_by(v.created_at.desc(), v.id))
+        category = self.tables["t_category"]
+        link, tag = self.tables["t_resource_tag"], self.tables["t_tag"]
+        tags = {}
+        for version_id, name in self.session.execute(
+            select(link.version_id, tag.name)
+            .join(tag, tag.id == link.tag_id)
+            .order_by(tag.name)
+        ):
+            tags.setdefault(version_id, []).append(name)
+        rows = self.session.execute(
+            self._query()
+            .join(category, category.id == v.category_id)
+            .add_columns(category.code)
+            .order_by(v.created_at.desc(), v.id)
+        )
         return [
             dict(
                 id=version.id,
@@ -124,12 +138,14 @@ class Resources:
                 kind=res.resource_type,
                 name=version.name,
                 description=version.description,
+                category=category_code,
+                tags=tags.get(version.id, []),
                 owner=getattr(res, self.owner_column),
                 status=version.status,
                 content_hash=version.content_hash,
                 created_at=version.created_at,
             )
-            for res, version in rows
+            for res, version, category_code in rows
         ]
 
     def load(self, uuid: str, version: str) -> dict:

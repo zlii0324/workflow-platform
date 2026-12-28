@@ -8,13 +8,15 @@ const {createWorkspace} = require('./workspace.cjs')
 const {readFileSync,existsSync} = require('node:fs')
 const {parseEnv} = require('node:util')
 const root = path.resolve(__dirname,'..')
-function authURL() {
-  if (process.env.WF_URL) return process.env.WF_URL
+function settings() {
   const envPath = path.join(root,'.env')
   const config = existsSync(envPath) ? parseEnv(readFileSync(envPath,'utf8')) : {}
-  return config.WF_URL || 'http://127.0.0.1:'+(process.env.WF_PORT || config.WF_PORT || '8001')
+  return {
+    url:process.env.WF_URL || config.WF_URL || 'http://127.0.0.1:'+(process.env.WF_PORT || config.WF_PORT || '8001'),
+    publicKey:process.env.WF_PUBLIC_KEY || config.WF_PUBLIC_KEY
+  }
 }
-const url = authURL()
+const {url,publicKey} = settings()
 const home = path.resolve(root,process.env.WF_CLIENT_HOME || path.join(app.getPath('home'),'.workflow-local'))
 let win, workspace
 
@@ -44,7 +46,7 @@ function send(req,dir) {
     delete env.WF_SECRET
     const child=execFile(process.env.WF_PYTHON || 'python3.13', ['-m','client.cli','ipc'], {
       cwd:root, windowsHide:true,
-      env,encoding:'utf8',maxBuffer:16*1024*1024
+      env,encoding:'utf8',maxBuffer:128*1024*1024
     }, (err,stdout,stderr)=>{
       if(!err)return
       resolve({ok:false,error:err.code==='ENOENT'?'找不到解释器，请用 WF_PYTHON 指定本项目的 Python 3.13 路径。':
@@ -59,6 +61,10 @@ function send(req,dir) {
           if(typeof msg?.ok==='boolean'){
             child.stdin.end()
             return resolve(msg)
+          }
+          if(req.interactive && msg?.event==='progress'){
+            if(!win.isDestroyed()) win.webContents.send('wf:progress',msg.data)
+            continue
           }
           if(!req.interactive || msg?.event!=='confirm' ||
              ![msg.uuid,msg.name,msg.version].every(v=>typeof v==='string' && v.trim())){
@@ -82,7 +88,7 @@ function send(req,dir) {
 }
 
 function createWindow() {
-  workspace = createWorkspace({url,home,send,confirmRun})
+  workspace = createWorkspace({url,publicKey,home,send,confirmRun})
   win = new BrowserWindow({width:1280,height:850,minWidth:940,minHeight:670,
     backgroundColor:'#f7f8fb',autoHideMenuBar:true,
     webPreferences:{contextIsolation:true,sandbox:true,nodeIntegration:false,webSecurity:true,preload:path.join(__dirname,'preload.cjs')}})

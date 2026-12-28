@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -47,7 +47,16 @@ class Remote:
             ),
             "远程站点必须使用 HTTPS",
         )
+        ensure(
+            not (parsed.username or parsed.password or parsed.query or parsed.fragment),
+            "无效的服务器地址",
+        )
         self.token, self.account, self.public_key = token, account, public_key
+        self.opener = (
+            build_opener(NoRedirect, ProxyHandler({}))
+            if parsed.hostname in {"127.0.0.1", "::1", "localhost"}
+            else build_opener(NoRedirect)
+        )
 
     def call(self, path, payload=None):
         req = Request(
@@ -59,17 +68,20 @@ class Remote:
             },
         )
         try:
-            with build_opener(NoRedirect).open(req, timeout=30) as resp:
+            with self.opener.open(req, timeout=30) as resp:
                 raw = resp.read(110 * 1024 * 1024 + 1)
                 ensure(len(raw) <= 110 * 1024 * 1024, "下载内容超过限制")
                 return raw if path == "download" else json.loads(raw)
         except HTTPError as exc:
-            raise ValueError(
-                "服务拒绝请求 "
-                + str(exc.code)
-                + " "
-                + exc.read(512).decode(errors="replace")
-            ) from exc
+            try:
+                reason = json.loads(exc.read(4096))["error"]
+                if self.token:
+                    reason = reason.replace(self.token, "[redacted]")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                reason = "请求失败，请检查服务地址和授权"
+            finally:
+                exc.close()
+            raise ValueError(f"服务拒绝请求 {exc.code} {reason[:300]}") from exc
 
     def login(self, login, password):
         info = self.call("login", {"login": login, "password": password})
@@ -91,24 +103,17 @@ class Remote:
         return profile.id
 
     def upload(self, app, uuid, version, selected):
-        items = app.action(dict(action="export", uuid=uuid, version=version))
-        ensure({key(x) for x in items} == set(selected), "请先逐项确认本次上传版本")
-        ids = self.call("resources", {"items": items})["ids"]
-        with app.db.session(True) as s:
-            profile = self.profile(app.db, s)
-            batch = uid()
-            repo = Resources(s, app.db.root, False)
-            for spec in items:
-                self.record(
-                    app.db,
-                    s,
-                    profile,
-                    repo.version_id(*key(spec)),
-                    batch,
-                    spec,
-                    "upload",
-                )
-        return ids
+        from client.exchange import upload
+
+        specs = app.action(dict(action="export", uuid=uuid, version=version))
+        allowed = set(selected)
+        ensure(allowed <= {key(obj) for obj in specs}, "选择了无关版本")
+        approved = [
+            dict(uuid=obj["uuid"], version=obj["version"], hash=digest(obj))
+            for obj in specs
+            if key(obj) in allowed
+        ]
+        return upload(self, app, uuid, version, approved)["ids"]
 
     def record(self, db, s, profile, vid, batch, spec, direction):
         s.add(
@@ -139,6 +144,10 @@ class Remote:
                 and len(z.infolist()) < 10000,
                 "压缩包超限",
             )
+            expected = {"manifest.json"}
+            ensure(
+                len(z.namelist()) == len(set(z.namelist())), "不允许重复的执行包路径"
+            )
             scope = checked(json.loads(z.read("manifest.json")), self.public_key)
             ensure(
                 scope["account"] == self.account and tuple(scope["root"]) == key(entry),
@@ -147,15 +156,29 @@ class Remote:
             specs = {}
             # Read only indexed files. Never extract paths supplied by an archive.
             for i, item in enumerate(scope["entries"]):
+                expected.add(f"{i}/spec.json")
                 spec = json.loads(z.read(f"{i}/spec.json"))
+                ensure(
+                    "code" not in spec and key(spec) not in specs, "重复的执行包内容"
+                )
                 if spec["kind"] == "step":
+                    expected.update((f"{i}/main.py", f"{i}/requirements.txt"))
                     spec["code"] = z.read(f"{i}/main.py").decode()
+                    requirements = "".join(
+                        d["name"] + "==" + d["version"] + "\n"
+                        for d in spec.get("dependencies", [])
+                    )
+                    ensure(
+                        z.read(f"{i}/requirements.txt") == requirements.encode(),
+                        "依赖声明不匹配",
+                    )
                 ensure(
                     key(item) == key(spec) and digest(spec) == item["hash"],
                     "执行包内容已变化",
                 )
                 validate(spec, lambda u, v: specs[u, v])
                 specs[key(spec)] = spec
+            ensure(set(z.namelist()) == expected, "执行包包含未声明的路径")
             ensure(
                 set(specs)
                 == {
@@ -229,7 +252,16 @@ class Remote:
                 else:
                     row.can_execute = 0
 
-    def run(self, app, entry, inputs, confirmed=False, offline=False, confirm=None):
+    def run(
+        self,
+        app,
+        entry,
+        inputs,
+        confirmed=False,
+        offline=False,
+        confirm=None,
+        on_event=None,
+    ):
         ensure(confirmed, "需审阅并确认")
         proof = None
         if not offline:
@@ -246,6 +278,7 @@ class Remote:
                 inputs=inputs,
                 confirmed=True,
                 remote=(self, proof),
+                _on_event=on_event,
             ),
             confirm=confirm,
         )
@@ -326,6 +359,7 @@ def authorize(app, s, repo, root, remote):
         ensure(
             state
             and state.remote_status == "ready"
+            and (key(spec) != key(root) or state.can_execute)
             and authorized.get(key(spec)) == digest(spec),
             "缺少授权或文件已变",
         )

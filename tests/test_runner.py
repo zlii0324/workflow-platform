@@ -201,6 +201,44 @@ class RunnerTests(unittest.TestCase):
         bot = graph(node(x, "x"), node(y, "y"), kind="assistant")
         self.assertEqual(self.runner.run(bot, {"x": 5}), {"x": 5})
 
+    def test_mixed_assistant_waits_for_both_and_skips_join_on_failure(self):
+        inc = step()
+        first = graph(node(inc, "step"), uid="first")
+        other = step('return {"x": inputs["x"] * 2}', uuid="twice")
+        second = graph(node(other, "step"), uid="second")
+        combine = step('return {"x": inputs["x"] + inputs["y"]}', uuid="sum")
+        combine["input_schema"]["properties"]["y"] = schema()["properties"]["x"]
+        combine["input_schema"]["required"].append("y")
+        tail = graph(node(combine, "sum"), uid="last")
+        tail["input_schema"] = combine["input_schema"]
+        tail["nodes"][0]["bindings"]["y"] = {"source": "input", "path": "/y"}
+        join = node(tail, "join", "left")
+        join["depends_on"].append("right")
+        join["bindings"]["y"] = {"source": "node", "node": "right", "path": "/x"}
+        bot = graph(node(first, "left"), node(second, "right"), join, kind="assistant")
+        self.register(inc, other, combine, first, second, tail)
+        events = []
+        self.runner.on_event = events.append
+        self.assertEqual(self.runner.run(bot, {"x": 4}), {"x": 13})
+        steps = [e["node_path"][0] for e in events if e["status"] == "step_success"]
+        self.assertEqual(steps[-1], "join")
+        self.assertCountEqual(steps[:2], ["left", "right"])
+        events.clear()
+        other["code"] = 'def execute(inputs, context):\n    raise ValueError("fail")'
+        with self.assertRaises(RunnerError):
+            self.runner.run(bot, {"x": 4})
+        self.assertFalse(any(e["node_path"][:1] == ["join"] for e in events))
+
+    def test_optional_mapping_does_not_create_null(self):
+        optional = dict(schema(), required=[])
+        leaf = step("return inputs", input_schema=optional, output_schema=optional)
+        self.register(leaf)
+        flow = graph(node(leaf, "process"))
+        flow.update(input_schema=optional, output_schema=optional)
+        self.assertEqual(self.runner.run(flow, {}), {})
+        leaf["input_schema"] = schema(default=5)
+        self.assertEqual(self.runner.run(flow, {}), {"x": 5})
+
     def test_desktop_is_serialized_and_prompts_are_not_bypassed(self):
         inc = step(capabilities=["desktop_control"])
         wf = graph(node(inc, "go"))

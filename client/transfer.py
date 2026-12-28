@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 from client.cli import Local
+from client.exchange import check, upload
 from client.sync import Remote
 from server.repository.resources import Resources
 from shared.protocol import ensure, key, walk
@@ -64,13 +65,19 @@ def main():
         return
     uuid, version = ref(args.ref)
     if args.op == "upload":
-        exports = app.action(dict(action="export", uuid=uuid, version=version))
-        print("将上传下列版本的定义及步骤代码，请逐项确认。")
-        for spec in exports:
-            show(spec)
-            ensure(yes("允许上传此版本？"), "已取消，本次没有上传")
-        ids = conn.upload(app, uuid, version, [key(obj) for obj in exports])
-        print("已上传，版本 ID", *ids)
+        rows = check(conn, app, uuid, version)
+        selected = []
+        print("已有相同版本将复用。请检查缺失项的源码、路径和固定参数。")
+        for row in rows:
+            show(row)
+            print("  ", row["status"])
+            ensure(row["status"] in ("missing", "reuse"), "冲突或无权引用的版本")
+            if row["status"] == "missing":
+                print(json.dumps(row["spec"], ensure_ascii=False, indent=2))
+                ensure(yes("允许上传此版本？"), "已取消，本次没有上传")
+                selected.append({k: row[k] for k in ("uuid", "version", "hash")})
+        result = upload(conn, app, uuid, version, selected)
+        print("已上传", result["uploaded"], "复用", result["reused"])
         return
     if args.op == "offline":
         entry = dict(uuid=uuid, version=version)

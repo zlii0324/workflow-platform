@@ -64,13 +64,12 @@ test('切换账号或同名重建后隔离数据，改登录名保留原工作�
   assert.notEqual(sent[0].dir,sent[3].dir)
 })
 
-test('失效会话、错误身份和断网均阻止本地操作，断网仍可退出',async()=>{
-  for(const change of [{status:401},{status:403},{user:bob},{offline:true}]) {
+test('失效会话和错误身份阻止本地操作',async()=>{
+  for(const change of [{status:401},{status:403},{user:bob}]) {
     const {request,sent,state}=setup()
     await request(login)
     Object.assign(state,change)
-    assert.equal((await request({action:'seed'})).code,change.offline?'UNAVAILABLE':'AUTH_REQUIRED')
-    if(change.offline) await request({action:'logout'})
+    assert.equal((await request({action:'seed'})).code,'AUTH_REQUIRED')
     assert.equal((await request({action:'session'})).data,null)
     assert.equal(sent.length,0)
   }
@@ -108,4 +107,34 @@ test('退出后丢弃上一账号未完成的本地读取结果',async()=>{
   reply.resolve({ok:true,data:['alice private']})
   assert.equal((await pending).code,'AUTH_REQUIRED')
   assert.deepEqual((await request({action:'session'})).data,bob)
+})
+
+test('登录后临时断网可用本地库，远端操作被拒绝，注销清除离线访问', async()=>{
+  const {state,request,sent}=setup()
+  await request(login)
+  state.offline=true
+  assert.equal((await request({action:'session'})).data.offline,true)
+  assert.equal((await request({action:'list'})).ok,true)
+  assert.equal((await request({action:'upload'})).ok,false)
+  await request({action:'run',uuid:'item',version:'1.0.0'})
+  assert.equal(sent[1].req.connection.offline,true)
+  await request({action:'logout'})
+  assert.equal((await request({action:'list'})).code,'AUTH_REQUIRED')
+})
+
+test('远端操作只使用主进程提供的身份与地址，不能附带任意脚本或本机路径',async()=>{
+  const {request,sent}=setup()
+  await request(login)
+  const selected=[{uuid:'item',version:'1.0.0',hash:'sha'}]
+  await request({action:'upload',uuid:'item',version:'1.0.0',selected,
+    connection:{url:'https://other',token:'fake'},spec:{code:'anything'},dir:'other'})
+  const payload=sent[0].req
+  assert.equal(payload.connection.url,'http://127.0.0.1:8012')
+  assert.equal(payload.connection.token,'private')
+  assert.equal(payload.connection.account,alice.uuid)
+  assert.deepEqual(payload.selected,selected)
+  assert.equal(payload.spec,undefined)
+  assert.equal(payload.dir,undefined)
+  await request({action:'draftPut',kind:'step',document:{name:'abc'}})
+  assert.equal(sent[1].req.connection,undefined)
 })

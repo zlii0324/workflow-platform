@@ -1,10 +1,10 @@
 export type Kind='step'|'workflow'|'assistant'
 export type Ref={uuid:string;version:string}
-export type Meta=Ref & {name:string;description:string;kind:Kind;status?:string;origin?:'local'|'generated'|'imported'}
+export type Meta=Ref & {name:string;description:string;kind:Kind;category?:string;tags?:string[];status?:string;origin?:'local'|'generated'|'imported'}
 export type Property={type:string;description:string;default?:unknown}
 export type Schema={type:'object';properties:Record<string,Property>;required?:string[]}
-type Binding={source:'input'|'node';node?:string;path:string}
-type NodeRef=Ref & {id:string;bindings:Record<string,Binding>;depends_on:string[]}
+export type Binding={source:'input'|'node'|'constant';node?:string;path?:string;value?:unknown}
+type NodeRef=Ref & {id:string;x?:number;y?:number;confirm_required?:boolean;bindings:Record<string,Binding>;depends_on:string[]}
 export type Spec=Meta & {scenarios:string[];input_schema:Schema;output_schema:Schema;
   code?:string;nodes?:NodeRef[];outputs?:Record<string,Binding>;timeout_seconds?:number;
   capabilities?:string[];confirm_required?:boolean;dependencies?:Array<{name:string;version:string}>}

@@ -38,7 +38,35 @@ class Local:
 
     def action(self, req, confirm=None):
         act = req["action"]
-        with self.db.session(write=act not in ("get", "list", "export")) as s:
+        if act in ("draftGet", "draftPut", "draftDelete"):
+            from client.drafts import draft
+
+            return draft(self, req)
+        if act in (
+            "preflight",
+            "upload",
+            "library",
+            "download",
+            "access",
+            "recipients",
+            "share",
+            "delegate",
+        ):
+            from client.exchange import dispatch
+
+            return dispatch(self, req)
+        if act == "run" and req.get("connection"):
+            with self.db.session() as s:
+                vid = Resources(s, self.db.root, False).version_id(*key(req))
+                origin = s.get(self.db.tables["t_local_origin"], vid)
+                imported = origin and origin.origin_kind == "imported"
+            if imported:
+                from client.exchange import dispatch
+
+                return dispatch(self, req, confirm)
+        with self.db.session(
+            write=act not in ("get", "list", "export", "inspect")
+        ) as s:
             repo = Resources(s, self.db.root, False)
             Origin = self.db.tables["t_local_origin"]
 
@@ -85,9 +113,9 @@ class Local:
                         s.add(
                             Origin(
                                 version_id=vid,
-                                origin_kind="generated"
-                                if req.get("generated")
-                                else "local",
+                                origin_kind=(
+                                    "generated" if req.get("generated") else "local"
+                                ),
                                 recorded_at=now(),
                             )
                         )
@@ -98,12 +126,31 @@ class Local:
                     if act == "seed"
                     else next(row for row in rows if row["id"] == vid)
                 )
-            if act == "get":
+            if act in ("get", "inspect"):
                 ensure(
                     visible(repo.version_id(req["uuid"], req["version"])),
                     "依赖仅能随授权的上层版本使用",
                 )
-                return repo.load(req["uuid"], req["version"])
+                spec = repo.load(*key(req))
+                if act == "get":
+                    return spec
+                items = {}
+                for _, obj in walk(spec, repo.load):
+                    origin = s.get(Origin, repo.version_id(*key(obj)))
+                    permissions = obj.get("permissions", obj.get("capabilities", []))
+                    if isinstance(permissions, dict):
+                        permissions = [k for k, v in permissions.items() if v is True]
+                    items[key(obj)] = dict(
+                        uuid=obj["uuid"],
+                        version=obj["version"],
+                        name=obj["name"],
+                        kind=obj["kind"],
+                        root=key(obj) == key(req),
+                        publisher=origin.publisher_uuid or self.owner,
+                        capabilities=permissions,
+                        dependencies=obj.get("dependencies", []),
+                    )
+                return {"items": list(items.values())}
             ensure(act in ("run", "export"), "无效操作")
             root = repo.load(req["uuid"], req["version"])
             if act == "run" and req.get("remote"):
@@ -153,8 +200,19 @@ class Local:
                 )
             return accepted
 
-        runner = Runner(self.db.home, lambda u, v: frozen[(u, v)], confirm=prompt)
+        runner = Runner(
+            self.db.home,
+            lambda u, v: frozen[(u, v)],
+            confirm=prompt,
+            on_event=req.get("_on_event") if callable(req.get("_on_event")) else None,
+        )
         return runner.run(root, req.get("inputs", {}))
+
+
+def ipc_progress(data):
+    event = {"event": "progress", "data": data}
+    sys.stdout.buffer.write((json.dumps(event, ensure_ascii=False) + "\n").encode())
+    sys.stdout.buffer.flush()
 
 
 def ipc_confirm(obj):
@@ -189,6 +247,8 @@ def main():
             )
         elif cmd == "ipc":
             req = json.loads(sys.stdin.buffer.readline())
+            if req.get("action") == "run":
+                req["_on_event"] = ipc_progress
         else:
             req = {"action": cmd}
         handler = (

@@ -1,7 +1,12 @@
 // Only the Electron main process holds the bearer token and chooses the local directory.
 const path = require('node:path')
 const {createHash} = require('node:crypto')
-const localActions = new Set(['list','get','seed','save','run'])
+const localActions = new Set(['list','get','seed','save','run','inspect','draftGet','draftPut','draftDelete'])
+const remoteFields = new Map([
+  ['preflight',['uuid','version']], ['upload',['uuid','version','selected']],
+  ['library',[]], ['download',['id']], ['access',['id']], ['recipients',['id','query']],
+  ['share',['id','user_ids','revoke']], ['delegate',['id','paths','revoke']]
+])
 const success = data => ({ok:true,data})
 const denied = () => ({ok:false,code:'AUTH_REQUIRED',error:'会话已失效，请重新登录。'})
 const busy = () => ({ok:false,code:'BUSY',error:'请等待当前操作完成。'})
@@ -17,7 +22,7 @@ function serverURL(value) {
   return url.href.replace(/\/+$/, '')
 }
 
-function createWorkspace({url,home,send,confirmRun,fetchImpl=fetch}) {
+function createWorkspace({url,publicKey,home,send,confirmRun,fetchImpl=fetch}) {
   let base
   try { base = serverURL(url) } catch { /* Report configuration errors on login. */ }
   let current = null, signingIn = false, running = false
@@ -42,12 +47,14 @@ function createWorkspace({url,home,send,confirmRun,fetchImpl=fetch}) {
       const res = await api('login',null,{login:login.trim(),password})
       if ([400,401,403].includes(res.status)) return {ok:false,error:'账号或密码错误，或账号已停用。'}
       if (!res.ok) return unavailable()
-      const {user,token} = await res.json()
+      const {user,token,public_key} = await res.json()
+      if (publicKey && publicKey!==public_key)
+        return {ok:false,error:'服务器签名公钥不匹配，请联系管理员确认 WF_PUBLIC_KEY。'}
       if (!user?.is_active || typeof token!=='string' || !token ||
           typeof user.uuid!=='string' || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(user.uuid))
         return unavailable()
       const site = createHash('sha256').update(base).digest('hex').slice(0,16)
-      current = {token,user,dir:path.join(home,'accounts',site,user.uuid)}
+      current = {token,user,publicKey:publicKey||public_key,expires:Date.now()+3600000,dir:path.join(home,'accounts',site,user.uuid)}
       return success(user)
     } catch { return unavailable() }
     finally { signingIn = false }
@@ -89,18 +96,35 @@ function createWorkspace({url,home,send,confirmRun,fetchImpl=fetch}) {
     if (action==='logout') return logout()
     const session = current
     if (!session) return action==='session' ? success(null) : denied()
-    if (action==='session') return verify(session)
-    if (!localActions.has(action)) return {ok:false,error:'拒绝请求'}
+    if (session.expires<=Date.now()) { current=null; return denied() }
+    const fields = remoteFields.get(action)
+    if (action==='session') {
+      const check=await verify(session)
+      if (current!==session) return denied()
+      return check.code==='UNAVAILABLE' ? success({...session.user,offline:true}) : check
+    }
+    if (!fields && !localActions.has(action)) return {ok:false,error:'拒绝请求'}
     const isRun = action==='run'
     if (isRun) running = true
     try {
       // Confirm before the final session check. A dialog can remain open past expiry.
       if (isRun && !await confirmRun(req)) return {ok:false,error:'已取消，未启动脚本。'}
-      const check = await verify(session)
-      if (!check.ok) return check
-      if (current!==session) return denied()
+      const draft = action.startsWith('draft')
+      const check = draft ? success(null) : await verify(session)
+      if (current!==session || session.expires<=Date.now()) return denied()
+      const offline = check.code==='UNAVAILABLE'
+      if (!check.ok && !offline) return check
+      if (fields && offline) return {ok:false,error:'服务连接中断，暂时无法访问共享库。'}
       const payload = {action}
-      if (isRun || action==='get') Object.assign(payload,{uuid:req.uuid,version:req.version})
+      if (fields || isRun) {
+        payload.connection = {url:base,token:session.token,account:session.user.uuid,public_key:session.publicKey,offline}
+        for(const field of fields||[]) payload[field]=req[field]
+      }
+      if (draft) {
+        Object.assign(payload,{kind:req.kind,base:req.base})
+        if(action==='draftPut') payload.document=req.document
+      }
+      if (isRun || action==='get' || action==='inspect') Object.assign(payload,{uuid:req.uuid,version:req.version})
       if (isRun) Object.assign(payload,{inputs:req.inputs,confirmed:true,interactive:true})
       if (action==='save') payload.spec = req.spec
       const result = await send(payload,session.dir)

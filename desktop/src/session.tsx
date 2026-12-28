@@ -1,12 +1,14 @@
 import {createContext,useContext,useEffect,useRef,useState,type FormEvent,type ReactNode} from 'react'
 import {ArrowRight,Eye,EyeOff,RefreshCw,Workflow} from 'lucide-react'
 
-type User={id:string;uuid:string;login:string;display_name:string;employee_no:string|null;admin:boolean;is_active:boolean}
+type User={offline?:boolean;id:string;uuid:string;login:string;display_name:string;employee_no:string|null;admin:boolean;is_active:boolean}
 type Reply<T>={ok:true;data:T}|{ok:false;error:string;code?:'AUTH_REQUIRED'|'UNAVAILABLE'|'BUSY'}
 declare global {
-  interface Window {workflow?:{request<T>(req:object):Promise<Reply<T>>}}
+  interface Window {workflow?:{onProgress?:(callback:(event:RunEvent)=>void)=>()=>void;request<T>(req:object):Promise<Reply<T>>}}
 }
-type Action='list'|'get'|'save'|'seed'|'run'
+export type RunEvent={name:string;node_path:string[];status:string;duration_ms?:number;error_code?:string;attempt?:number}
+type Action='list'|'get'|'save'|'seed'|'run'|'inspect'|'draftPut'|'draftGet'|'draftDelete'
+  |'preflight'|'upload'|'library'|'download'|'access'|'recipients'|'share'|'delegate'
 type Session={
   user:User
   call:<T>(action:Action,args?:object)=>Promise<T>

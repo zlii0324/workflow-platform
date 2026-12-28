@@ -84,16 +84,23 @@ def _pointer(data, path):
     return data
 
 
-def _map(bindings, inputs, completed):
+def _map(bindings, inputs, completed, target):
     mapped = {}
     for name, binding in bindings.items():
         source = binding["source"]
         if source == "constant":
             mapped[name] = binding["value"]
-        elif source == "input":
-            mapped[name] = _pointer(inputs, binding.get("path", ""))
-        elif source == "node":
-            mapped[name] = _pointer(completed[binding["node"]], binding.get("path", ""))
+        elif source in ("input", "node"):
+            data = inputs if source == "input" else completed[binding["node"]]
+            try:
+                mapped[name] = _pointer(data, binding.get("path", ""))
+            except RunnerError as error:
+                if error.code != "INPUT_VALIDATION_ERROR" or (
+                    name in target.get("required", [])
+                    and "default" not in target["properties"][name]
+                ):
+                    raise
+                # Leave absent optional inputs unset so _validate can apply defaults.
         elif source != "default":
             raise RunnerError("INVALID_ARGUMENT", "不支持的参数来源")
     return mapped
@@ -210,10 +217,11 @@ def _terminate(proc):
 class Runner:
     """One active execution per instance. Use a new instance for concurrent runs."""
 
-    def __init__(self, workspace: Path, resolve, confirm=None):
+    def __init__(self, workspace: Path, resolve, confirm=None, on_event=None):
         self.workspace = Path(workspace).resolve()
         self.resolve = resolve
         self.confirm = confirm
+        self.on_event = on_event
         self._cancel = threading.Event()
         self._open = threading.Event()
         self._busy = threading.Lock()
@@ -249,6 +257,8 @@ class Runner:
         with self._journal_lock:
             self._journal.write(_strict_json(event) + b"\n")
             self._journal.flush()
+            if self.on_event:
+                self.on_event({**event, "name": spec.get("name", spec["uuid"])})
 
     def _freeze(self, spec):
         if spec.get("status", "ready") not in ("ready", "deprecated"):
@@ -397,7 +407,12 @@ class Runner:
                         break
                     node = todo.pop(key)
                     child = self._specs[node["uuid"], node["version"]]
-                    bound = _map(node.get("bindings", {}), inputs, completed)
+                    bound = _map(
+                        node.get("bindings", {}),
+                        inputs,
+                        completed,
+                        child["input_schema"],
+                    )
                     args = (
                         child,
                         bound,
@@ -413,7 +428,7 @@ class Runner:
                     finished, _ = wait(running, return_when=FIRST_COMPLETED)
                     for future in finished:
                         completed[running.pop(future)] = future.result()
-        return _map(spec.get("outputs", {}), inputs, completed)
+        return _map(spec.get("outputs", {}), inputs, completed, spec["output_schema"])
 
     def _worker(self, spec, inputs, path, workflow, attempt):
         # The generated directory is never derived from node IDs or other user inputs.

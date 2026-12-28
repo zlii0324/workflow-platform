@@ -1,0 +1,143 @@
+import {useEffect,useRef,useState} from 'react'
+import {Save,SquareTerminal,X} from 'lucide-react'
+import {ref,kinds,nextPatch,pretty,parseObject,type Spec,type Kind,type Meta} from './model.ts'
+import {useSession} from './session.tsx'
+import {Canvas} from './Canvas.tsx'
+
+const template='def execute(inputs: dict, context: dict) -> dict:\n    text = inputs["text"].strip()\n    return {"text": text}'
+const schema=(description:string)=>({type:'object',properties:{text:{type:'string',description}},required:['text'],additionalProperties:false})
+const abilities={file_read:'读取文件',file_write:'写入文件',file_delete:'删除文件',network:'网络',clipboard:'剪贴板',desktop_control:'桌面控制',subprocess:'子进程',database:'数据库'}
+type Props={kind:Kind;base?:Spec;library:Meta[];done:(m:Meta)=>void;cancel:()=>void}
+type Settings={platforms?:string[];category?:string;tags?:string[];idempotent?:boolean;max_retries?:number;retry_interval_seconds?:number}
+function initial(base?:Spec & Settings){
+  return {uuid:base?.uuid??crypto.randomUUID(),name:base?.name??'',description:base?.description??'',scenes:base?.scenarios.join('\n')??'',
+    category:base?.category??'general',tags:base?.tags?.join('，')??'',changelog:'',
+    input:pretty(base?.input_schema??schema('输入文本')),output:pretty(base?.output_schema??schema('处理后的文本')),
+    code:base?.code??template,timeout:base?.timeout_seconds??60,confirm:base?!!base.confirm_required:true,
+    platforms:base?.platforms??['windows','macos'],abilities:base?.capabilities??[],
+    deps:base?.dependencies?.map(d=>d.name+'=='+d.version).join('\n')??'',
+    idempotent:base?.idempotent??false,retries:base?.max_retries??0,interval:base?.retry_interval_seconds??3}
+}
+type Draft=ReturnType<typeof initial> & {graph?:unknown}
+type Stored={document:Draft;updated_at:string}
+function slot({kind,base}:Props){return {kind,base:base?ref(base):undefined}}
+export function Editor(props:Props){
+  const {call}=useSession()
+  const [stored,setStored]=useState<Stored|null>(),[error,fail]=useState('')
+  useEffect(()=>{call<Stored|null>('draftGet',slot(props)).then(setStored).catch(e=>fail(String(e)))},[])
+  if(stored===undefined)return <main><p>{error||'正在读取草稿…'}</p><button onClick={props.cancel}>返回</button></main>
+  return <DocumentEditor key={stored?.updated_at??'new'} {...props} stored={stored} discard={()=>setStored(null)}/>
+}
+function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
+  const {kind,base,library,done,cancel,stored,discard}=props
+  const {call}=useSession()
+  const version=base?nextPatch(base,library):'1.0.0'
+  const [doc,update]=useState<Draft>(()=>stored?.document??initial(base))
+  const [error,fail]=useState(''),[busy,setBusy]=useState(false),[note,notify]=useState(stored?'已恢复本机草稿':'')
+  const canvas=useRef<{compile:()=>Promise<object>}>(null)
+  const latest=useRef(doc), queue=useRef(Promise.resolve()), timer=useRef<number|undefined>(undefined)
+  function persist(){
+    window.clearTimeout(timer.current)
+    const document=latest.current
+    const task=queue.current.catch(()=>{}).then(()=>call<void>('draftPut',{...slot(props),document}))
+    queue.current=task
+    task.then(()=>{if(document===latest.current)notify('草稿已保存到本机')},e=>notify('草稿保存失败 · '+String(e)))
+    return task
+  }
+  function change(patch:Partial<Draft>){
+    latest.current={...latest.current,...patch}
+    update(latest.current);notify('正在编辑')
+    window.clearTimeout(timer.current)
+    timer.current=window.setTimeout(persist,1200)
+  }
+  useEffect(()=>()=>window.clearTimeout(timer.current),[])
+  async function clear(){
+    if(!window.confirm('丢弃当前草稿？已保存版本会保留。'))return
+    setBusy(true);window.clearTimeout(timer.current)
+    try{
+      await queue.current.catch(()=>{})
+      await call('draftDelete',slot(props))
+      if(stored)discard()
+      else cancel()
+    }catch(e){fail(String(e));setBusy(false)}
+  }
+  async function exit(){
+    setBusy(true)
+    try{if(note)await persist();cancel()}
+    catch(e){fail(String(e));setBusy(false)}
+  }
+  async function save(){
+    setBusy(true);fail('')
+    try{
+      if(!doc.name.trim()||!doc.description.trim()||!doc.scenes.trim())throw Error('请填写名称、功能描述与使用场景。')
+      if(!doc.category.trim())throw Error('请填写分类。')
+      if(kind!=='step'&&!canvas.current)throw Error('画布尚未就绪。')
+      if(kind==='step'&&!doc.platforms.length)throw Error('至少选择一个支持系统。')
+      const content=kind==='step'?{
+        timeout_seconds:doc.timeout,confirm_required:doc.confirm,capabilities:doc.abilities,platforms:doc.platforms,
+        idempotent:doc.idempotent,max_retries:doc.idempotent?doc.retries:0,retry_interval_seconds:doc.interval,
+        dependencies:doc.deps.split(/\r?\n/).map(x=>x.trim()).filter(Boolean).map(d=>{
+          const parts=d.split('==')
+          if(parts.length!==2)throw Error('依赖请使用 包名==版本 格式。')
+          return {name:parts[0].trim(),version:parts[1].trim()}
+        }),code:doc.code,input_schema:parseObject(doc.input),output_schema:parseObject(doc.output)
+      }:await canvas.current!.compile()
+      const spec={...base,...content,uuid:doc.uuid,kind,version,name:doc.name.trim(),description:doc.description.trim(),
+        category:doc.category.trim(),tags:Array.from(new Set(doc.tags.split(/[,，]/).map(t=>t.trim()).filter(Boolean))),
+        changelog:doc.changelog.trim()||(base?'基于 '+base.version+' 修订':'初始版本'),
+        scenarios:doc.scenes.split('\n').map(x=>x.trim()).filter(Boolean)}
+      window.clearTimeout(timer.current)
+      await queue.current.catch(()=>{})
+      const saved=await call<Meta>('save',{spec})
+      try{await call('draftDelete',slot(props))}catch{window.alert('版本已保存，草稿清理失败。')}
+      done(saved)
+    }catch(e){fail(String(e));setBusy(false)}
+  }
+  function toggle(key:'abilities'|'platforms',item:string){
+    const list=doc[key]
+    change({[key]:list.includes(item)?list.filter(x=>x!==item):[...list,item]})
+  }
+  return <section className={'editor studio '+(kind==='step'?'script-editor':'graph-editor')}>
+    <header><h2>{base?'修订':'新建'}{kinds[kind]}</h2><code>v{version}</code>
+      <small className="grow" role="status">{note}</small>
+      {note&&<button disabled={busy} onClick={clear}>丢弃草稿</button>}
+      <button disabled={busy} onClick={exit}><X/>返回</button>
+      <button className="primary" disabled={busy} onClick={save}><Save/>{busy?'处理中…':'保存版本'}</button>
+    </header>
+    {error&&<div className="error" role="alert">{error}</div>}
+    <div inert={busy}>
+      <div className="meta-fields">
+        <label>名称<input autoFocus value={doc.name} placeholder={kinds[kind]+'名称'} onChange={e=>change({name:e.target.value})}/></label>
+        <label>功能描述<input value={doc.description} placeholder="说明用途和处理结果" onChange={e=>change({description:e.target.value})}/></label>
+        <label>使用场景<textarea rows={1} value={doc.scenes} placeholder="每行一个场景" onChange={e=>change({scenes:e.target.value})}/></label>
+      </div>
+      <details className="settings">
+        <summary>分类、标签与版本说明{kind==='step'?' · 运行设置与依赖':''}</summary>
+        <div className="meta-fields">
+          <label>分类<input value={doc.category} onChange={e=>change({category:e.target.value})}/></label>
+          <label>标签<input value={doc.tags} placeholder="逗号分隔" onChange={e=>change({tags:e.target.value})}/></label>
+          <label>变更说明<input value={doc.changelog} onChange={e=>change({changelog:e.target.value})}/></label>
+        </div>
+        {kind==='step'&&<>
+          <div className="options">{['windows','macos'].map(os=><label key={os}><input type="checkbox" checked={doc.platforms.includes(os)} onChange={()=>toggle('platforms',os)}/>{os==='windows'?'Windows':'macOS'}</label>)}
+          <label><input type="checkbox" checked={doc.confirm} onChange={e=>change({confirm:e.target.checked})}/>每次执行前确认</label>
+          <label><input type="checkbox" checked={doc.idempotent} onChange={e=>change({idempotent:e.target.checked})}/>可安全重复执行</label></div>
+          <div className="meta-fields">
+            <label>超时（秒）<input type="number" min={1} max={3600} value={doc.timeout} onChange={e=>change({timeout:Number(e.target.value)})}/></label>
+            <label>连接被拒绝时重试次数<input type="number" disabled={!doc.idempotent} min={0} value={doc.idempotent?doc.retries:0} onChange={e=>change({retries:Number(e.target.value)})}/></label>
+            <label>重试间隔（秒）<input type="number" min={0} disabled={!doc.idempotent} value={doc.interval} onChange={e=>change({interval:Number(e.target.value)})}/></label>
+          </div>
+          <div className="options">能力声明{Object.entries(abilities).map(([id,name])=><label key={id}><input type="checkbox" checked={doc.abilities.includes(id)} onChange={()=>toggle('abilities',id)}/>{name}</label>)}</div>
+          <label>依赖包（每行一个，需已安装）<textarea rows={2} placeholder="包名==版本" value={doc.deps} onChange={e=>change({deps:e.target.value})}/></label>
+        </>}
+      </details>
+      {kind==='step'?<>
+        <div className="sheet"><h3><SquareTerminal/>Python 脚本</h3><textarea className="code dark" spellCheck={false} aria-label="代码" value={doc.code} onChange={e=>change({code:e.target.value})}/></div>
+        <div className="columns">
+          <label className="sheet">输入 JSON Schema<textarea className="code" spellCheck={false} value={doc.input} onChange={e=>change({input:e.target.value})}/></label>
+          <label className="sheet">输出 JSON Schema<textarea className="code" spellCheck={false} value={doc.output} onChange={e=>change({output:e.target.value})}/></label>
+        </div>
+      </>:<Canvas ref={canvas} kind={kind} library={library} base={base} initialDraft={stored?.document.graph} onDraft={(graph:unknown)=>change({graph})}/>}
+    </div>
+  </section>
+}

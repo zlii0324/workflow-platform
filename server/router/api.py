@@ -7,6 +7,7 @@ from flask import Blueprint, Response, current_app, g, jsonify, request
 from server.database.models import uid
 from server.repository.unit import Unit
 from server.service.distribution import permit, prepare, redeem
+from server.service import exchange
 from server.service.platform import (
     Platform,
     allow,
@@ -76,6 +77,7 @@ def login():
         return dict(
             token=current_app.tokens.dumps([u.id, u.updated_at, uid()]),
             user=public(r, u),
+            public_key=current_app.signing_key.public_key().public_bytes_raw().hex(),
         )
 
 
@@ -135,7 +137,31 @@ def metrics(p):
 def resources(p):
     if request.method == "GET":
         return dict(items=p.rows())
-    return {"ids": p.upload(data()["items"])}, 201
+    body = data()
+    if "manifest" in body:
+        return exchange.publish(p, body["manifest"], body["items"]), 201
+    return {"ids": p.upload(body["items"])}, 201
+
+
+@api.post("/api/resources/preflight")
+@auth
+def preflight(p):
+    body = data()
+    if set(body) != {"items"}:
+        raise ValueError("请仅提交预检清单")
+    return {"items": exchange.preflight(p, body["items"])}
+
+
+@api.get("/api/library")
+@auth
+def library(p):
+    return {"items": exchange.library(p)}
+
+
+@api.get("/api/resources/<vid>/access")
+@auth
+def access(p, vid):
+    return exchange.access(p, vid)
 
 
 @api.get("/api/resources/<vid>")
@@ -161,7 +187,12 @@ def manage(p, vid, op):
         )
     if op == "permit":
         return permit(p, vid, app.signing_key)
-    p.manage(vid, op, data())
+    body = data()
+    if op == "recipients":
+        return {"items": exchange.recipients(p, vid, body["query"])}
+    if (op == "share" and "user_ids" in body) or (op == "delegate" and "paths" in body):
+        return exchange.change_access(p, vid, op, body)
+    p.manage(vid, op, body)
     return {"ok": True}
 
 

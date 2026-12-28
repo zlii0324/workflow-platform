@@ -1,0 +1,88 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {compileGraph} from '../src/graph.ts'
+
+const ref={uuid:'step-id',version:'1.0.2'}
+const field=(type,extra={})=>({type,description:'说明',...extra})
+const text=field('string'),integer=field('integer'),number=field('number')
+const schema=(properties,required=Object.keys(properties))=>({type:'object',properties,required,additionalProperties:false})
+const part=(inputs={text},outputs={text},kind='step')=>({...ref,kind,input_schema:schema(inputs),output_schema:schema(outputs)})
+const flow=(inputs,outputs)=>part(inputs,outputs,'workflow')
+const card=(id,depends_on=[],bindings={})=>({...ref,id,x:120,y:80,depends_on,bindings})
+const node=(node,path)=>({source:'node',node,path})
+const input=path=>({source:'input',path})
+const constant=value=>({source:'constant',value})
+
+test('乱序拖入的节点按拓扑排序，保留版本、确认标记、坐标和字段绑定',()=>{
+  const a=card('n1'),b={...card('n2',['n1']),x:456,confirm_required:true}
+  const graph=compileGraph('workflow',[b,a],[part({amount:number,note:text},{result:text}),part({text},{amount:integer})])
+  assert.deepEqual(graph.nodes.map(n=>n.id),['n1','n2'])
+  assert.deepEqual(graph.nodes[1],{...b,bindings:{amount:node('n1','/amount'),note:input('/note')}})
+  assert.deepEqual(graph.input_schema.required,['text','note'])
+  assert.deepEqual(graph.outputs,{result:node('n2','/result')})
+  assert.deepEqual(b.bindings,{})
+})
+
+test('流程优先选择最近兼容输出，允许引用更早的上游',()=>{
+  const cards=[card('a'),card('b',['a']),card('c',['b'])]
+  const graph=compileGraph('workflow',cards,[part({},{x:text,y:integer}),part({},{x:text,y:text}),part({x:text,y:number})])
+  assert.deepEqual(graph.nodes[2].bindings,{x:node('b','/x'),y:node('a','/y')})
+  assert.equal(graph.input_schema.description,'无需输入')
+})
+
+test('汇合助手可显式映射不同前驱和常量，并禁止引用未连接的分支',()=>{
+  const join=card('n3',['n1','n2'],{a:node('n1','/result'),b:node('n2','/result'),debug:constant(false)})
+  const parts=[flow({text},{result:text}),flow({text},{result:text}),flow({a:text,b:text,debug:field('boolean')},{done:text})]
+  const cards=[card('n1'),card('n2'),join]
+  const graph=compileGraph('assistant',cards,parts)
+  assert.deepEqual(graph.input_schema.required,['text'])
+  assert.deepEqual(graph.nodes[2].bindings,join.bindings)
+  assert.deepEqual(graph.outputs,{done:node('n3','/done')})
+  join.depends_on=['n1']
+  assert.throws(()=>compileGraph('assistant',cards,parts),/前驱/)
+})
+
+test('并行分支区分同名不兼容输入和输出，避免已有字段名冲突',()=>{
+  const graph=compileGraph('assistant',[card('n1'),card('n2')],[
+    flow({text,n2_text:text},{result:text,n1_result:text}),flow({text:integer},{result:number})])
+  assert.deepEqual(graph.nodes[1].bindings.text,input('/n2_text_2'))
+  assert.equal(graph.input_schema.properties.n2_text_2.type,'integer')
+  assert.deepEqual(graph.outputs,{n1_result_2:node('n1','/result'),n1_result:node('n1','/n1_result'),n2_result:node('n2','/result')})
+  assert.equal(graph.output_schema.properties.n2_result.type,'number')
+})
+
+test('手动输入别名优先，保留枚举、默认值和可选状态',()=>{
+  const mode=field('string',{default:'test',enum:['test','prod']})
+  const b={...part(),input_schema:schema({mode},[])}
+  const graph=compileGraph('workflow',[card('a'),card('b',['a'],{mode:input('/text')})],[part(),b])
+  assert.deepEqual(graph.nodes[0].bindings.text,input('/a_text'))
+  assert.deepEqual(graph.input_schema.properties.text,mode)
+  assert.deepEqual(graph.input_schema.required,['a_text'])
+  assert.throws(()=>compileGraph('workflow',[card('a',[],{text:input('/a/b')})],[part()]),/输入路径/)
+})
+
+test('检查复杂类型、手动路径、常量和敏感字段',()=>{
+  const source=part({},{row:field('object',{properties:{score:number},required:['score']})})
+  const run=(binding,goal)=>compileGraph('workflow',[card('a'),card('b',['a'],{value:binding})],[source,part({value:goal})])
+  assert.deepEqual(run(node('a','/row/score'),number).nodes[1].bindings.value,node('a','/row/score'))
+  assert.throws(()=>run(node('a','/row/score'),integer),/类型/)
+  assert.throws(()=>run(node('a','/row/missing'),text),/不存在/)
+  assert.throws(()=>run(node('a','/row'),field('object',{properties:{score:integer},required:['score']})),/类型/)
+  assert.throws(()=>run(constant('abc'),field('string',{'x-sensitive':true})),/敏感/)
+  assert.throws(()=>run(constant(1.5),integer),/固定值/)
+  assert.throws(()=>run(constant(['a',3]),field('array',{items:text})),/固定值/)
+  assert.throws(()=>run(constant('x'),field('string',{'x-sources':['node']})),/来源/)
+})
+
+test('拒绝循环、断开、重复、悬空、版本错配和流程分叉',()=>{
+  const check=(cards,pattern)=>assert.throws(()=>compileGraph('workflow',cards,cards.map(()=>part())),pattern)
+  check([],/至少/)
+  check([card('a',['b']),card('b',['a'])],/环路/)
+  check([card('a'),card('b')],/单链/)
+  check([card('a'),card('a')],/重复/)
+  check([card('a'),card('b',['a','a'])],/重复/)
+  check([card('a',['b'])],/不存在/)
+  check([card('a'),card('b',['a']),card('c',['a'])],/单链/)
+  check([{...card('a'),version:'2.0.0'}],/版本/)
+  assert.throws(()=>compileGraph('workflow',[card('a')],[flow()]),/层级/)
+})
