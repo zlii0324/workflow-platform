@@ -90,8 +90,6 @@ class EmbeddedVenvTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         archive = root / "client/packages/downloads/python.zip"
         if not archive.is_file():
-            archive = root.parent / "packages/downloads/python.zip"
-        if not archive.is_file():
             self.skipTest("需要内网包中的嵌入式 Python 压缩包")
         with archive.open("rb") as stream:
             self.assertEqual(

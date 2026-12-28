@@ -1,4 +1,4 @@
-const {app, BrowserWindow, ipcMain, dialog, session, shell} = require('electron')
+const {app, BrowserWindow, ipcMain, dialog, session, shell, safeStorage} = require('electron')
 const path = require('node:path')
 const {pathToFileURL} = require('node:url')
 const {execFile,spawn} = require('node:child_process')
@@ -52,6 +52,15 @@ let win,workspace,runPipe,server,setup
 function connect(url,publicKey) {
   workspace=createWorkspace({url,publicKey,home,send,confirmRun,chooseFile,
     llmEnv:Object.fromEntries(llmKeys.map(key=>[key,config[key]])),
+    safeStorage,
+    async confirmHost(host){
+      const answer=await dialog.showMessageBox(win,{
+        type:'question',title:'确认模型服务',message:'允许连接 '+host+'？',
+        detail:'测试和生成请求会将 API Key（若已填写）发送给该主机。请确认这是你信任的模型服务。',
+        buttons:['取消','允许连接'],defaultId:0,cancelId:0,noLink:true
+      })
+      return answer.response===1
+    },
     openAdmin:url=>shell.openExternal(url),
     revealConfig:()=>shell.showItemInFolder(envPath),
     control(command){

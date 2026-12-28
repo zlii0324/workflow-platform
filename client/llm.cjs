@@ -11,7 +11,7 @@ const fields=['name','description','scenarios','category','tags']
 const stepFields=['code','input_schema','output_schema','dependencies','capabilities','timeout_seconds','platforms']
 function config(env){
   const base=env.WF_LLM_BASE_URL?.trim()
-  requireThat(base,'尚未配置模型。请在桌面端环境中设置 WF_LLM_BASE_URL、WF_LLM_MODEL 和服务所需的 WF_LLM_API_KEY，重启后使用。')
+  requireThat(base,'尚未配置模型。请打开「AI 设置」填写 API 地址、模型和所需的 API Key。')
   let url
   try{url=new URL(base)}catch{throw Error('WF_LLM_BASE_URL 地址无效。')}
   const local=['127.0.0.1','localhost','[::1]'].includes(url.hostname)
@@ -95,7 +95,7 @@ async function prepare(req,read,env,loadPrompts){
     {role:'user',content:JSON.stringify({instructions:turns,candidates})}
   ]}
   requireThat(Buffer.byteLength(JSON.stringify(body))<=100000,'候选参数过多，请缩小范围。')
-  const digest=createHash('sha256').update(JSON.stringify({settings,body,refs:catalog.map(v=>[v.uuid,v.version])})).digest('hex')
+  const digest=createHash('sha256').update(JSON.stringify({settings,body,revision:env.llmRevision,refs:catalog.map(v=>[v.uuid,v.version])})).digest('hex')
   return {settings,body,catalog,digest}
 }
 async function chat(endpoint,body,key,probe=false){
@@ -223,4 +223,4 @@ async function compose(req,read,isCurrent,env=process.env,loadPrompts){
   return {value}
 }
 
-module.exports={compose}
+module.exports={compose,config}

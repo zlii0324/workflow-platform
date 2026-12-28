@@ -37,6 +37,7 @@ class PackagingTests(unittest.TestCase):
                     config = json.loads((app / "package.json").read_bytes())
                     self.assertIs(config["workflowStandalone"], standalone)
                     self.assertTrue((app / config["main"]).is_file())
+                    self.assertTrue((app / "ai-settings.cjs").is_file())
                     backend = resources / "backend"
                     for file in (
                         "client/engine/cli.py",

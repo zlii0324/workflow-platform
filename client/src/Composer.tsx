@@ -3,6 +3,7 @@ import {ArrowRight,CheckCircle2,Send,Sparkles,X} from 'lucide-react'
 import {compileGraph,type Card} from './graph.ts'
 import {key,kinds,parseObject,pretty,type Kind,type Spec} from './model.ts'
 import {useSession} from './session.tsx'
+import {AiSettingsButton} from './AiSettings.tsx'
 import './composer.css'
 
 type Settings={endpoint:string;model:string;testMessage:string}
@@ -43,9 +44,15 @@ function ComposerDialog({kind,onApply,close}:Props & {close:()=>void}){
   const instructions=[...turns,prompt.trim()]
   useEffect(()=>{
     dialog.current?.showModal()
-    call<{settings:Settings}>('llmPreview',{kind,turns:[]}).then(v=>configure(v.settings))
-      .catch(e=>fail(errorText(e))).finally(()=>wait(''))
+    void loadSettings()
   },[])
+  async function loadSettings(){
+    wait('读取模型配置…');fail('');configure(undefined);report(undefined)
+    review(undefined);remember(undefined);agree(false);check(false);setHistory([])
+    try{configure((await call<{settings:Settings}>('llmPreview',{kind,turns:[]})).settings)}
+    catch(e){fail(errorText(e))}
+    finally{wait('')}
+  }
   async function testConnection(){
     if(busy||!settings)return
     wait('正在测试连接…');report(undefined)
@@ -118,7 +125,9 @@ function ComposerDialog({kind,onApply,close}:Props & {close:()=>void}){
   }
   return <dialog className="composer-dialog" ref={dialog} aria-label={'AI 辅助创建'+kinds[kind]}
     onCancel={e=>{e.preventDefault();if(!busy)close()}}>
-    <header><h2 className="grow"><Sparkles/>AI 辅助创建{kinds[kind]}</h2><button disabled={!!busy} type="button" aria-label="关闭" onClick={close}><X/></button></header>
+    <header><h2 className="grow"><Sparkles/>AI 辅助创建{kinds[kind]}</h2>
+      <AiSettingsButton disabled={!!busy} onChanged={loadSettings} hasDraft={!!preview||!!history.length}/>
+      <button disabled={!!busy} type="button" aria-label="关闭" onClick={close}><X/></button></header>
     {settings&&<p className="composer-target">{settings.model} · {settings.endpoint}</p>}
     <fieldset className="composer-fields" disabled={!!busy}>
       {settings&&<div className="composer-probe">

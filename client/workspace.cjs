@@ -1,6 +1,8 @@
 // Only the Electron main process holds the bearer token and chooses the local directory.
 const path = require('node:path')
 const {createHash} = require('node:crypto')
+const {createAiSettings} = require('./ai-settings.cjs')
+const settingsActions=new Set(['llmSettings','llmSettingsSave','llmSettingsReset','llmSettingsTest'])
 const localActions = new Set(['history','list','get','seed','save','run','inspect','draftGet','draftPut','draftDelete'])
 const remoteFields = new Map([
   ['preflight',['uuid','version']], ['upload',['uuid','version','selected']],
@@ -22,7 +24,7 @@ function serverURL(value) {
   return url.href.replace(/\/+$/, '')
 }
 
-function createWorkspace({url,publicKey,home,send,confirmRun,control,llmEnv,openAdmin,revealConfig,chooseFile,fetchImpl=fetch}) {
+function createWorkspace({url,publicKey,home,send,confirmRun,control,llmEnv,safeStorage,confirmHost,openAdmin,revealConfig,chooseFile,fetchImpl=fetch}) {
   let base
   try { base = serverURL(url) } catch { /* Report configuration errors on login. */ }
   let current = null, signingIn = false, running = false
@@ -55,6 +57,7 @@ function createWorkspace({url,publicKey,home,send,confirmRun,control,llmEnv,open
         return unavailable()
       const site = createHash('sha256').update(base).digest('hex').slice(0,16)
       current = {token,user,publicKey:publicKey||public_key,expires:Date.now()+3600000,dir:path.join(home,'accounts',site,user.uuid)}
+      current.ai=createAiSettings({dir:current.dir,defaults:llmEnv,safeStorage,confirmHost})
       return success(user)
     } catch { return unavailable() }
     finally { signingIn = false }
@@ -106,7 +109,7 @@ function createWorkspace({url,publicKey,home,send,confirmRun,control,llmEnv,open
       if (current!==session) return denied()
       return check.code==='UNAVAILABLE' ? success({...session.user,offline:true}) : check
     }
-    const llm = ['llmPreview','llmGenerate','llmValidate','llmTest'].includes(action)
+    const llm = settingsActions.has(action)||['llmPreview','llmGenerate','llmValidate','llmTest'].includes(action)
     if (!llm && action!=='chooseFile' && action!=='config' && action!=='admin' && !fields && !localActions.has(action)) return {ok:false,error:'拒绝请求'}
     const isRun = action==='run'
     if (isRun) running = true
@@ -142,11 +145,16 @@ function createWorkspace({url,publicKey,home,send,confirmRun,control,llmEnv,open
       }
       if(llm){
         try{
+          const isCurrent=()=>current===session&&session.expires>Date.now()
+          if(settingsActions.has(action)){
+            const result=await session.ai.handle(req,isCurrent)
+            return isCurrent()?success(result):denied()
+          }
           const data=await require('./llm.cjs').compose(req,async payload=>{
             const r=await send(payload,session.dir)
             if(!r.ok)throw Error(r.error)
             return r.data
-          },()=>current===session&&session.expires>Date.now(),llmEnv,async()=>{
+          },isCurrent,session.ai.environment(),async()=>{
             if(offline)return []
             const r=await api('prompts',session.token)
             if(!r.ok)throw Error('无法读取管理员提示词。')

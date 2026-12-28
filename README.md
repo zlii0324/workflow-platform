@@ -57,6 +57,8 @@ Set-Location workflow-platform
 
 仅运行已核查的脚本及依赖。Python 子进程具有当前系统用户的权限，取消任务无法撤销文件写入或外部操作。
 
+登录后可在左侧「[AI 设置](docs/llm.md#个人-ai-设置)」填写 API 地址、密钥、模型和协议。测试连接后保存即可使用，个人设置只对当前设备、服务器和账号生效。
+
 ## 更多文档
 
 - [客户端操作与 Excel 文件](client/README.md#文件输入与导出) · [业务依赖、内网 pip 与离线 Wheel](docs/dependencies.md) · [模型配置和提示词](docs/llm.md)
@@ -64,4 +66,3 @@ Set-Location workflow-platform
 - 数据库结构与字段说明 · [客户端 29 表](docs/database/client.html) · [服务端 43 表](docs/database/server.html)
 - 只读样例空库 · [客户端](docs/database/client.db) · [服务端](docs/database/server.db)
 - 建库与升级 SQL · [客户端](client/migration/) · [服务端](server/migration/)
-- 初版界面存档 · [客户端](docs/desktop.png) · [管理端](docs/admin.png)

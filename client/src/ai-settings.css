@@ -1,0 +1,18 @@
+dialog.ai-settings{width:min(560px,94vw);min-width:0;max-height:calc(100vh - 36px);overflow:auto;padding:20px 24px 0}
+.ai-settings header{margin-bottom:5px}
+.ai-settings header span{background:#edf0fc;color:var(--accent);font-size:12px;border-radius:5px;padding:4px 8px}
+.ai-settings p{font-size:12px;line-height:1.65}
+.ai-settings fieldset{min-width:0;margin:16px 0;padding:0;border:none}
+.ai-settings fieldset p{margin-top:6px}
+.ai-settings input,.ai-settings select{margin-top:6px;font-weight:400}
+.ai-settings input:disabled{background:#f5f7fb}
+.ai-settings .ai-model{display:grid;grid-template-columns:minmax(0,1fr) 36%;gap:14px;margin:14px 0}
+.ai-model select{height:36px}
+.ai-settings .ai-clear{display:flex;gap:7px;align-items:center;margin-top:10px;font-weight:400;color:#526078}
+.ai-clear input{margin:0;width:15px;height:15px;accent-color:var(--accent)}
+.ai-settings .ai-warning{color:#a43420}
+.ai-probe{padding:9px 12px;border-radius:8px;background:#f4f6fa}
+.ai-settings .error,.ai-settings .ai-success{margin:12px 0 0}
+.ai-success{display:flex;align-items:center;gap:6px;color:#14705a;font-size:13px}
+.ai-success svg{width:16px;height:16px}
+.ai-settings footer{position:sticky;bottom:0;background:white;padding:15px 0 20px;margin:0;flex-wrap:wrap}

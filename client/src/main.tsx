@@ -4,6 +4,7 @@ import {createRoot} from 'react-dom/client'
 import {Play,Plus,Search,RefreshCw,Database,Code2,Braces,Workflow,Layers3,CircleAlert,Library,ArrowRight,PackagePlus,Pencil,LogOut,CircleUserRound,Cloud,CloudOff,Settings2} from 'lucide-react'
 import {kinds,key,ref,pretty,isLocal,type Kind,type Spec,type Meta,type Ref,type Schema} from './model.ts'
 import {Editor} from './Editor.tsx'
+import {AiSettingsButton} from './AiSettings.tsx'
 import {Run} from './Run.tsx'
 import {DemoPicker,DemoGuide} from './Demos.tsx'
 import {GraphPreview} from './Canvas.tsx'
@@ -97,6 +98,7 @@ function Workspace(){
       <button disabled={running||leaving} className={shared!==undefined?'active':''} onClick={()=>navigate(()=>goShared(''))}><Cloud/>共享库</button>
       {user.admin&&<button disabled={running||leaving||user.offline} onClick={()=>call('admin').catch(e=>window.alert(String(e)))}><Database/>管理后台</button>}
       <div className="grow"/>
+      <AiSettingsButton disabled={running||leaving}/>
       {user.admin&&<button title="在文件夹中显示配置文件，修改后重启生效" disabled={running||leaving||user.offline}
         onClick={()=>call('config').catch(e=>window.alert(String(e)))}><Settings2/>本机配置</button>}
       <div className="local">{user.offline?<><CloudOff/>离线 · 本机工作区</>:shared!==undefined?<><Cloud/>已连接服务器</>:<><Database/>本机保存 · 手动上传</>}</div>

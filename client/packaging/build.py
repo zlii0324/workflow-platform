@@ -103,7 +103,14 @@ def common(resources, site, target, cache, ui=CLIENT, *, standalone=False):
     (resources / "default_app.asar").unlink(missing_ok=True)
     shutil.copytree(ui / "dist", app / "dist", ignore=EXCLUDE)
     shutil.copy2(CLIENT / "settings.example.env", app)
-    for name in ("main.cjs", "llm.cjs", "prompts.cjs", "preload.cjs", "workspace.cjs"):
+    for name in (
+        "main.cjs",
+        "ai-settings.cjs",
+        "llm.cjs",
+        "prompts.cjs",
+        "preload.cjs",
+        "workspace.cjs",
+    ):
         shutil.copy2(CLIENT / name, app)
     (app / "package.json").write_text(
         json.dumps(
