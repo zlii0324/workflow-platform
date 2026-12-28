@@ -81,3 +81,24 @@ dialog .code{min-height:110px;margin-bottom:14px}
 @media(max-width:1080px){nav{width:153px}.brand{font-size:14px}aside{width:244px}main,.editor{padding:23px 17px}.sheet{padding:16px}.node{padding:9px;gap:7px}header{flex-wrap:wrap}}
 
 .detail{flex-wrap:wrap}.fields textarea{resize:vertical}
+
+/* Account access */
+.signin{min-height:100vh;display:grid;place-items:center;padding:32px;background:radial-gradient(#4856c116 1px,transparent 1px) 0 0/22px 22px,#f5f7fb}
+.signin-panel{width:min(400px,100%);padding:36px 38px;color:#18243b;background:white;border:1px solid #dfe5ef;border-radius:17px;box-shadow:0 16px 48px #18243b0d}
+.signin-panel .brand{color:inherit;padding:0;margin-bottom:28px}
+.signin-panel .brand b{color:#fff;background:var(--accent)}
+.signin-panel p,.session-check p{margin-top:8px}
+.signin-panel label{margin-top:20px}
+.signin-panel input,.signin-panel .primary{height:42px;font-size:14px;padding:10px 12px}
+.password-input{position:relative}
+.password-input input{padding-right:44px}
+.password-input button{position:absolute;right:4px;top:4px;color:#637087;border:none;min-height:34px;padding:9px}
+.signin-panel .error{margin:18px 0 0}
+.signin-panel .primary{margin-top:24px;width:100%}
+.session-check::backdrop{background:#f5f7fb}
+.account{display:flex;align-items:center;gap:8px;margin-top:8px;padding-left:8px}
+.account strong,.account small{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.account strong{font-size:13px;color:#fff;margin-bottom:3px}
+.account small{font-size:11px;color:#abbad1}
+.account button{padding:9px}
+@media(max-width:1080px){.account>svg{display:none}}

@@ -2,11 +2,21 @@ from functools import wraps
 from pathlib import Path
 
 import psutil
-from flask import Blueprint, Response, current_app, jsonify, request
+from flask import Blueprint, Response, current_app, g, jsonify, request
 
+from server.database.models import uid
 from server.repository.unit import Unit
 from server.service.distribution import permit, prepare, redeem
-from server.service.platform import Platform, allow, authenticate, create_user, public
+from server.service.platform import (
+    Platform,
+    allow,
+    authenticate,
+    create_user,
+    delete_user,
+    edit_user,
+    public,
+    reset_password,
+)
 
 api = Blueprint("api", __name__)
 
@@ -25,11 +35,22 @@ def auth(func):
         token = request.headers.get("Authorization", "")
         if not token.startswith("Bearer "):
             return jsonify(error="请先登录"), 401
-        user_id, stamp = app.tokens.loads(token[7:], max_age=3600)
+        user_id, stamp, g.session_id = app.tokens.loads(token[7:], max_age=3600)
         with app.db.session(write=request.method != "GET") as s:
             unit = Unit(app.db, s)
-            user = unit.get("user", user_id)
-            allow(user.is_active and user.updated_at == stamp, "会话已失效，请重新登录")
+            # Session IDs are random per login. Revocation survives a restart with WF_SECRET.
+            if unit.one(
+                "audit_log",
+                action_code="logout",
+                target_type="session",
+                target_key=g.session_id,
+            ):
+                return jsonify(error="会话已注销，请重新登录"), 401
+            user = unit.one("user", id=user_id, deleted_at=None)
+            allow(
+                user and user.is_active and user.updated_at == stamp,
+                "会话已失效，请重新登录",
+            )
             return func(Platform(unit, user), *args, **kwargs)
 
     return wrapped
@@ -53,19 +74,49 @@ def login():
         r = Unit(current_app.db, s)
         u = authenticate(r, data())
         return dict(
-            token=current_app.tokens.dumps([u.id, u.updated_at]), user=public(r, u)
+            token=current_app.tokens.dumps([u.id, u.updated_at, uid()]),
+            user=public(r, u),
         )
+
+
+@api.get("/api/me")
+@auth
+def me(p):
+    return {"user": public(p.r, p.user)}
+
+
+@api.post("/api/logout")
+@auth
+def logout(p):
+    p.r.audit(p.user, "logout", "session", g.session_id)
+    return {"ok": True}
 
 
 @api.route("/api/users", methods=["GET", "POST"])
 @auth
 def users(p):
     allow(p.admin)
-    if request.method == "GET":
-        return {"items": [public(p.r, u) for u in p.r.find("user")]}
+    if request.method != "POST":
+        return {"items": [public(p.r, u) for u in p.r.find("user", deleted_at=None)]}
     u = create_user(p.r, data())
     p.r.audit(p.user, "create", "user", u.id)
     return public(p.r, u), 201
+
+
+@api.route("/api/users/<user_id>", methods=["POST", "DELETE"])
+@auth
+def edit_account(p, user_id):
+    if request.method == "DELETE":
+        delete_user(p, user_id)
+        return {"ok": True}
+    return edit_user(p, user_id, data())
+
+
+@api.post("/api/users/<user_id>/password")
+@auth
+def reset_account_password(p, user_id):
+    reset_password(p, user_id, data())
+    return {"ok": True}
 
 
 @api.get("/api/metrics")
@@ -120,11 +171,3 @@ def download(p):
     return Response(
         redeem(p, data()["ticket"], current_app.db.home), mimetype="application/zip"
     )
-
-
-@api.post("/api/users/<user_id>")
-@auth
-def edit_account(p, user_id):
-    from server.service.platform import edit_user
-
-    return edit_user(p, user_id, data())

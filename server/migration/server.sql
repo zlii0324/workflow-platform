@@ -25,6 +25,7 @@ CREATE TABLE t_user (
   is_active INTEGER NOT NULL CHECK (is_active IN (0,1)),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  deleted_at TEXT CHECK (deleted_at IS NULL OR is_active=0),
   PRIMARY KEY (id),
   UNIQUE (user_uuid),
   UNIQUE (login_name),

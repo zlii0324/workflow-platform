@@ -49,9 +49,8 @@ def initialize(path, side):
     if side not in ("client", "server"):
         raise ValueError("unknown side")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sql = (
-        Path(__file__).resolve().parents[2] / side / "migration" / f"{side}.sql"
-    ).read_text("utf-8")
+    migrations = Path(__file__).resolve().parents[2] / side / "migration"
+    sql = (migrations / f"{side}.sql").read_text("utf-8")
     db = sqlite3.connect(path, timeout=20, isolation_level=None)
     try:
         db.execute("pragma foreign_keys=on")
@@ -91,6 +90,14 @@ def initialize(path, side):
                 raise RuntimeError(
                     f"{side}: 数据库与 v1.2 不匹配，请先备份并迁移，拒绝覆盖"
                 )
+            if (
+                side == "server"
+                and not db.execute(
+                    "SELECT 1 FROM pragma_table_info('t_user') WHERE name='deleted_at'"
+                ).fetchone()
+            ):
+                # Upgrade existing v1.2 stores without rebuilding foreign-key links.
+                db.execute((migrations / "server_v12_accounts.sql").read_text("utf-8"))
         db.commit()
     finally:
         db.close()

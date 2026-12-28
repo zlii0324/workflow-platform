@@ -64,6 +64,11 @@ header small{display:block;margin-top:5px}
 .track div{background:var(--bar);height:100%;transition:width .3s}
 .toolbar{padding:20px}
 #search{width:236px}
+#accountNotice{font-size:13px;color:var(--accent);overflow-wrap:anywhere}
+#accountNotice:empty{display:none}
+.userActions{display:flex;gap:10px;align-items:center}
+.userActions small{margin-right:4px}
+#resetAccount{overflow-wrap:anywhere}
 .tablebox{overflow:auto}
 table{width:100%;text-align:left;border-collapse:collapse;white-space:nowrap}
 th,td{padding:15px 20px;border-top:1px solid #e6ebef}
@@ -130,11 +135,12 @@ main{padding:18px 14px}
     <p class="error" role="alert" id="loadError"></p>
     <section class="panel">
       <div class="row between toolbar">
-        <h2 id="title">资源管理</h2>
+        <div><h2 id="title">资源管理</h2><p id="accountNotice" role="status"></p></div>
         <div class="row" id="filters">
           <input type="search" id="search" placeholder="搜索名称、描述或 UUID" aria-label="搜索">
           <select id="kind" aria-label="类型"><option value="">全部类型</option><option value="step">步骤</option><option value="workflow">流程</option><option value="assistant">助手</option></select>
           <select id="review" aria-label="审核状态"><option value="">全部审核状态</option><option value="pending">待审核</option><option value="approved">已通过</option><option value="rejected">已驳回</option></select>
+          <select id="accountState" hidden aria-label="账号状态"><option value="">全部状态</option><option value="active">启用</option><option value="disabled">已停用</option></select>
           <button id="add" hidden class="primary">＋ 新建用户</button>
         </div>
       </div>
@@ -147,10 +153,11 @@ main{padding:18px 14px}
   <header class="row between"><h2 id="newTitle">新建用户</h2><button aria-label="关闭" data-close>×</button></header>
   <form id="create" autocomplete="off">
     <fieldset class="stack">
-      <label>登录账号<input required name="login"></label>
-      <label>姓名<input required name="display_name"></label>
-      <label>工号（选填）<input name="employee_no"></label>
-      <label>初始密码<input type="password" minlength="8" placeholder="至少 8 位" autocomplete="new-password" required name="password"></label>
+      <label>登录账号<input required name="login" maxlength="64" pattern="\S+" title="账号不能包含空白字符" placeholder="不能包含空格，字母将转为小写" autocapitalize="none"></label>
+      <label>姓名<input required name="display_name" maxlength="100"></label>
+      <label>工号（选填）<input name="employee_no" maxlength="64"></label>
+      <label>初始密码<input type="password" minlength="8" maxlength="128" placeholder="8–128 位" autocomplete="new-password" required name="password"></label>
+      <small>创建后，用户即可用此账号和密码登录桌面客户端。</small>
       <p class="error" role="alert"></p>
       <button class="primary">创建用户</button>
     </fieldset>
@@ -160,11 +167,25 @@ main{padding:18px 14px}
   <header class="row between"><h2 id="editTitle">编辑用户</h2><button aria-label="关闭" data-close>×</button></header>
   <form id="edit" autocomplete="off">
     <fieldset class="stack">
-      <p class="muted" id="editAccount"></p>
-      <label>姓名<input required name="display_name"></label>
-      <label>工号（选填）<input name="employee_no"></label>
+      <label>登录账号<input required name="login" maxlength="64" pattern="\S+" title="账号不能包含空白字符" autocapitalize="none"></label>
+      <label>姓名<input required name="display_name" maxlength="100"></label>
+      <label>工号（选填）<input name="employee_no" maxlength="64"></label>
+      <small>保存修改后，用户需要重新登录。</small>
       <p class="error" role="alert"></p>
       <button class="primary">保存修改</button>
+    </fieldset>
+  </form>
+</dialog>
+<dialog id="resetUser" aria-labelledby="resetTitle">
+  <header class="row between"><h2 id="resetTitle">重置密码</h2><button aria-label="关闭" data-close>×</button></header>
+  <form id="resetPassword" autocomplete="off">
+    <fieldset class="stack">
+      <p class="muted" id="resetAccount"></p>
+      <label>新密码<input name="password" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="8–128 位"></label>
+      <label>确认新密码<input name="confirmation" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="再次输入新密码"></label>
+      <small>旧密码和已登录的会话将失效。请使用新密码重新登录。</small>
+      <p class="error" role="alert"></p>
+      <button class="primary">确认重置</button>
     </fieldset>
   </form>
 </dialog>
@@ -198,7 +219,7 @@ const kinds = {step:'步骤',workflow:'流程',assistant:'助手'};
 const states = {ready:'可用',disabled:'已停用',archived:'已归档',deprecated:'已弃用',
   approved:'已通过',pending:'待审核',unreviewed:'未提交',rejected:'已驳回',active:'启用'};
 const labels = {approve:'审核通过',reject:'驳回',grant:'授权',revoke:'撤销授权',disable:'停用版本'};
-let token = '', page = 'resources', resources = [], users = [], current = null;
+let token = '', adminId = null, page = 'resources', resources = [], users = [], current = null;
 let generation = 0, refreshId = 0, metricId = 0, timer;
 function element(tag, value, css) {
   const n = document.createElement(tag);
@@ -212,24 +233,24 @@ function badge(key) {
   return element('span',states[key] || key,'pill '+color);
 }
 function signOut(message='') {
-  token = ''; generation++; refreshId++; metricId++;
+  token = ''; adminId=null; generation++; refreshId++; metricId++;
   clearInterval(timer);
   document.querySelectorAll('dialog[open]').forEach(d=>d.close());
   $('entry').reset(); $('entry').querySelector('.error').textContent=message;
   $('app').hidden=true; $('gate').hidden=false;
   resources=[]; users=[]; current=null;
-  for (const id of ['rows','name','metrics','synced','loadError','shareUser','description','identity','detailTitle','spec','code']) $(id).replaceChildren();
+  for (const id of ['rows','name','metrics','synced','loadError','accountNotice','shareUser','description','identity','detailTitle','spec','code']) $(id).replaceChildren();
   $('entry').elements.login.focus();
 }
-async function api(path, body) {
+async function api(path, body, method=body?'POST':'GET') {
   const session = generation;
   const headers = token ? {Authorization:'Bearer '+token} : {};
   if (body) headers['Content-Type']='application/json';
-  const r=await fetch('/api/'+path,{method:body?'POST':'GET',headers,
+  const r=await fetch('/api/'+path,{method,headers,
     body:body?JSON.stringify(body):undefined,cache:'no-store',credentials:'omit'});
   const data=await r.json().catch(()=>null);
   if (session!==generation) throw Error('会话已结束');
-  if (r.status===401 && token) signOut('会话已失效，请重新登录');
+  if (token && (r.status===401 || (r.status===403 && data?.error==='会话已失效，请重新登录'))) signOut('会话已失效，请重新登录');
   if (!r.ok || !data) throw Error(data?.error || '请求失败（'+r.status+'）');
   return data;
 }
@@ -238,8 +259,9 @@ function formSubmit(id, handler) {
   form.onsubmit=async event=>{
     event.preventDefault();
     const field=form.querySelector('fieldset'), error=form.querySelector('.error');
+    if(field.disabled) return;
     const data=Object.fromEntries(new FormData(form));
-    if(form.elements.password) form.elements.password.value='';
+    form.querySelectorAll('input[type=password]').forEach(input=>input.value='');
     field.disabled=true; error.textContent='';
     try { await handler(data); }
     catch(e){ error.textContent=e.message; }
@@ -249,13 +271,18 @@ function formSubmit(id, handler) {
 formSubmit('entry',async data=>{
   const result=await api('login',data);
   if (!result.user.admin) throw Error('此账号没有管理员权限');
-  token=result.token;
+  token=result.token; adminId=result.user.id;
   $('name').textContent=result.user.display_name || result.user.login;
   $('gate').hidden=true; $('app').hidden=false;
   selectPage('resources');
   refresh(); timer=setInterval(()=>{if(!document.hidden) metrics();},30000);
 });
-$('logout').onclick=()=>signOut();
+$('logout').onclick=async()=>{
+  $('logout').disabled=true;
+  try {await api('logout',{}); signOut();}
+  catch {if(token) signOut('已退出本机，未能确认服务端会话注销。');}
+  finally {$('logout').disabled=false;}
+};
 window.addEventListener('pagehide',()=>signOut());
 async function metrics(){
   const id=++metricId;
@@ -292,13 +319,14 @@ function selectPage(next){
   $('resources').setAttribute('aria-pressed',!userPage);
   $('users').setAttribute('aria-pressed',userPage);
   $('title').textContent=$(page).textContent;
-  $('kind').hidden=$('review').hidden=userPage; $('add').hidden=!userPage;
+  $('kind').hidden=$('review').hidden=userPage; $('add').hidden=$('accountState').hidden=!userPage;
+  $('accountNotice').textContent='';
   $('search').placeholder=userPage?'搜索姓名、账号或工号':'搜索名称、描述或 UUID';
-  $('search').value=$('kind').value=$('review').value='';
+  $('search').value=$('kind').value=$('review').value=$('accountState').value='';
   render();
 }
 for(const key of ['resources','users']) $(key).onclick=()=>selectPage(key);
-for(const key of ['search','kind','review']) $(key).oninput=render;
+for(const key of ['search','kind','review','accountState']) $(key).oninput=render;
 function render(){
   const query=$('search').value.trim().toLowerCase();
   const userPage=page==='users';
@@ -311,31 +339,16 @@ function render(){
     const row=element('tr');
     function cell(...parts){const td=element('td');td.append(...parts);row.append(td);}
     if(userPage){
+      const state=r.is_active?'active':'disabled';
+      if($('accountState').value && $('accountState').value!==state) continue;
       cell(element('b',r.display_name));cell(r.login);cell(r.employee_no||'—');
-      cell(r.admin?'管理员':'用户');cell(badge(r.is_active?'active':'disabled'));
-      if(r.admin) cell(element('small','受保护'));
-      else {
-        const edit=element('button','编辑','link');
-        const toggle=element('button',r.is_active?'禁用':'重新启用',r.is_active?'link danger':'link');
-        edit.onclick=()=>editUser(r);
-        toggle.onclick=async()=>{
-          const note=r.is_active?'禁用后，该用户将无法登录。用户资料和资源会保留。':'重新启用后，该用户可以再次登录。';
-          if(!confirm('确认'+toggle.textContent+'账号 '+r.login+'？\n'+note)) return;
-          toggle.disabled=edit.disabled=true;
-          try {
-            await updateUser(r,r.display_name,r.employee_no,!r.is_active);
-            await refresh();
-          }catch(e){$('loadError').textContent=e.message;}
-          finally{toggle.disabled=edit.disabled=false;}
-        };
-        cell(edit,'　',toggle);
-      }
+      cell(r.admin?'管理员':'用户');cell(badge(state));cell(userActions(r));
     }else{
       const review=r.review||'pending';
       if(($('kind').value && r.kind!==$('kind').value)||($('review').value && review!==$('review').value)) continue;
       const inspect=element('button','查看详情','link');inspect.onclick=()=>openDetail(r);
       cell(element('b',r.name),element('small',r.description));
-      cell(element('span',kinds[r.kind],'pill'));cell(r.version);cell(owners.get(r.owner)||r.owner);
+      cell(element('span',kinds[r.kind],'pill'));cell(r.version);cell(owners.get(r.owner)||'已删除用户');
       cell(badge(review));cell(badge(r.status));cell(inspect);
     }
     rows.append(row);
@@ -348,38 +361,94 @@ function render(){
   }
   $('rows').replaceChildren(rows);
 }
+function userPath(user){
+  return 'users/'+encodeURIComponent(user.id);
+}
+async function accountChanged(message){
+  if(page==='users') $('accountNotice').textContent=message;
+  await refresh();
+}
+function userActions(user){
+  const actions=element('fieldset','','userActions');
+  function link(label,handler,danger=false){
+    const button=element('button',label,danger?'link danger':'link');
+    button.onclick=handler;
+    actions.append(button);
+  }
+  async function confirmChange(action,note,request){
+    if(!confirm('确认'+action+'账号 '+user.login+'？\n'+note)) return;
+    actions.disabled=true;
+    $('accountNotice').textContent='';
+    try{
+      await request();
+      await accountChanged('已'+action+'账号 '+user.login);
+    }catch(e){$('loadError').textContent=e.message;}
+    finally{actions.disabled=false;}
+  }
+  if(user.admin){
+    actions.append(element('small',user.id===adminId?'当前账号':'受保护'));
+    if(user.id===adminId) link('修改密码',()=>resetPassword(user));
+    return actions;
+  }
+  link('编辑',()=>editUser(user));
+  link('重置密码',()=>resetPassword(user));
+  const status=user.is_active?'停用':'启用';
+  const note=user.is_active?'停用后会话将失效，用户无法登录。资料和资源会保留。':'启用后，该用户可以再次登录。';
+  link(status,()=>confirmChange(status,note,()=>api(userPath(user),{is_active:!user.is_active})));
+  link('删除',()=>confirmChange('删除','删除后将无法登录，已上传的资源和审计记录会保留。此操作无法撤销。',
+    ()=>api(userPath(user),undefined,'DELETE')),true);
+  return actions;
+}
+function profileFields(data){
+  const login=data.login.trim(),display_name=data.display_name.trim();
+  if(!login || !display_name) throw Error('请填写账号和姓名');
+  return {login,display_name,employee_no:data.employee_no.trim()||null};
+}
 $('add').onclick=()=>{
   $('create').reset();$('create').querySelector('.error').textContent='';
   $('newUser').showModal();
 };
 $('newUser').onclose=()=>$('create').reset();
 formSubmit('create',async data=>{
-  if(!data.employee_no) delete data.employee_no;
-  await api('users',data); $('newUser').close(); $('search').value=''; refresh();
+  const user=await api('users',{...profileFields(data),password:data.password});
+  $('newUser').close();
+  $('search').value=$('accountState').value='';
+  await accountChanged('已创建账号 '+user.login+'，可登录桌面客户端');
 });
-function updateUser(user,displayName,employeeNo,active){
-  if(user.admin) throw Error('管理员账号受保护');
-  return api('users/'+encodeURIComponent(user.id),{
-    display_name:displayName,employee_no:employeeNo||'',is_active:active
-  });
-}
 function editUser(user){
   if(user.admin) return;
   const form=$('edit');
   form.querySelector('.error').textContent='';
-  $('editAccount').textContent='登录账号　'+user.login;
+  form.elements.login.value=user.login;
   form.elements.display_name.value=user.display_name;
   form.elements.employee_no.value=user.employee_no||'';
   formSubmit('edit',async data=>{
-    if(!data.display_name.trim()) throw Error('请填写姓名');
-    await updateUser(user,data.display_name.trim(),data.employee_no.trim(),user.is_active);
+    const updated=await api(userPath(user),profileFields(data));
     $('editUser').close();
-    refresh();
+    await accountChanged('已更新账号 '+updated.login);
   });
   $('editUser').showModal();
 }
-$('editUser').onclose=()=>{
-  $('edit').reset(); $('edit').onsubmit=null; $('editAccount').textContent='';
+$('editUser').onclose=()=>{ $('edit').reset(); $('edit').onsubmit=null; };
+function resetPassword(user){
+  const self=user.id===adminId;
+  if(user.admin && !self) return;
+  const form=$('resetPassword');
+  form.reset();
+  form.querySelector('.error').textContent='';
+  $('resetTitle').textContent=self?'修改密码':'重置密码';
+  $('resetAccount').textContent=user.display_name+' · '+user.login;
+  formSubmit('resetPassword',async data=>{
+    if(data.password!==data.confirmation) throw Error('两次输入的密码不一致，请重新输入');
+    await api(userPath(user)+'/password',{password:data.password});
+    $('resetUser').close();
+    if(self) signOut('密码已修改，请使用新密码重新登录');
+    else await accountChanged('已重置账号 '+user.login+' 的密码');
+  });
+  $('resetUser').showModal();
+}
+$('resetUser').onclose=()=>{
+  $('resetPassword').reset(); $('resetPassword').onsubmit=null; $('resetAccount').textContent='';
 };
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
 $('detail').onclose=()=>{current=null; $('spec').textContent=$('code').textContent='';};
@@ -399,9 +468,16 @@ async function openDetail(resource){
     $('spec').textContent=JSON.stringify(metadata,null,2); $('definition').open=!code;
     $('risk').checked=!!resource.high_risk;
     $('reviewActions').hidden=resource.review!=='pending'||resource.status!=='ready';
-    document.querySelector('[data-action="grant"]').disabled=resource.review!=='approved';
     const list=users.filter(u=>u.id!==resource.owner);
-    $('shareUser').replaceChildren(new Option('选择用户',''),...list.map(u=>new Option((u.display_name||u.login)+' · '+u.login,u.id)));
+    const select=$('shareUser');
+    select.replaceChildren(new Option('选择用户',''),...list.map(u=>
+      new Option((u.display_name||u.login)+' · '+u.login+(u.is_active?'':'（已停用）'),u.id)));
+    select.onchange=()=>{
+      const target=list.find(u=>u.id===select.value);
+      document.querySelector('[data-action="grant"]').disabled=resource.review!=='approved'||!target?.is_active;
+      document.querySelector('[data-action="revoke"]').disabled=!target;
+    };
+    select.onchange();
     $('inspectError').textContent=''; $('viewer').hidden=false;
     $('actions').disabled=resource.status!=='ready';
   }catch(e){if(current===resource) $('inspectError').textContent=e.message;}

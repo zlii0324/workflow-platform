@@ -1,6 +1,8 @@
 import os
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -44,10 +46,10 @@ class ServiceTests(unittest.TestCase):
         ]
         self.entry = "resources/" + self.ids[-1] + "/"
 
-    def call(self, path, data=None, token="", status=200):
+    def call(self, path, data=None, token="", status=200, *, method=None):
         resp = self.c.open(
             "/api/" + path,
-            method="GET" if data is None else "POST",
+            method=method or ("GET" if data is None else "POST"),
             headers={"Authorization": "Bearer " + token},
             json=data,
         )
@@ -168,6 +170,120 @@ class ServiceTests(unittest.TestCase):
         self.call("resources", None, self.member, 403)
         new = self.call("login", dict(login="worker", password="Unit-test-only.246"))
         self.assertEqual(new["user"]["display_name"], "新姓名")
+
+    def test_me_and_logout_revoke_only_current_session(self):
+        self.call("me", status=401)
+        self.call("me", token="invalid", status=401)
+        self.assertEqual(self.call("me", token=self.member)["user"], self.actor)
+        other = self.call("login", dict(login="worker", password="Unit-test-only.246"))
+        self.assertNotEqual(other["token"], self.member)
+        self.call("logout", {}, self.member)
+        self.call("me", token=self.member, status=401)
+        self.call("resources", token=self.member, status=401)
+        self.call("me", token=other["token"])
+        self.call("users", token=self.admin)
+
+    def test_login_rename_and_reset(self):
+        path = "users/" + self.actor["id"]
+        creds = dict(login="worker", password="Unit-test-only.246")
+        self.call(path, {"login": " admin "}, self.admin, 409)
+        renamed = self.call(path, {"login": " Worker.2 "}, self.admin)
+        self.assertEqual(renamed["login"], "worker.2")
+        self.assertEqual(renamed["uuid"], self.actor["uuid"])
+        self.call("me", token=self.member, status=403)
+        self.call("login", creds, status=403)
+        creds["login"] = "WORKER.2"
+        token = self.call("login", creds)["token"]
+        reset = {"password": "replacement-password"}
+        self.call(path + "/password", reset, token, 403)
+        self.call(path + "/password", {"password": "short"}, self.admin, 400)
+        self.call("me", token=token)
+        self.call(path + "/password", reset, self.admin)
+        self.call("me", token=token, status=403)
+        self.call("login", creds, status=403)
+        self.call("login", {**creds, **reset})
+        listing = self.call("users", token=self.admin)
+        for u in listing["items"]:
+            self.assertFalse({"password", "password_hash", "token"} & set(u))
+
+    def test_admin_protection_and_password_rotation(self):
+        admin = self.call("me", token=self.admin)["user"]
+        path = "users/" + admin["id"]
+        self.call(path, token=self.admin, method="DELETE", status=403)
+        self.call(path, {"login": "renamed"}, self.admin, 403)
+        new = {"password": "New-admin-password"}
+        self.call(path + "/password", new, self.admin)
+        self.call("me", token=self.admin, status=403)
+        session = self.call("login", {"login": admin["login"], **new})
+        self.call("users", token=session["token"])
+
+    def test_delete_recreate_preserves_history_not_access(self):
+        self.review()
+        path = "users/" + self.actor["id"]
+        self.call(path, token=self.member, method="DELETE", status=403)
+        original = self.call("resources", token=self.member)["items"]
+        self.assertTrue(original)
+        step = dict(self.items[0], uuid="aa1c0515-a29c-4cde-a2f9-476c94474f65")
+        vid = self.call("resources", dict(items=[step]), self.member, 201)["ids"][0]
+        self.call(path, {"employee_no": "007"}, self.admin)
+        creds = dict(login="worker", password="Unit-test-only.246")
+        active = self.call("login", creds)["token"]
+        self.call(path, token=self.admin, method="DELETE")
+        self.call("me", token=active, status=403)
+        self.call("login", creds, status=403)
+        self.call(path, {"is_active": True}, self.admin, 400)
+        self.call(path + "/password", {"password": "new-password"}, self.admin, 400)
+        self.call(self.entry + "share", dict(user_id=self.actor["id"]), self.admin, 403)
+        self.assertEqual(len(self.call("users", token=self.admin)["items"]), 1)
+        self.call(
+            "users",
+            dict(**creds, display_name="新用户", employee_no="007"),
+            self.admin,
+            201,
+        )
+        other = self.call("login", creds)
+        self.assertNotEqual(other["user"]["uuid"], self.actor["uuid"])
+        self.assertEqual(self.call("resources", token=other["token"])["items"], [])
+        self.assertEqual(self.call("resources/" + vid, token=self.admin)["spec"], step)
+        with closing(sqlite3.connect(self.app.db.file)) as db:
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertTrue(
+                db.execute(
+                    "SELECT 1 FROM t_audit_log WHERE actor_id=? AND action_code='login'",
+                    (self.actor["id"],),
+                ).fetchone()
+            )
+
+    def test_create_validation_and_permissions(self):
+        body = dict(login="worker3", password="Unit-test-only.369", display_name="学员")
+        self.call("users", body, self.member, 403)
+        for invalid in [
+            {"admin": True},
+            {"role": "admin"},
+            {"is_active": "false"},
+            {"login": "a b"},
+            {"password": "        "},
+            {"display_name": " "},
+        ]:
+            self.call("users", {**body, **invalid}, self.admin, 400)
+        added = self.call("users", dict(body, employee_no="005"), self.admin, 201)
+        self.assertFalse(added["admin"])
+        self.call("users", dict(body, login="WORKER3"), self.admin, 409)
+        self.call(
+            "users", dict(body, login="worker4", employee_no="005"), self.admin, 409
+        )
+
+    def test_v12_user_upgrade_is_idempotent(self):
+        from server.database.models import initialize
+
+        self.app.db.engine.dispose()
+        path = self.app.db.file
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("ALTER TABLE t_user DROP COLUMN deleted_at")
+        initialize(path, "server")
+        initialize(path, "server")
+        self.assertEqual(self.call("me", token=self.member)["user"], self.actor)
+        self.assertEqual(len(self.call("resources", token=self.admin)["items"]), 4)
 
     def test_concurrent_redeem(self):
         from concurrent.futures import ThreadPoolExecutor

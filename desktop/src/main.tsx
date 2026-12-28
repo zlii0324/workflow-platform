@@ -1,19 +1,10 @@
 import {useEffect,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {Play,Plus,ChevronDown,ChevronUp,ChevronRight,Search,RefreshCw,CircleCheck,Database,Code2,Braces,Workflow,Layers3,X,Trash2,CircleAlert,Library,ArrowRight,SquareTerminal,PackagePlus,Save,Pencil} from 'lucide-react'
+import {Play,Plus,ChevronDown,ChevronUp,ChevronRight,Search,RefreshCw,CircleCheck,Database,Code2,Braces,Workflow,Layers3,X,Trash2,CircleAlert,Library,ArrowRight,SquareTerminal,PackagePlus,Save,Pencil,LogOut,CircleUserRound} from 'lucide-react'
 import {kinds,key,ref,compose,pretty,parseObject,initial,nextPatch,isLocal,type Kind,type Spec,type Meta,type Ref,type Schema} from './model.ts'
+import {SessionGate,useSession} from './session.tsx'
 import './theme.css'
 
-declare global {
-  interface Window {workflow?:{request(req:unknown):Promise<{ok:boolean;data:any;error?:string}>}}
-}
-async function call<T>(action:string,args:object={}):Promise<T>{
-  if(!window.workflow)throw Error('请从 Electron 桌面应用打开本地工作区。')
-  const r=await window.workflow.request({action,...args})
-  if(!r.ok)throw Error(r.error||'本地请求失败')
-  return r.data
-}
-const read=(resource:Ref)=>call<Spec>('get',ref(resource))
 const icons={step:Code2,workflow:Workflow,assistant:Layers3,all:Library}
 const options=['step','workflow','assistant'] as Kind[]
 function Icon({kind}:{kind:Kind}){
@@ -43,6 +34,8 @@ function Nodes({items,onChange,onOpen}:{items:Meta[],onChange?:(items:Meta[])=>v
 const sample:Schema={type:'object',properties:{text:{type:'string',description:'输入文本'}},required:['text']}
 const template='def execute(inputs: dict, context: dict) -> dict:\n    text = inputs["text"].strip()\n    return {"text": text}'
 function Editor({kind,base,library,done,cancel}:{kind:Kind,base?:Spec,library:Meta[],done:(m:Meta)=>void,cancel:()=>void}){
+  const {call}=useSession()
+  const read=(resource:Ref)=>call<Spec>('get',ref(resource))
   const version=base?nextPatch(base,library):'1.0.0'
   const scenes=base?.scenarios.join('\n')??''
   const [name,setName]=useState(base?.name??''),[desc,setDesc]=useState(base?.description??''),[scene,setScene]=useState(scenes)
@@ -93,6 +86,7 @@ function Editor({kind,base,library,done,cancel}:{kind:Kind,base?:Spec,library:Me
 }
 
 function Run({spec,close}:{spec:Spec,close:()=>void}){
+  const {call}=useSession()
   const [text,set]=useState(initial(spec.input_schema)),[busy,wait]=useState(false),[result,show]=useState(''),[error,fail]=useState('')
   const dialog=useRef<HTMLDialogElement>(null)
   useEffect(()=>{dialog.current?.showModal()},[])
@@ -135,7 +129,8 @@ function Detail({spec,library,open,revise}:{spec:Spec,library:Meta[],open:(r:Ref
   </section>
 }
 
-function App(){
+function Workspace(){
+  const {user,call,logout,running,leaving}=useSession()
   const [items,setItems]=useState<Meta[]>([]),[item,setItem]=useState<Spec>(),[filter,menu]=useState<'all'|Kind>('all')
   const [search,query]=useState(''),[editor,edit]=useState<Kind|'revision'>(),[error,fail]=useState(''),[loading,busy]=useState(false)
   const seq=useRef(0)
@@ -143,7 +138,7 @@ function App(){
   async function open(r:Ref){
     const token=++seq.current
     setItem(undefined);busy(true);fail('')
-    try{const s=await read(r);if(token===seq.current)setItem(s)}
+    try{const s=await call<Spec>('get',ref(r));if(token===seq.current)setItem(s)}
     catch(e){if(token===seq.current)fail(String(e))}
     finally{if(token===seq.current)busy(false)}
   }
@@ -166,6 +161,15 @@ function App(){
       <small>本地工作区</small>
       {(['all',...options] as const).map(k=>{const Glyph=icons[k];return <button disabled={!!editor||loading} className={filter===k?'active':''} key={k} onClick={()=>changeFilter(k)}><Glyph/><span className="grow">{k==='all'?'全部资源':kinds[k]+'库'}</span><small>{items.filter(i=>k==='all'||i.kind===k).length}</small></button>})}
       <div className="grow"/><div className="local"><Database/>仅本地保存</div>
+      <div className="account">
+        <CircleUserRound size={19}/>
+        <div className="grow" title={user.display_name+' · '+user.login}>
+          <strong>{user.display_name||user.login}</strong>
+          <small>{user.admin?'管理员':'用户'} · {user.login}</small>
+        </div>
+        <button title="退出登录" aria-label="退出登录" disabled={running||leaving}
+          onClick={()=>{if(!editor||window.confirm('未保存的修改将丢失，确认退出登录？'))logout()}}><LogOut/></button>
+      </div>
     </nav>
     {editor?<Editor kind={editor==='revision'?'step':editor} base={editor==='revision'?item:undefined} library={items} done={async m=>{edit(undefined);menu('all');query('');await reload(m)}} cancel={()=>edit(undefined)}/>:<>
       <aside><header><h2 className="grow">{name}</h2><button disabled={loading} title="刷新" onClick={()=>reload()}><RefreshCw/></button></header>
@@ -184,4 +188,4 @@ function App(){
       </main></>}
   </div>
 }
-createRoot(document.getElementById('root')!).render(<App/>)
+createRoot(document.getElementById('root')!).render(<SessionGate><Workspace/></SessionGate>)

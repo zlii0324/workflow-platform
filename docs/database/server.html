@@ -451,7 +451,7 @@
 <p><strong>被引用于</strong>　<a href="#t_department">t_department</a>（parent_id）、<a href="#t_user">t_user</a>（department_id）</p>
 <p><a id="t_user"></a></p>
 <h4 id="t_user-用户">t_user　用户</h4>
-<p>一个平台账号。人员关联最下级所属部门，管理员可无部门及工号。禁用保留历史。</p>
+<p>禁用后可以重新启用，原会话不再有效。删除时清除登录凭据、角色和收到的资源授权，释放账号及工号。保留用户 ID 和 UUID，用于追溯资源所有权及审计记录。重建同名用户将分配新身份。</p>
 <p>维护方：组织及账号服务。保留规则：离职禁用账号，清理当前关联，保留审计所需身份。</p>
 <table>
 <thead>
@@ -509,7 +509,7 @@
 <td>password_hash</td>
 <td>文本 / TEXT</td>
 <td>否</td>
-<td>Werkzeug密码哈希</td>
+<td>Werkzeug 密码哈希，删除后置为不可登录的占位符</td>
 </tr>
 <tr class="odd">
 <td>is_active</td>
@@ -527,7 +527,13 @@
 <td>updated_at</td>
 <td>时间 / TEXT</td>
 <td>否</td>
-<td>资料更新时间</td>
+<td>资料更新时间，用于验证登录会话</td>
+</tr>
+<tr class="even">
+<td>deleted_at</td>
+<td>时间 / TEXT</td>
+<td>是</td>
+<td>删除时间。已删除的用户必须处于禁用状态，无法恢复。</td>
 </tr>
 </tbody>
 </table>

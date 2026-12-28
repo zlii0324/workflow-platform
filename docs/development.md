@@ -7,7 +7,7 @@
 - `client.db` 和 `server.db` 存元数据、引用和映射。步骤脚本位于各自工作目录的 `steps/<本地版本主键>/main.py`。同目录的 `manifest.json` 保存可还原的资源定义，排除 Python 代码。流程和助手仅保存版本引用、编排及参数定义。写入时先生成完整临时目录，再原子重命名并提交索引。事务失败时清理未提交目录。异常断电可能留下孤立文件。
 - 客户端另有 `owner.uuid`、`proofs`、`temp` 和 `logs`。日志按执行 ID 记录节点路径、状态、耗时和错误码，不记录原始业务参数。备份应在应用停止后保存整个工作目录。服务端备份还须包括独立的签名密钥。
 - `docs/database` 中的 HTML 描述完整规划。部分表仅完成建表和 ORM 映射，当前界面能力以根目录说明为准。两份空库使用普通回滚日志便于只读查看，业务程序打开实际工作库时启用 WAL。
-- 升级脚本用于对应 v1.1 表结构。已用旧版空库比对升级后字段、外键与索引。只应在完成备份的副本上先验证。历史脚本清单、来源、摘要和授权需要单独核验与补录。应用不会自动迁移旧库。
+- 升级脚本用于对应 v1.1 表结构。已用旧版空库比对升级后字段、外键与索引。只应在完成备份的副本上先验证。历史脚本清单、来源、摘要和授权需要单独核验与补录。已有 v1.2 服务端库首次启动时会在事务中自动补充用户删除时间字段，保留原有数据。v1.1 仍需单独迁移。
 
 ## 资源格式
 
@@ -27,13 +27,17 @@
 
 ## HTTP 接口
 
-通过 `POST /api/login` 提交 login 和 password，后续使用 `Authorization: Bearer <token>`。登录会话有效期 1 小时。账号资料变更和禁用使旧会话失效。路径中的 id 为目标服务器内部主键。
+通过 `POST /api/login` 提交 login 和 password，后续使用 `Authorization: Bearer <token>`。登录会话有效期 1 小时。令牌仅在内存中保存。注销只撤销当前会话，修改账号资料、重置密码、停用或删除用户会使该账号所有旧会话失效。路径中的 id 为目标服务器内部主键。
 
 | 方法 | 路径 | 功能 |
 |---|---|---|
 | GET | /api/health | 版本、表数量和健康状态 |
+| GET | /api/me | 校验会话，返回当前用户 user |
+| POST | /api/logout | 撤销本次登录的会话 |
 | GET, POST | /api/users | 管理员查询和创建普通用户 |
-| POST | /api/users/{id} | 修改 display_name、employee_no、is_active，保护管理员账号 |
+| POST | /api/users/{id} | 管理员修改普通用户的 login、display_name、employee_no、is_active |
+| POST | /api/users/{id}/password | 管理员提交 password，重置普通用户密码或修改本人密码 |
+| DELETE | /api/users/{id} | 管理员删除普通用户，释放账号和工号，保留资源归属和审计历史 |
 | GET | /api/metrics | CPU、内存和存储占用 |
 | GET, POST | /api/resources | 当前用户可见资源或提交 items，上传失败整批回滚 |
 | GET | /api/resources/{id} | 仅所有者与管理员可查看版本原始定义 |

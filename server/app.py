@@ -28,7 +28,7 @@ def create_app(home=None, password=None):
         PACKAGE_TTL=int(os.getenv("WF_PACKAGE_TTL", "1800")),
     )
     app.tokens = URLSafeTimedSerializer(
-        os.getenv("WF_SECRET") or secrets.token_hex(32), salt="workflow-login-v1"
+        os.getenv("WF_SECRET") or secrets.token_hex(32), salt="workflow-login-v2"
     )
     with app.db.session(True) as s:
         app.signing_key = signing_key(app.db.home)
@@ -55,6 +55,10 @@ def create_app(home=None, password=None):
         if isinstance(exc, PermissionError):
             return jsonify(error=str(exc)), 403
         if isinstance(exc, IntegrityError):
+            if "UNIQUE constraint failed: t_user.login_name" in str(exc.orig):
+                return jsonify(error="登录账号已存在"), 409
+            if "UNIQUE constraint failed: t_user.employee_no" in str(exc.orig):
+                return jsonify(error="工号已存在"), 409
             return jsonify(error="重复提交或违反数据约束"), 409
         if isinstance(
             exc,

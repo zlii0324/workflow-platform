@@ -4,8 +4,28 @@ const {pathToFileURL} = require('node:url')
 const {execFile} = require('node:child_process')
 const {createInterface} = require('node:readline')
 const entry = path.join(__dirname, 'dist', 'index.html')
-const actions = new Set(['list', 'get', 'run', 'save', 'seed'])
-let win, running = false
+const {createWorkspace} = require('./workspace.cjs')
+const {readFileSync,existsSync} = require('node:fs')
+const {parseEnv} = require('node:util')
+const root = path.resolve(__dirname,'..')
+function authURL() {
+  if (process.env.WF_URL) return process.env.WF_URL
+  const envPath = path.join(root,'.env')
+  const config = existsSync(envPath) ? parseEnv(readFileSync(envPath,'utf8')) : {}
+  return config.WF_URL || 'http://127.0.0.1:'+(process.env.WF_PORT || config.WF_PORT || '8001')
+}
+const url = authURL()
+const home = path.resolve(root,process.env.WF_CLIENT_HOME || path.join(app.getPath('home'),'.workflow-local'))
+let win, workspace
+
+async function confirmRun(req) {
+  const {response}=await dialog.showMessageBox(win,{
+    type:'warning',title:'本机执行确认',message:'确认运行此版本及其引用的所有步骤？',
+    detail:'资源 '+String(req.uuid)+'  v'+String(req.version)+'\n脚本以当前用户权限操作本机，可能访问文件、网络和桌面。仅在审阅并信任代码后继续。',
+    buttons:['取消','信任并运行'],cancelId:0,defaultId:0,noLink:true
+  })
+  return response===1
+}
 
 async function confirmStep(event) {
   const {response}=await dialog.showMessageBox(win,{
@@ -17,11 +37,14 @@ async function confirmStep(event) {
   return response===1
 }
 
-function send(req) {
+function send(req,dir) {
   return new Promise(resolve=>{
+    const env = {...process.env, WF_CLIENT_HOME:dir, PYTHONUTF8:'1'}
+    delete env.WF_ADMIN_PASSWORD
+    delete env.WF_SECRET
     const child=execFile(process.env.WF_PYTHON || 'python3.13', ['-m','client.cli','ipc'], {
-      cwd:path.resolve(__dirname,'..'), windowsHide:true,
-      env:{...process.env, PYTHONUTF8:'1'},encoding:'utf8',maxBuffer:16*1024*1024
+      cwd:root, windowsHide:true,
+      env,encoding:'utf8',maxBuffer:16*1024*1024
     }, (err,stdout,stderr)=>{
       if(!err)return
       resolve({ok:false,error:err.code==='ENOENT'?'找不到解释器，请用 WF_PYTHON 指定本项目的 Python 3.13 路径。':
@@ -59,39 +82,24 @@ function send(req) {
 }
 
 function createWindow() {
+  workspace = createWorkspace({url,home,send,confirmRun})
   win = new BrowserWindow({width:1280,height:850,minWidth:940,minHeight:670,
     backgroundColor:'#f7f8fb',autoHideMenuBar:true,
     webPreferences:{contextIsolation:true,sandbox:true,nodeIntegration:false,webSecurity:true,preload:path.join(__dirname,'preload.cjs')}})
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-navigate',e=>e.preventDefault())
-  win.on('close',e=>{if(running)e.preventDefault()})
+  win.on('close',e=>{if(workspace.isRunning())e.preventDefault()})
+  win.on('closed',()=>{void workspace.logout()})
   win.loadFile(entry)
 }
 
 app.whenReady().then(()=>{
   session.defaultSession.setPermissionRequestHandler((_contents,_permission,done)=>done(false))
   ipcMain.handle('wf:local',async(e,req)=>{
-    if(e.sender!==win.webContents || !e.senderFrame || e.senderFrame!==win.webContents.mainFrame ||
-      e.senderFrame.url!==pathToFileURL(entry).href || !actions.has(req?.action)) throw Error('拒绝请求')
-    const isRun=req.action==='run'
-    if(running)return {ok:false,error:'请等待本次执行完成。'}
-    if(isRun)running=true
-    try {
-      if(isRun) {
-        const {response}=await dialog.showMessageBox(win,{
-          type:'warning',title:'本机执行确认',message:'确认运行此版本及其引用的所有步骤？',
-          detail:'资源 '+String(req.uuid)+'  v'+String(req.version)+'\n脚本以当前用户权限操作本机，可能访问文件、网络和桌面。仅在审阅并信任代码后继续。',
-          buttons:['取消','信任并运行'],cancelId:0,defaultId:0,noLink:true
-        })
-        if(response!==1) return {ok:false,error:'已取消，未启动脚本。'}
-      }
-      // Only the main process can enable run or reply to a step confirmation.
-      const payload={action:req.action}
-      if(isRun || req.action==='get') Object.assign(payload,{uuid:req.uuid,version:req.version})
-      if(isRun) Object.assign(payload,{inputs:req.inputs,confirmed:true,interactive:true})
-      if(req.action==='save') payload.spec=req.spec
-      return await send(payload)
-    } finally {if(isRun)running=false}
+    if(!win || win.isDestroyed() || e.sender!==win.webContents || !e.senderFrame ||
+      e.senderFrame!==win.webContents.mainFrame || e.senderFrame.url!==pathToFileURL(entry).href)
+      throw Error('拒绝请求')
+    return workspace.request(req)
   })
   createWindow()
   app.on('activate',()=>{if(BrowserWindow.getAllWindows().length===0)createWindow()})

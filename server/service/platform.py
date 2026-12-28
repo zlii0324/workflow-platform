@@ -1,6 +1,7 @@
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from server.database.models import now, uid
+from server.schema.user import changes, password
 from shared.protocol import digest, ensure, key, text, validate, walk
 
 
@@ -23,22 +24,19 @@ def bootstrap(r, login, pwd):
 
 
 def create_user(r, data, admin=False):
-    name = data["login"].strip().lower()
-    ensure(
-        name and text(data["display_name"]) and len(data["password"]) >= 8,
-        "账号、姓名必填，密码至少 8 位",
-    )
+    fields = dict(data)
+    pwd = password(fields.pop("password", None))
+    ensure("login" in fields and "display_name" in fields, "账号与姓名必填")
+    fields = changes(fields)
+    fields.setdefault("is_active", 1)
     user = r.add(
         "user",
         id=uid(),
         user_uuid=uid(),
-        login_name=name,
-        display_name=data["display_name"],
-        employee_no=data.get("employee_no") or None,
-        password_hash=generate_password_hash(data["password"]),
-        is_active=1,
+        password_hash=generate_password_hash(pwd),
         created_at=now(),
         updated_at=now(),
+        **fields,
     )
     r.add(
         "user_role",
@@ -50,11 +48,11 @@ def create_user(r, data, admin=False):
 
 
 def authenticate(r, data):
-    user = r.one("user", login_name=data["login"].strip().lower())
+    login, pwd = data.get("login"), data.get("password")
+    allow(text(login) and text(pwd), "账号或密码错误")
+    user = r.one("user", login_name=login.strip().lower(), deleted_at=None)
     allow(
-        user
-        and user.is_active
-        and check_password_hash(user.password_hash, data["password"]),
+        user and user.is_active and check_password_hash(user.password_hash, pwd),
         "账号或密码错误",
     )
     r.audit(user, "login", "user", user.id)
@@ -208,6 +206,7 @@ class Platform:
                 if row:
                     r.remove(row)
             elif not row:
+                allow(who.is_active and not who.deleted_at, "用户已停用或删除")
                 allow(self.approved(v), "需先完成版本审核")
                 r.add(
                     "resource_permission",
@@ -317,16 +316,47 @@ class Platform:
         return items, paths, limit
 
 
-def edit_user(platform, user_id, data):
-    from server.schema.user import changes
-
+def managed_user(platform, user_id, *, own_password=False):
     allow(platform.admin)
     r = platform.r
-    user = r.get("user", user_id)
-    allow(not can(r, user, "manage"), "此接口不能变更管理员")
-    updates = changes(data)
-    for field, value in updates.items():
+    user = r.one("user", id=user_id, deleted_at=None)
+    ensure(user, "用户不存在或已删除")
+    allow(
+        (own_password and user.id == platform.user.id) or not can(r, user, "manage"),
+        "此接口不能变更管理员",
+    )
+    return user
+
+
+def edit_user(platform, user_id, data):
+    user = managed_user(platform, user_id)
+    for field, value in changes(data).items():
         setattr(user, field, value)
     user.updated_at = now()
-    r.audit(platform.user, "update" if user.is_active else "disable", "user", user.id)
-    return public(r, user)
+    action = "update" if user.is_active else "disable"
+    platform.r.audit(platform.user, action, "user", user.id)
+    return public(platform.r, user)
+
+
+def reset_password(platform, user_id, data):
+    user = managed_user(platform, user_id, own_password=True)
+    ensure(set(data) == {"password"}, "仅支持重置密码")
+    user.password_hash = generate_password_hash(password(data["password"]))
+    user.updated_at = now()
+    platform.r.audit(platform.user, "reset_password", "user", user.id)
+
+
+def delete_user(platform, user_id):
+    user = managed_user(platform, user_id)
+    r = platform.r
+    # Keep the UUID and all historical foreign keys. A reused login gets a new owner.
+    user.deleted_at = user.updated_at = now()
+    user.is_active = 0
+    user.login_name = "deleted " + uid()
+    user.employee_no = user.department_id = user.email = None
+    user.display_name = "已删除用户"
+    user.password_hash = "!"
+    for table in ("user_role", "resource_permission"):
+        for row in r.find(table, user_id=user.id):
+            r.remove(row)
+    r.audit(platform.user, "delete", "user", user.id)
