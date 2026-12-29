@@ -3,27 +3,34 @@ import secrets
 from pathlib import Path
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from itsdangerous import BadData, URLSafeTimedSerializer
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, DataError, IntegrityError
 
-from server.database.models import ServerDatabase
+from server.database.oceanbase import db_error_code, open_database
 from server.repository.unit import Unit
-from server.router.api import api
-from server.service.distribution import signing_key
+from server.router.api import api, package_failure
+from server.service.distribution import PackageError, signing_key
 from server.service.platform import bootstrap
 from shared.database import now
 
 
-def create_app(home=None, password=None):
+def create_app(home=None, password=None, *, standalone=False):
     load_dotenv(Path(__file__).with_name(".env"))
-    if os.getenv("WF_ENV", "dev") != "dev":
-        raise RuntimeError("仅提供 SQLite 开发实现，禁止测试/生产环境静默回退")
-    if os.getenv("WF_HOST", "127.0.0.1") not in {"127.0.0.1", "localhost", "::1"}:
+    env = os.getenv("WF_ENV", "dev")
+    if env not in {"dev", "test", "prod"}:
+        raise RuntimeError("WF_ENV 可选 dev、test、prod")
+    if env != "dev" or os.getenv("WF_HOST", "127.0.0.1") not in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }:
         if (password or os.getenv("WF_ADMIN_PASSWORD")) == "Admin123":
-            raise RuntimeError("开发默认口令仅限回环地址")
+            raise RuntimeError("开发默认口令仅限开发环境回环地址")
     app = Flask(__name__, static_folder=None)
-    app.db = ServerDatabase(home or os.getenv("WF_SERVER_HOME", "var/server"))
+    app.db = open_database(
+        home or os.getenv("WF_SERVER_HOME", "var/server"), standalone=standalone
+    )
     app.config.update(
         MAX_CONTENT_LENGTH=100 * 1024 * 1024,
         TICKET_TTL=int(os.getenv("WF_TICKET_TTL", "300")),
@@ -57,11 +64,36 @@ def create_app(home=None, password=None):
         if isinstance(exc, PermissionError):
             return jsonify(error=str(exc)), 403
         if isinstance(exc, IntegrityError):
-            if "UNIQUE constraint failed: t_user.login_name" in str(exc.orig):
+            detail = str(exc.orig)
+            duplicate = db_error_code(exc) == 1062
+            if "UNIQUE constraint failed: t_user.login_name" in detail or (
+                duplicate and "login_name" in detail
+            ):
                 return jsonify(error="登录账号已存在"), 409
-            if "UNIQUE constraint failed: t_user.employee_no" in str(exc.orig):
+            if "UNIQUE constraint failed: t_user.employee_no" in detail or (
+                duplicate and "employee_no" in detail
+            ):
                 return jsonify(error="工号已存在"), 409
             return jsonify(error="重复提交或违反数据约束"), 409
+        if isinstance(exc, DataError):
+            return (
+                jsonify(error="字段超出允许范围，请检查名称、节点标识或路径长度"),
+                400,
+            )
+        packaging = request.endpoint == "api.download" or (
+            request.endpoint == "api.manage" and request.view_args.get("op") == "prepare"
+        )
+        if isinstance(exc, DBAPIError):
+            app.logger.error(
+                "database request failed backend=%s code=%s",
+                app.db.backend,
+                db_error_code(exc),
+            )
+            if packaging:
+                return package_failure(PackageError(
+                    "PACKAGE_DB", "分发存储暂时不可用，请稍后重试", "-", exc
+                ))
+            return jsonify(error="数据库访问失败，请刷新并核对操作结果"), 503
         if isinstance(
             exc,
             (
@@ -74,6 +106,10 @@ def create_app(home=None, password=None):
             ),
         ):
             return jsonify(error=str(exc)[:240]), 400
+        if packaging:
+            return package_failure(PackageError(
+                "PACKAGE_INTERNAL", "下载失败，请将错误编号提供给管理员", "-", exc, 500
+            ))
         app.logger.exception("request failed")
         return jsonify(error="内部错误"), 500
 
@@ -91,6 +127,7 @@ if __name__ == "__main__":
     from waitress import serve
 
     app = create_app()
+    print("当前数据库", app.db.backend, flush=True)
     print(
         "服务端公钥（请独立分发给客户端）",
         app.signing_key.public_key().public_bytes_raw().hex(),

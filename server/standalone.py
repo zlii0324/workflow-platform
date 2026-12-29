@@ -32,7 +32,7 @@ def main():
         if not line:
             return
         password = json.loads(line)["password"]
-    app = create_app(home=home, password=password)
+    app = create_app(home=home, password=password, standalone=True)
     server = create_server(app, host="127.0.0.1", port=port, threads=4)
     send(ready=True, port=port, publicKey=app.signing_key.public_key().public_bytes_raw().hex())
 

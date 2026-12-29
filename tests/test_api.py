@@ -106,6 +106,11 @@ class ServiceTests(unittest.TestCase):
             Remote("http://localhost", "00" * 32).receive(self.local, raw, entry)
         conn.receive(self.local, raw, entry)
         self.assertEqual(len(self.local.action({"action": "list"})), 1)
+        published = self.local.action(dict(action="inspect", **entry))["items"]
+        library = self.call("library", None, self.member)["items"]
+        name = next(row["owner_name"] for row in library if row["id"] == entry["id"])
+        self.assertTrue(name)
+        self.assertEqual({p["publisher_name"] for p in published}, {name})
         with self.assertRaises(ValueError):
             self.local.action(dict(action="get", **self.items[0]))
         inputs = {"text": " Hello    world "}
@@ -121,6 +126,60 @@ class ServiceTests(unittest.TestCase):
             self.local.action(
                 dict(action="run", **self.items[0], inputs=inputs, confirmed=True)
             )
+
+    def test_upgrade_legacy_publisher_without_losing_resources(self):
+        root = self.local.db.home
+        original = self.local.action({"action": "seed"})
+        self.local.db.engine.dispose()
+        with closing(sqlite3.connect(root / "client.db")) as db:
+            db.execute("ALTER TABLE t_local_origin DROP COLUMN publisher_name")
+        for _ in range(2):
+            reopened = Local(root)
+            try:
+                self.assertEqual(reopened.action({"action": "list"}), original)
+                result = reopened.action(dict(action="inspect", **original[0]))
+                self.assertTrue(result["items"])
+                self.assertIsNone(result["items"][0]["publisher_name"])
+            finally:
+                reopened.db.engine.dispose()
+
+    def test_package_failures_are_correlated_and_rollback_ticket(self):
+        self.review()
+        self.grant()
+        with self.assertLogs("server.service.distribution", level="ERROR") as log:
+            with patch("server.service.distribution.publish", side_effect=OSError(28, "disk")):
+                failure = self.call(self.entry + "prepare", {}, self.member, 503)
+            self.assertEqual(failure["code"], "PACKAGE_WRITE")
+            ticket = self.call(self.entry + "prepare", {}, self.member)
+            package = next((self.app.db.home / "packages").glob("*.zip"))
+            data = package.read_bytes()
+            package.unlink()
+            missing = self.call("download", ticket, self.member, 410)
+            self.assertEqual(missing["code"], "PACKAGE_MISSING")
+            package.write_bytes(b"broken")
+            self.assertEqual(self.call("download", ticket, self.member, 409)["code"], "PACKAGE_CORRUPT")
+            with patch.object(Path, "read_bytes", side_effect=PermissionError(13, "denied")):
+                self.assertEqual(self.call("download", ticket, self.member, 503)["code"], "PACKAGE_READ")
+            package.write_bytes(data)
+            self.assertEqual(self.call("download", ticket, self.member), data)
+            self.call("download", ticket, self.member, 403)
+        persistent = (self.app.db.home / "logs" / "downloads.log").read_text("utf-8")
+        self.assertIn(missing["reference"], persistent)
+        self.assertIn(missing["reference"], str(log.output))
+        for secret in (self.member, ticket["ticket"], str(package)):
+            self.assertNotIn(secret, str(log.output))
+            self.assertNotIn(secret, persistent)
+
+    def test_unexpected_package_error_has_sanitized_reference(self):
+        with self.assertLogs("server.service.distribution", level="ERROR"):
+            with patch("server.router.api.redeem", side_effect=RuntimeError("hidden data")):
+                failure = self.call("download", {"ticket": "private"}, self.admin, 500)
+        log = (self.app.db.home / "logs" / "downloads.log").read_text("utf-8")
+        self.assertIn(failure["reference"], log)
+        self.assertIn("RuntimeError", log)
+        self.assertIn("server.router.api:", log)
+        self.assertNotIn("hidden data", log)
+        self.assertNotIn("private", log)
 
     def test_high_risk(self):
         self.review(True)

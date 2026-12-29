@@ -3,6 +3,9 @@
 import base64
 import hashlib
 import io
+import logging
+import threading
+from logging.handlers import RotatingFileHandler
 import zipfile
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -11,6 +14,61 @@ from server.service.platform import allow
 from shared.database import now, uid
 from shared.files import publish
 from shared.protocol import canonical, digest, ensure, key
+
+
+_log_lock = threading.Lock()
+
+
+def record_failure(home, exc):
+    """A bounded, sanitized trail also available to standalone installations."""
+    log = logging.getLogger(__name__)
+    log.error(exc.diagnostic)
+    with _log_lock:
+        try:
+            folder = home / "logs"
+            folder.mkdir(mode=0o700, exist_ok=True)
+            file = folder / "downloads.log"
+            if folder.is_symlink() or folder.is_junction() or file.is_symlink():
+                return
+            handler = RotatingFileHandler(
+                file, maxBytes=1024 * 1024, backupCount=3, encoding="utf-8"
+            )
+            try:
+                entry = log.makeRecord(
+                    log.name, logging.ERROR, "", 0, exc.diagnostic, (), None
+                )
+                handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+                handler.handle(entry)
+            finally:
+                handler.close()
+        except OSError:
+            # A full disk must not hide the initial storage failure.
+            log.warning("Unable to persist download diagnostics")
+
+
+class PackageError(Exception):
+    """Public, correlated package errors without internal paths or ticket values."""
+
+    def __init__(self, code, msg, distribution, exc=None, status=503):
+        self.code = code
+        self.reference = uid()[:12]
+        self.status = status
+        cause = type(exc).__name__ if exc else "checksum"
+        # Keep only project module names and line numbers. Do not log local
+        # variables, source lines, request data, filesystem paths or SQL.
+        frames = []
+        trace = getattr(exc, "__traceback__", None)
+        while trace:
+            module = trace.tb_frame.f_globals.get("__name__", "")
+            if module.startswith(("server.", "shared.")):
+                frames.append(f"{module}:{trace.tb_lineno}")
+            trace = trace.tb_next
+        self.diagnostic = (
+            f"package failure code={code} ref={self.reference} distribution={distribution} "
+            f"cause={cause} errno={getattr(exc, 'errno', None)} "
+            f"source={','.join(frames[-5:]) or '-'}"
+        )
+        super().__init__(f"{msg}（{code} · {self.reference}）")
 
 
 def signing_key(home):
@@ -109,8 +167,11 @@ def prepare(platform, vid, k, home, ttl, retention):
     )
     r.audit(user, "package", "distribution", mid)
     directory = home / "packages"
-    directory.mkdir(exist_ok=True)
-    publish(directory / package, blob.getvalue())
+    try:
+        directory.mkdir(exist_ok=True)
+        publish(directory / package, blob.getvalue())
+    except OSError as exc:
+        raise PackageError("PACKAGE_WRITE", "无法生成执行包，请管理员检查存储空间和权限后重试", mid, exc) from exc
     return {"ticket": ticket.ticket_uuid, "valid_until": ticket.valid_until}
 
 
@@ -125,7 +186,13 @@ def redeem(platform, ticket, home):
         and r.consume(ticket, now()),
         "凭证无效、已撤销或过期",
     )
-    payload = (home / "packages" / (dist.id + ".zip")).read_bytes()
-    ensure(hashlib.sha256(payload).hexdigest() == dist.package_hash, "执行包损坏")
+    try:
+        payload = (home / "packages" / (dist.id + ".zip")).read_bytes()
+    except FileNotFoundError as exc:
+        raise PackageError("PACKAGE_MISSING", "执行包已丢失，请重新下载", dist.id, exc, 410) from exc
+    except OSError as exc:
+        raise PackageError("PACKAGE_READ", "执行包暂时无法读取，请稍后重试", dist.id, exc) from exc
+    if hashlib.sha256(payload).hexdigest() != dist.package_hash:
+        raise PackageError("PACKAGE_CORRUPT", "执行包损坏，请重新下载", dist.id, status=409)
     r.audit(platform.user, "download", "distribution", dist.id)
     return payload

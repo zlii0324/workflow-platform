@@ -6,6 +6,7 @@ from shared.database import Database
 
 class ServerDatabase(Database):
     side = "server"
+    backend = "sqlite"
 
     def resources(self, session):
         return ServerResources(session, self)

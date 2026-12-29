@@ -1,5 +1,6 @@
 import re
 
+from sqlalchemy import select
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from server.schema.user import changes, password
@@ -66,7 +67,7 @@ def create_user(r, data, admin=False):
     return user
 
 
-def authenticate(r, data):
+def authenticate(r, data, session_id):
     login, pwd = data.get("login"), data.get("password")
     allow(text(login) and text(pwd), "账号或密码错误")
     user = r.one("user", login_name=login.strip().lower(), deleted_at=None)
@@ -74,7 +75,7 @@ def authenticate(r, data):
         user and user.is_active and check_password_hash(user.password_hash, pwd),
         "账号或密码错误",
     )
-    r.audit(user, "login", "user", user.id)
+    r.audit(user, "login", "session", session_id)
     return user
 
 
@@ -137,6 +138,19 @@ class Platform:
         return self.repo.load(res.resource_uuid, v.version_no)
 
     def rows(self):
+        if self.admin:
+            # The admin is allowed to see every version. Fetch all latest review
+            # states in one pass instead of two extra round trips per version.
+            review = self.r.t["t_review"]
+            latest = {}
+            for vid, status in self.r.s.execute(
+                select(review.version_id, review.status).order_by(review.round_no.desc())
+            ):
+                latest.setdefault(vid, status)
+            return [
+                dict(row, review=latest.get(row["id"], "unreviewed"))
+                for row in self.repo.list()
+            ]
         result = []
         for row in self.repo.list():
             v = self.r.get("resource_version", row["id"])
@@ -325,11 +339,13 @@ class Platform:
                 )
                 basis = "delegated"
                 gid = grant.id
+            owner = self.r.get("user", res.owner_id)
             entry = dict(
                 uuid=spec["uuid"],
                 version=spec["version"],
                 hash=v.content_hash,
-                owner=self.r.get("user", res.owner_id).user_uuid,
+                owner=owner.user_uuid,
+                owner_name=owner.display_name,
             )
             items[v.id] = (entry, spec)
             if path:

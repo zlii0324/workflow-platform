@@ -29,6 +29,10 @@ def uid():
 def _map(bind):
     m = MetaData()
     m.reflect(bind=bind)
+    return map_tables(m)
+
+
+def map_tables(m):
     reg = registry(metadata=m)
     result = {}
     for table in m.tables.values():
@@ -96,7 +100,8 @@ class Database:
     side: str
     upgrade = None
 
-    def __init__(self, home):
+    @contextmanager
+    def prepare_home(self, home):
         self.home = Path(home).expanduser().resolve()
         self.root = self.home / "steps"
         self.file = self.home / (self.side + ".db")
@@ -108,7 +113,9 @@ class Database:
         other = self.home / ("server.db" if self.side == "client" else "client.db")
 
         def check_home():
-            if other.exists():
+            if other.exists() or (
+                self.side == "client" and (self.home / ".workflow-server").exists()
+            ):
                 raise ValueError("客户端和服务端必须使用不同的数据目录")
 
         check_home()  # Leave an incompatible legacy directory untouched.
@@ -118,8 +125,12 @@ class Database:
         with closing(sqlite3.connect(guard, timeout=20, isolation_level=None)) as lock:
             lock.execute("BEGIN IMMEDIATE")
             check_home()
-            initialize(self.file, self.side, self.upgrade)
+            yield
             self.root.mkdir(mode=0o700, exist_ok=True)
+
+    def __init__(self, home):
+        with self.prepare_home(home):
+            initialize(self.file, self.side, self.upgrade)
         self.engine = create_engine(
             URL.create("sqlite", database=str(self.file)),
             connect_args={"timeout": 20, "check_same_thread": False},

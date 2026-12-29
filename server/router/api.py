@@ -1,12 +1,17 @@
+import json
+import os
+import secrets
 from functools import wraps
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import psutil
 from flask import Blueprint, Response, current_app, g, jsonify, request
+from sqlalchemy import select
 
 from server.repository.unit import Unit
 from server.service import departments, exchange, prompts
-from server.service.distribution import permit, prepare, redeem
+from server.service.distribution import PackageError, permit, prepare, record_failure, redeem
 from server.service.platform import (
     Platform,
     allow,
@@ -20,6 +25,12 @@ from server.service.platform import (
 from shared.database import uid
 
 api = Blueprint("api", __name__)
+
+
+@api.errorhandler(PackageError)
+def package_failure(exc):
+    record_failure(current_app.db.home, exc)
+    return jsonify(error=str(exc), code=exc.code, reference=exc.reference), exc.status
 
 
 def data():
@@ -39,29 +50,48 @@ def auth(func):
         user_id, stamp, g.session_id = app.tokens.loads(token[7:], max_age=3600)
         with app.db.session(write=request.method != "GET") as s:
             unit = Unit(app.db, s)
-            # Session IDs are random per login. Revocation survives a restart with WF_SECRET.
-            if unit.one(
-                "audit_log",
-                action_code="logout",
-                target_type="session",
-                target_key=g.session_id,
-            ):
+            # A valid signature alone is insufficient. Require an issued session
+            # bound to this principal, without a matching revocation.
+            log = unit.t["t_audit_log"]
+            events = set(
+                s.scalars(
+                    select(log.action_code).where(
+                        log.actor_id == user_id,
+                        log.target_type == "session",
+                        log.target_key == g.session_id,
+                        log.outcome == "success",
+                        log.action_code.in_(("login", "logout")),
+                    )
+                )
+            )
+            if "logout" in events:
                 return jsonify(error="会话已注销，请重新登录"), 401
+            if "login" not in events:
+                return jsonify(error="会话不存在，请重新登录"), 401
             user = unit.one("user", id=user_id, deleted_at=None)
             allow(
                 user and user.is_active and user.updated_at == stamp,
                 "会话已失效，请重新登录",
             )
-            return func(Platform(unit, user), *args, **kwargs)
+            platform = Platform(unit, user)
+            if request.headers.get("X-Workflow-Admin") == "1":
+                allow(platform.admin, "此账号没有管理员权限")
+            return func(platform, *args, **kwargs)
 
     return wrapped
 
 
 @api.get("/")
 def index():
-    return Response(
-        Path(__file__).with_name("admin.html").read_text("utf-8"), mimetype="text/html"
+    nonce = secrets.token_urlsafe(24)
+    html = Path(__file__).with_name("admin.html").read_text("utf-8")
+    response = Response(html.replace("ADMIN_SCRIPT_NONCE", nonce), mimetype="text/html")
+    response.headers["Content-Security-Policy"] = (
+        f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; img-src 'self'; form-action 'none'; "
+        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     )
+    return response
 
 
 @api.get("/api/health")
@@ -73,10 +103,14 @@ def health():
 def login():
     with current_app.db.session(write=True) as s:
         r = Unit(current_app.db, s)
-        u = authenticate(r, data())
+        session_id = uid()
+        u = authenticate(r, data(), session_id)
+        profile = public(r, u)
+        if request.headers.get("X-Workflow-Admin") == "1":
+            allow(profile["admin"], "此账号没有管理员权限")
         return dict(
-            token=current_app.tokens.dumps([u.id, u.updated_at, uid()]),
-            user=public(r, u),
+            token=current_app.tokens.dumps([u.id, u.updated_at, session_id]),
+            user=profile,
             public_key=current_app.signing_key.public_key().public_bytes_raw().hex(),
         )
 
@@ -92,6 +126,39 @@ def me(p):
 def logout(p):
     p.r.audit(p.user, "logout", "session", g.session_id)
     return {"ok": True}
+
+
+@api.get("/api/admin/environments")
+@auth
+def environments(p):
+    """Only explicitly configured HTTPS origins or local development servers."""
+    allow(p.admin)
+    items = []
+    try:
+        entries = json.loads(os.getenv("WF_ADMIN_ENVIRONMENTS") or "{}")
+        if not isinstance(entries, dict):
+            raise ValueError
+        for label, origin in entries.items():
+            if not label.strip() or not isinstance(origin, str):
+                raise ValueError
+            url = urlsplit(origin)
+            local = url.hostname in {"127.0.0.1", "localhost", "::1"}
+            if (
+                not url.hostname
+                or not (url.scheme == "https" or (local and url.scheme == "http"))
+                or url.username is not None
+                or url.path not in {"", "/"}
+                or url.query
+                or url.fragment
+                or "\\" in origin
+                or url.port == 0
+                or any(c.isspace() for c in origin)
+            ):
+                raise ValueError
+            items.append(dict(label=label.strip(), origin=origin.rstrip("/")))
+    except ValueError:
+        return jsonify(error="请检查服务端 WF_ADMIN_ENVIRONMENTS 配置"), 500
+    return dict(items=items)
 
 
 @api.route("/api/departments", methods=["GET", "POST"])
