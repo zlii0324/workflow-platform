@@ -109,7 +109,8 @@ test('未登录或会话失效均禁止读取、修改、测试和重置个人 A
 
 test('普通用户的密钥加密保存，配置按账号与登录服务隔离，保存后预览立即生效',async t=>{
   const {config,calls}=await model(t)
-  const {login,ok,restart,files,sent,vault}=setup(t)
+  const device={WF_LLM_TIMEOUT_SECONDS:'1200'}
+  const {login,ok,restart,files,sent,vault}=setup(t,device)
   await login()
   const defaults=await ok('llmSettings')
   assert.equal(defaults.custom,false)
@@ -121,6 +122,12 @@ test('普通用户的密钥加密保存，配置按账号与登录服务隔离�
   const preview=await ok('llmPreview',{kind:'step',turns:['整理工单摘要']})
   assert.equal(preview.settings.endpoint,config.baseUrl+'/chat/completions')
   assert.equal(preview.body.model,config.model)
+  assert.equal(preview.timeoutSeconds,1200)
+  device.WF_LLM_TIMEOUT_SECONDS='2700'
+  const updated=await ok('llmPreview',{kind:'step',turns:['整理工单摘要']})
+  assert.equal(updated.timeoutSeconds,2700)
+  assert.notEqual(updated.digest,preview.digest)
+  assert.deepEqual(updated.body,preview.body)
   assert.equal(calls.length,0)
   await ok('list')
   await ok('run',{uuid:'test',version:'1.0.0',inputs:{}})
@@ -249,4 +256,36 @@ test('等待主机确认期间切换账号，迟到的确认不得保存设置',
   assert.equal((await pending).ok,false)
   assert.equal((await ok('llmSettings')).custom,false)
   assert.deepEqual(files(),[])
+})
+
+test('OpenCode 只读取首个 provider 的指定字段，暂存密钥不跨 IPC 或跟随新主机',async t=>{
+  const {createAiSettings}=await import('../ai-settings.cjs')
+  const {mkdirSync,writeFileSync}=await import('node:fs')
+  const home=mkdtempSync(join(tmpdir(),'workflow-opencode-'))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const dir=join(home,'.config','opencode')
+  mkdirSync(dir,{recursive:true})
+  const file=join(dir,'opencode.json')
+  const vault=[]
+  const settings=createAiSettings({dir:join(home,'site','user'),openCodeHome:home,confirmHost:async()=>true,
+    safeStorage:{isEncryptionAvailable:()=>true,encryptString:v=>Buffer.from(String(vault.push(v)-1)),decryptString:b=>vault[+b.toString()]}})
+  const read=()=>settings.handle({action:'llmSettingsOpenCode'},()=>true)
+  await assert.rejects(read(),/找不到/)
+  const provider={first:{options:{apiKey:personal,baseUrl:'https://ignored.example'},model:'wrong'},second:{options:{apiKey:device,baseURL:'https://ignored.example'}}}
+  writeFileSync(file,JSON.stringify({provider}))
+  await assert.rejects(read(),/baseURL/)
+  provider.first.options.baseURL='https://first.example/v1'
+  writeFileSync(file,JSON.stringify({provider}))
+  const staged=await read()
+  noSecrets(JSON.stringify(staged))
+  assert.equal(staged.model,'DeepSeek-V4.1-Flash')
+  assert.equal(staged.baseUrl,'https://first.example/v1')
+  assert.equal(settings.environment().WF_LLM_API_KEY,undefined)
+  const save={...staged,action:'llmSettingsSave'}
+  await assert.rejects(settings.handle({...save,baseUrl:'https://other.example'},()=>true),/重新读取/)
+  const saved=await settings.handle(save,()=>true)
+  assert.ok(saved.hasKey)
+  assert.equal(settings.environment().WF_LLM_API_KEY,personal)
+  noSecrets(readFileSync(join(home,'site','user','ai-settings.json'),'utf8'))
+  await assert.rejects(settings.handle(save,()=>true),/重新读取/)
 })

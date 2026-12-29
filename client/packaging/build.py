@@ -31,6 +31,7 @@ CLIENT_SOURCES = (
     "client/engine/*.py",
     "client/demos/*.py",
     "client/migration/client.sql",
+    "client/migration/client_v12_publisher.sql",
     "shared/*.py",
 )
 SERVER_SOURCES = (
@@ -97,15 +98,29 @@ EXCEL_WHEELS = {
 }
 
 
+def compiled_ui_exists(ui):
+    return all(
+        (ui / "dist" / filename).is_file()
+        for filename in ("index.html", "graph.cjs", "llm-agent.cjs")
+    )
+
+
 def common(resources, site, target, cache, ui=CLIENT, *, standalone=False):
+    if not compiled_ui_exists(ui):
+        raise ValueError("Missing compiled UI, graph.cjs or llm-agent.cjs. Run npm run build first.")
     app = resources / "app"
     app.mkdir()
     (resources / "default_app.asar").unlink(missing_ok=True)
     shutil.copytree(ui / "dist", app / "dist", ignore=EXCLUDE)
+    # The prebuilt agent includes its own network library, even in an offline kit.
+    (app / "dist/llm-agent.cjs").rename(app / "llm-agent.cjs")
     shutil.copy2(CLIENT / "settings.example.env", app)
     for name in (
         "main.cjs",
+        "reader.cjs",
+        "local-settings.cjs",
         "ai-settings.cjs",
+        "ai-revision.cjs",
         "llm.cjs",
         "prompts.cjs",
         "preload.cjs",
@@ -156,7 +171,7 @@ def common(resources, site, target, cache, ui=CLIENT, *, standalone=False):
     modules = ui / ("node_modules" if ui == CLIENT else "notices")
     licenses = resources / "licenses"
     licenses.mkdir()
-    for module in ("react", "react-dom", "scheduler", "lucide-react", "electron"):
+    for module in ("react", "react-dom", "scheduler", "lucide-react", "electron", "undici"):
         folder = modules / module
         package = json.loads((folder / "package.json").read_bytes())
         records.append(
@@ -389,6 +404,8 @@ def windows(work, cache, ui=CLIENT, *, standalone=False):
             archive.testzip()
             or "resources/backend/client/engine/cli.py" not in files
             or "resources/app/dist/index.html" not in files
+            or "resources/app/dist/graph.cjs" not in files
+            or "resources/app/llm-agent.cjs" not in files
             or ("resources/backend/server/app.py" in files) != standalone
         ):
             raise ValueError("Damaged installer")
@@ -420,7 +437,7 @@ if __name__ == "__main__":
         if args.platform != "windows":
             parser.error("--prebuilt-ui supports Windows only")
         ui = args.cache.resolve() / "ui"
-        if not (ui / "dist/index.html").is_file() or not (ui / "notices").is_dir():
+        if not compiled_ui_exists(ui) or not (ui / "notices").is_dir():
             parser.error("Incomplete offline UI. Check --cache and the kit manifest.")
     else:
         run(shutil.which("npm") or "npm", "run", "build", cwd=CLIENT)

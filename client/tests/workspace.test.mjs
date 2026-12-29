@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
+import {randomUUID} from 'node:crypto'
+import {tmpdir} from 'node:os'
 import {createWorkspace} from '../workspace.cjs'
 
 const alice = {uuid:'08e82bec-6167-4c85-9e4a-308ae30d0738',login:'alice',is_active:true}
@@ -14,6 +16,7 @@ function setup(options={}) {
     async fetchImpl(url,req) {
       http.push({url,...req})
       if (state.offline) throw Error('offline')
+      if (url.endsWith('/prompts')) return Response.json({items:[]})
       return Response.json({user:state.user,token:'private'},{status:state.status})
     },
     async send(req,dir) { sent.push({req,dir}); return {ok:true,data:[]} },
@@ -186,4 +189,182 @@ test('载入示例仅转发允许的示例名，保留原默认接口，不能�
   for(const demo of ['all',null,{},['title']])assert.equal((await request({action:'seed',demo})).ok,false)
   assert.equal(sent.length,4)
   assert.ok(http.every(entry=>entry.url.endsWith('/login')||entry.url.endsWith('/me')))
+})
+
+test('防连点独立于界面确认，重复操作在发送前被拦截，失败后可以重试',async()=>{
+  let calls=0
+  const pending=Promise.withResolvers()
+  const {request}=setup({send:async()=>{calls++;return pending.promise}})
+  await request(login)
+  const op={action:'download',id:'one'}
+  const first=request(op)
+  assert.equal((await request(op)).code,'BUSY')
+  pending.resolve({ok:false,error:'网络中断'})
+  assert.equal((await first).ok,false)
+  assert.equal(calls,1)
+  await request(op)
+  assert.equal(calls,2)
+})
+
+test('连接设置只允许受控字段，用户不能修改管理员配置，离线不提升权限',async()=>{
+  const scopes=[]
+  const {request,state}=setup({localSettings:async(req,admin)=>{scopes.push(admin);return {}}})
+  assert.ok((await request({action:'localSettings'})).ok)
+  assert.equal((await request({action:'localSettingsPick'})).code,'AUTH_REQUIRED')
+  await request(login)
+  assert.equal((await request({action:'localSettings'})).ok,false)
+  state.user={...alice,admin:true}
+  await request({action:'localSettings'})
+  state.offline=true
+  assert.equal((await request({action:'localSettingsSave'})).ok,false)
+  assert.deepEqual(scopes,[false,true])
+})
+
+test('写入本机配置前再次验证管理员身份，权限变化即停止',async()=>{
+  const {request,state}=setup({localSettings:async(req,admin,dir,authorize)=>{
+    assert.ok(admin)
+    state.user={...alice,admin:false}
+    return {authorized:await authorize()}
+  }})
+  state.user={...alice,admin:true}
+  await request(login)
+  const result=await request({action:'localSettingsSave',changes:{WF_OUTPUT_DIR:'/test'}})
+  assert.equal(result.data.authorized,false)
+})
+
+test('打开本地库仅做一次在线校验，详情只能取自当前可见列表，部分读取失败保留列表',async()=>{
+  const rows=[{uuid:'visible',version:'1.0.0',kind:'step'}]
+  const {request,http}=setup({send:async payload=>{
+    if(payload.action==='list')return {ok:true,data:rows}
+    assert.deepEqual(payload,{action:'get',uuid:'visible',version:'1.0.0'})
+    return {ok:false,error:'文件损坏'}
+  }})
+  await request(login)
+  assert.deepEqual((await request({action:'browse',uuid:'hidden',version:'1.0.0'})).data,{items:rows,error:'文件损坏'})
+  assert.equal(http.filter(x=>x.url.endsWith('/me')).length,1)
+  assert.deepEqual((await request({action:'browse',kind:'assistant'})).data,{items:rows})
+})
+
+test('只合并同一账号同时发起的读取校验，后续请求和写入独立校验',async()=>{
+  const {request,http,state}=setup()
+  await request(login)
+  await Promise.all([request({action:'get'}),request({action:'list'}),request({action:'seed'})])
+  assert.equal(http.filter(x=>x.url.endsWith('/me')).length,2)
+  state.status=403
+  assert.equal((await request({action:'get'})).code,'AUTH_REQUIRED')
+})
+
+const cancel={action:'llmCancel'}
+function generationSetup(t,fetchModel,options={}){
+  t.mock.method(globalThis,'fetch',fetchModel)
+  const workspace=setup({
+    home:path.join(tmpdir(),randomUUID()),
+    llmEnv:{WF_LLM_BASE_URL:'http://127.0.0.1:1/v1'},...options
+  })
+  async function preview(){
+    const req={kind:'step',turns:['整理标题']}
+    const reply=await workspace.request({...req,action:'llmPreview'})
+    assert.ok(reply.ok,reply.error)
+    return {...req,action:'llmGenerate',digest:reply.data.digest,consent:true,allowRetry:true}
+  }
+  return {...workspace,preview}
+}
+
+test('取消生成只中止当前请求，无需联网，保留授权检查与防连点，结束后可重试',async t=>{
+  const started=Promise.withResolvers()
+  let calls=0
+  const {request,http,sent,preview}=generationSetup(t,async(_url,{signal})=>{
+    if(++calls===1){
+      started.resolve(signal)
+      return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+    }
+    return Response.json({choices:[{message:{content:'{"question":"请说明输出格式。"}'}}]})
+  })
+  assert.equal((await request(cancel)).code,'AUTH_REQUIRED')
+  await request(login)
+  const generate=await preview()
+  assert.deepEqual(await request(cancel),{ok:true,data:false})
+  assert.match((await request({...generate,consent:false})).error,/确认/)
+  assert.equal(calls,0)
+  const pending=request(generate)
+  const signal=await started.promise
+  const count=http.length
+  assert.equal((await request(generate)).code,'BUSY')
+  assert.equal((await request({action:'localSettingsSave'})).code,'BUSY')
+  assert.deepEqual(await request(cancel),{ok:true,data:true})
+  assert.ok(signal.aborted)
+  assert.deepEqual(await request(cancel),{ok:true,data:false})
+  const result=await pending
+  assert.equal(result.code,'CANCELLED')
+  assert.match(result.error,/仍可能产生费用/)
+  assert.equal(http.length,count)
+  assert.equal(sent.length,0)
+  assert.equal(calls,1)
+  assert.ok((await request(generate)).ok)
+  assert.equal(calls,2)
+})
+
+test('校验账号时可立即取消生成，不能降级为离线后继续请求模型',async t=>{
+  const checks=[]
+  let calls=0
+  const {request}=generationSetup(t,async()=>{calls++},{
+    async fetchImpl(url,{signal}){
+      if(url.endsWith('/login'))return Response.json({user:alice,token:'test'})
+      checks.push(signal)
+      return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+    }
+  })
+  await request(login)
+  const pending=request({action:'llmGenerate',kind:'step',turns:['整理标题']})
+  assert.deepEqual(await request(cancel),{ok:true,data:true})
+  assert.equal(checks.length,1)
+  assert.ok(checks[0].aborted)
+  assert.equal((await pending).code,'CANCELLED')
+  assert.equal(calls,0)
+})
+
+test('等待本机候选时可取消，迟到的读取结果不会继续触发网络请求',async t=>{
+  const started=Promise.withResolvers(),late=Promise.withResolvers()
+  let calls=0
+  const {request,http}=generationSetup(t,async()=>{calls++},{
+    send(req){started.resolve(req);return late.promise}
+  })
+  await request(login)
+  const pending=request({action:'llmGenerate',kind:'workflow',turns:['整理标题'],consent:true})
+  assert.equal((await started.promise).action,'llmCandidates')
+  const count=http.length
+  assert.deepEqual(await request(cancel),{ok:true,data:true})
+  assert.equal((await pending).code,'CANCELLED')
+  late.resolve({ok:true,data:[]})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(http.length,count)
+  assert.equal(calls,0)
+})
+
+test('退出时中止旧账号生成，未返回的旧请求不阻塞或清除新会话的生成',async t=>{
+  const tasks=[0,1].map(()=>({started:Promise.withResolvers(),reply:Promise.withResolvers()}))
+  let calls=0
+  const {request,state,preview}=generationSetup(t,async(_url,{signal})=>{
+    const task=tasks[calls++]
+    task.started.resolve(signal)
+    return task.reply.promise // Simulate a late response even after abort.
+  })
+  await request(login)
+  const old=request(await preview())
+  const first=await tasks[0].started.promise
+  await request({action:'logout'})
+  assert.ok(first.aborted)
+  state.user=bob
+  await request({...login,login:'bob'})
+  const generate=await preview()
+  const next=request(generate)
+  const second=await tasks[1].started.promise
+  tasks[0].reply.resolve(Response.json({choices:[]}))
+  assert.equal((await old).code,'AUTH_REQUIRED')
+  assert.equal((await request(generate)).code,'BUSY')
+  assert.ok(!second.aborted)
+  assert.deepEqual(await request(cancel),{ok:true,data:true})
+  assert.ok(second.aborted)
+  tasks[1].reply.resolve(Response.json({choices:[]}))
+  assert.equal((await next).code,'CANCELLED')
 })

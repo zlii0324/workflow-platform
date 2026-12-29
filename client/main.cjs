@@ -19,10 +19,10 @@ if(!process.env.WF_CONFIG){
   catch(error){if(error.code!=='EEXIST')throw error}
 }
 const depKeys=['WF_WHEELHOUSE','WF_PIP_INDEX_URL','WF_PIP_CERT','WF_PACKAGE_INDEX','WF_PACKAGE_LOCK','WF_DEPENDENCY_TIMEOUT']
-const llmKeys=['WF_LLM_BASE_URL','WF_LLM_MODEL','WF_LLM_PROFILE','WF_LLM_ALLOWED_HOSTS','WF_LLM_API_KEY']
-const clientKeys=['WF_URL','WF_PUBLIC_KEY','WF_CLIENT_HOME','WF_PORT','WF_LOCAL_PORT','WF_PYTHON',...depKeys,...llmKeys]
+const llmKeys=['WF_LLM_BASE_URL','WF_LLM_MODEL','WF_LLM_PROFILE','WF_LLM_ALLOWED_HOSTS','WF_LLM_API_KEY','WF_LLM_TIMEOUT_SECONDS']
+const clientKeys=['WF_OUTPUT_DIR','WF_URL','WF_PUBLIC_KEY','WF_CLIENT_HOME','WF_PORT','WF_LOCAL_PORT','WF_PYTHON',...depKeys,...llmKeys]
 const fileConfig=existsSync(envPath)?parseEnv(readFileSync(envPath,'utf8')):{}
-const config=Object.fromEntries(clientKeys.map(key=>[key,process.env[key]??fileConfig[key]]))
+const configured=Object.fromEntries(clientKeys.map(key=>[key,process.env[key]??fileConfig[key]]))
 // Do not forward credentials or load dotenv files inherited from the server checkout.
 const systemKeys=new Set([
   'PATH','SYSTEMROOT','WINDIR','COMSPEC','PATHEXT','TEMP','TMP','TMPDIR','HOME','USERPROFILE',
@@ -31,27 +31,98 @@ const systemKeys=new Set([
 ])
 const pythonEnv=Object.fromEntries(Object.entries(process.env).filter(([k])=>systemKeys.has(k.toUpperCase())))
 pythonEnv.PYTHON_DOTENV_DISABLED='1'
-// An explicit mirror can only be preceded by an explicitly configured wheelhouse.
-if(packaged&&!config.WF_WHEELHOUSE&&!config.WF_PIP_INDEX_URL&&!config.WF_PACKAGE_INDEX){
-  config.WF_WHEELHOUSE=path.join(data,'wheelhouse')
-  mkdirSync(config.WF_WHEELHOUSE,{recursive:true,mode:0o700})
-  // Respect managed sources and keep an existing wheelhouse untouched.
-  const bundled=path.join(process.resourcesPath,'excel-wheels')
-  if(!config.WF_PACKAGE_LOCK&&existsSync(bundled)&&
-      !readdirSync(config.WF_WHEELHOUSE).some(name=>name.endsWith('.whl'))){
-    config.WF_WHEELHOUSE=bundled
+const config={...configured}
+// Keep this object live for signed-in accounts after saving device settings.
+const llmEnv={}
+function configureSources(){
+  Object.assign(config,configured)
+  for(const key of llmKeys)llmEnv[key]=config[key]
+  // An explicit mirror can only be preceded by an explicitly configured wheelhouse.
+  if(packaged&&!config.WF_WHEELHOUSE&&!config.WF_PIP_INDEX_URL&&!config.WF_PACKAGE_INDEX){
+    config.WF_WHEELHOUSE=path.join(data,'wheelhouse')
+    mkdirSync(config.WF_WHEELHOUSE,{recursive:true,mode:0o700})
+    // Respect managed sources and keep an existing wheelhouse untouched.
+    const bundled=path.join(process.resourcesPath,'excel-wheels')
+    if(!config.WF_PACKAGE_LOCK&&existsSync(bundled)&&
+        !readdirSync(config.WF_WHEELHOUSE).some(name=>name.endsWith('.whl'))){
+      config.WF_WHEELHOUSE=bundled
+    }
   }
 }
+configureSources()
 const localPython=path.join(__dirname,'.venv',process.platform==='win32'?'Scripts/python.exe':'bin/python')
 const python=packaged
   ?path.join(process.resourcesPath,'runtime',process.platform==='win32'?'python.exe':'bin/python3.13')
   :config.WF_PYTHON||(existsSync(localPython)?localPython:'python3.13')
 const flags=['-E','-s','-B','-X','utf8','-m']
 const home=path.resolve(root,config.WF_CLIENT_HOME || (packaged?path.join(data,'client'):path.join(app.getPath('home'),'.workflow-local')))
-let win,workspace,runPipe,server,setup
+let win,workspace,runPipe,service,setup
+const settings=()=>require('./local-settings.cjs')
+const defaultAddress=()=>standalone?'http://127.0.0.1:'+(config.WF_LOCAL_PORT||'18765'):'http://127.0.0.1:'+(config.WF_PORT||'8001')
+let reader
+function stopReader(){reader?.close()}
+function engineEnv(dir){
+  const env={...pythonEnv,WF_CLIENT_HOME:dir,PYTHONUTF8:'1'}
+  for(const k of [...depKeys,'WF_OUTPUT_DIR'])if(config[k])env[k]=config[k]
+  return env
+}
+function dispatchEngine(req,dir){
+  const {createReader,readActions}=require('./reader.cjs')
+  if(!readActions.has(req.action))return send(req,dir)
+  reader??=createReader(account=>spawn(python,[...flags,'client.engine.cli','reader'],{
+    cwd:root,windowsHide:true,env:engineEnv(account),stdio:['pipe','pipe','ignore']
+  }))
+  return reader.read(req,dir)
+}
+async function localSettings(req,admin,dir,authorize){
+  const {describe,validate,writeSettings}=settings()
+  const defaults={WF_URL:defaultAddress(),...(admin?{WF_OUTPUT_DIR:path.join(dir,'outputs')}:{})}
+  if(req.action==='localSettings')return describe(configured,admin,defaults)
+  if(req.action==='localSettingsPick'){
+    if(!admin||!['WF_OUTPUT_DIR','WF_WHEELHOUSE','WF_PIP_CERT'].includes(req.field))throw Error('不支持该路径。')
+    const file=req.field==='WF_PIP_CERT'
+    const result=await dialog.showOpenDialog(win,{title:file?'选择内部 CA 证书':'选择目录',properties:file?['openFile']:['openDirectory','createDirectory']})
+    return result.canceled?null:result.filePaths[0]
+  }
+  const patch=validate(req.changes,configured,admin)
+  const reconnect=['WF_URL','WF_PUBLIC_KEY'].some(k=>k in patch&&patch[k]!==configured[k])
+  const target=settings().checkedValue('WF_URL',(patch.WF_URL??configured.WF_URL)||defaultAddress())
+  const detail=reconnect?'保存后将退出当前会话。下次登录会向 '+target+' 发送账号与密码，请独立核对地址与公钥。':
+    '新配置从下次操作开始生效。'+('WF_LLM_TIMEOUT_SECONDS' in patch?'正在进行的模型请求仍按原超时设置执行。':'请只使用可信的内网源。')
+  const answer=await dialog.showMessageBox(win,{type:'warning',title:'本机配置',message:'确认修改 '+Object.keys(patch).join('、')+'？',
+    detail,buttons:['取消','保存并应用'],defaultId:0,cancelId:0,noLink:true})
+  if(answer.response!==1)return {cancelled:true}
+  // Probe a switch back to the standalone server before replacing a working
+  // remote endpoint. Only activate a ready instance once the file is durable.
+  const embedded=standalone&&!(patch.WF_URL??configured.WF_URL)
+  const staged=reconnect&&embedded&&!service?await launchLocalService():null
+  try{
+    if(admin&&!await authorize())throw Error('会话或管理员权限已失效，未保存本机配置。')
+    writeSettings(envPath,patch,configured)
+  }catch(e){
+    staged?.stop()
+    throw Error(e.code?'无法写入配置，请检查文件权限。':e.message)
+  }
+  Object.assign(configured,patch)
+  configureSources()
+  stopReader()
+  if(reconnect){
+    await workspace.logout()
+    if(embedded){
+      service=staged||service
+      service.activate()
+    }else{
+      service?.stop()
+      service=null
+      connect(config.WF_URL||defaultAddress(),config.WF_PUBLIC_KEY)
+    }
+  }
+  return {reconnect}
+}
 function connect(url,publicKey) {
-  workspace=createWorkspace({url,publicKey,home,send,confirmRun,chooseFile,
-    llmEnv:Object.fromEntries(llmKeys.map(key=>[key,config[key]])),
+  workspace=createWorkspace({url,publicKey,home,send,dispatchEngine,stopReader,confirmRun,chooseFile,localSettings,
+    outputFile:(dir,extensions)=>settings().outputPath(dir,config.WF_OUTPUT_DIR,extensions,false),
+    llmEnv,
     safeStorage,
     async confirmHost(host){
       const answer=await dialog.showMessageBox(win,{
@@ -74,50 +145,67 @@ async function startService(){
     connect(config.WF_URL||'http://127.0.0.1:'+(config.WF_PORT||'8001'),config.WF_PUBLIC_KEY)
     return
   }
+  service=await launchLocalService()
+  service.activate()
+}
+async function launchLocalService(){
   const env={...pythonEnv,WF_ENV:'dev',WF_HOST:'127.0.0.1',
     WF_LOCAL_PORT:config.WF_LOCAL_PORT||'18765',WF_SERVER_HOME:path.join(data,'server'),WF_ADMIN:'admin'}
-  server=spawn(python,[...flags,'server.standalone'],{cwd:root,windowsHide:true,env,stdio:['pipe','pipe','ignore']})
+  const server=spawn(python,[...flags,'server.standalone'],{cwd:root,windowsHide:true,env,stdio:['pipe','pipe','ignore']})
   server.stdin.on('error',()=>{})
   const lines=createInterface({input:server.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]()
-  let quitting=false
-  app.once('before-quit',()=>{quitting=true;server.stdin.end()})
-  const stopped=()=>{
-    if(quitting)return
-    quitting=true
+  let active=false,stopped=false,event
+  function stop(){
+    active=false
+    app.removeListener('before-quit',stop)
+    server.stdin.end()
+  }
+  function failed(){
+    if(stopped)return
+    stopped=true
+    if(!active)return
     dialog.showErrorBox('本机服务无法运行','请检查安装完整性、本地数据目录权限及端口 '+env.WF_LOCAL_PORT+' 是否已占用。')
     app.exit(1)
   }
-  server.once('error',stopped)
-  server.once('exit',stopped)
+  server.once('error',failed)
+  server.once('exit',failed)
   async function next(){
     const {value}=await lines.next()
-    if(!value)throw Error('本机服务启动失败')
-    const event=JSON.parse(value)
-    if(event.setup){
-      let pending=false
-      setup=async req=>{
-        if(req.action==='session')return {ok:true,data:{setup:true}}
-        if(pending||req.action!=='setup'||typeof req.password!=='string'||!req.password.trim()||req.password.length<8||req.password.length>128)
-          return {ok:false,error:'请设置 8–128 位管理员密码。'}
-        pending=true
-        server.stdin.write(JSON.stringify({password:req.password})+'\n')
-        await next()
-        setup=null
-        return workspace.request({action:'login',login:'admin',password:req.password})
-      }
-    }else if(event.ready){
-      connect('http://127.0.0.1:'+event.port,event.publicKey)
-    }else throw Error('本机服务响应错误')
+    if(!value||stopped)throw Error('本机服务启动失败，请检查数据权限和端口 '+env.WF_LOCAL_PORT+'。')
+    const message=JSON.parse(value)
+    if(!message.setup&&!message.ready)throw Error('本机服务响应错误')
+    return message
   }
-  await next()
+  try{event=await next()}catch(e){stop();throw e}
+  function activate(){
+    if(!active)app.once('before-quit',stop)
+    active=true
+    if(event.ready){
+      connect('http://127.0.0.1:'+event.port,event.publicKey)
+      return
+    }
+    let pending=false
+    setup=async req=>{
+      if(req.action==='session')return {ok:true,data:{setup:true}}
+      if(pending||req.action!=='setup'||typeof req.password!=='string'||!req.password.trim()||req.password.length<8||req.password.length>128)
+        return {ok:false,error:'请设置 8–128 位管理员密码。'}
+      pending=true
+      server.stdin.write(JSON.stringify({password:req.password})+'\n')
+      event=await next()
+      setup=null
+      activate()
+      return workspace.request({action:'login',login:'admin',password:req.password})
+    }
+  }
+  return {activate,stop}
 }
 
-async function chooseFile({save,extensions}){
+async function chooseFile({save,extensions},dir){
   const filters=extensions.length?[{name:extensions.map(ext=>'*.'+ext).join(', '),extensions}]:[]
   if(save){
     const result=await dialog.showSaveDialog(win,{
       title:'选择输出文件',buttonLabel:'选择保存位置',filters,
-      defaultPath:'处理结果'+(extensions.length?'.'+extensions[0]:'')
+      defaultPath:settings().outputPath(dir,config.WF_OUTPUT_DIR,extensions)
     })
     return result.canceled?null:result.filePath
   }
@@ -128,7 +216,7 @@ async function chooseFile({save,extensions}){
 async function confirmRun(req) {
   const {response}=await dialog.showMessageBox(win,{
     type:'warning',title:'本机执行确认',message:'确认运行此版本及其引用的所有步骤？',
-    detail:(req.draft?'未发布的本机草稿 · ':'资源 ')+String(req.uuid)+'  v'+String(req.version)+'\n脚本以当前用户权限操作本机，可能访问文件、网络和桌面。仅在审阅并信任代码后继续。',
+    detail:(req.draft?'未发布的本机草稿 · ':'资源 ')+String(req.name||req.draft?.name||'当前版本')+'  v'+String(req.version)+'\n脚本以当前用户权限操作本机，可能访问文件、网络和桌面。仅在审阅并信任代码后继续。',
     buttons:['取消','信任并运行'],cancelId:0,defaultId:0,noLink:true
   })
   return response===1
@@ -137,7 +225,7 @@ async function confirmRun(req) {
 async function confirmStep(event) {
   const {response}=await dialog.showMessageBox(win,{
     type:'warning',title:'关键步骤确认',message:'允许执行此步骤？',
-    detail:event.name+'   v'+event.version+'\nUUID  '+event.uuid+
+    detail:event.name+'   v'+event.version+
       '\n本次确认仅对当前步骤有效。拒绝不会回滚已经完成的操作。',
     buttons:['拒绝','执行此步骤'],cancelId:0,defaultId:0,noLink:true
   })
@@ -146,9 +234,7 @@ async function confirmStep(event) {
 
 function send(req,dir) {
   return new Promise(resolve=>{
-    const env = {...pythonEnv, WF_CLIENT_HOME:dir, PYTHONUTF8:'1'}
-    for(const k of depKeys)
-      if(config[k])env[k]=config[k]
+    const env=engineEnv(dir)
     const child=execFile(python,[...flags,'client.engine.cli','ipc'], {
       cwd:root, windowsHide:true,
       env,encoding:'utf8',maxBuffer:128*1024*1024
@@ -219,8 +305,8 @@ else app.whenReady().then(async()=>{
       throw Error('拒绝请求')
     if(setup)return setup(req)
     const reply=await workspace.request(req)
-    if(req?.action==='login'&&reply.code==='UNAVAILABLE'&&!server){
-      return {...reply,error:reply.error+' 请在 '+envPath+' 中核对 WF_URL，保存后重启客户端。'}
+    if(req?.action==='login'&&reply.code==='UNAVAILABLE'&&!service){
+      return {...reply,error:reply.error+' 请在「本机配置」核对 WF_URL。配置位置 '+envPath}
     }
     return reply
   })

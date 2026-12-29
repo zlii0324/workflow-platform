@@ -9,11 +9,30 @@ function requireThat(value,message){
   if(!value)throw Error(message)
 }
 
-function createAiSettings({dir,defaults={},safeStorage,confirmHost}){
+function readOpenCode(home=process.env.USERPROFILE||require('node:os').homedir()){
+  const file=path.join(home,'.config','opencode','opencode.json')
+  let source
+  try{
+    const stat=fs.statSync(file)
+    if(!stat.isFile()||stat.size>2*1024*1024)throw Error()
+    source=JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''))
+  }catch(e){
+    throw Error(e.code==='ENOENT'?'找不到用户目录下的 .config/opencode/opencode.json。':'无法读取 OpenCode 配置，请检查 JSON 格式、文件大小和读取权限。')
+  }
+  const providers=source?.provider
+  const first=providers&&typeof providers==='object'&&!Array.isArray(providers)?Object.values(providers)[0]:null
+  const {apiKey,baseURL}=first?.options??{}
+  requireThat(typeof apiKey==='string'&&/^[!-~]{1,4096}$/.test(apiKey.trim())&&!/^\{(env|file):/.test(apiKey.trim()),
+    '首个 provider 缺少可用的 options.apiKey。')
+  requireThat(typeof baseURL==='string'&&baseURL.trim(),'首个 provider 缺少 options.baseURL，请检查大小写。')
+  return {key:apiKey.trim(),values:{baseUrl:baseURL.trim(),model:'DeepSeek-V4.1-Flash',profile:'auto'}}
+}
+
+function createAiSettings({dir,defaults={},safeStorage,confirmHost,openCodeHome}){
   const file=path.join(dir,'ai-settings.json')
   const scope=path.basename(path.dirname(dir))+'/'+path.basename(dir)
   const allowedHosts=(defaults.WF_LLM_ALLOWED_HOSTS||'').toLowerCase().split(',').map(x=>x.trim()).filter(Boolean)
-  let revision=randomUUID()
+  let revision=randomUUID(), staged
 
   function canEncrypt(){
     try{
@@ -93,9 +112,18 @@ function createAiSettings({dir,defaults={},safeStorage,confirmHost}){
     const saved=read()
     if(!saved)return {...defaults,llmRevision:revision}
     const {env,endpoint}=validate(saved)
-    return {...env,llmRevision:revision,WF_LLM_API_KEY:readKey(saved,endpoint)}
+    return {...env,WF_LLM_TIMEOUT_SECONDS:defaults.WF_LLM_TIMEOUT_SECONDS,
+      llmRevision:revision,WF_LLM_API_KEY:readKey(saved,endpoint)}
   }
   async function handle(req,isCurrent){
+    if(req.action==='llmSettings'||req.action==='llmSettingsReset')staged=null
+    if(req.action==='llmSettingsOpenCode'){
+      const {values,key}=readOpenCode(openCodeHome)
+      const {env,endpoint}=validate(values)
+      config({...env,WF_LLM_API_KEY:key})
+      staged={id:randomUUID(),endpoint,key,until:Date.now()+600000}
+      return {...values,importId:staged.id}
+    }
     if(req.action==='llmSettingsReset'){
       try{fs.rmSync(file,{force:true})}catch{throw Error('无法恢复默认 AI 设置，请检查工作区权限。')}
       revision=randomUUID()
@@ -110,7 +138,12 @@ function createAiSettings({dir,defaults={},safeStorage,confirmHost}){
       (req.clearKey===undefined||typeof req.clearKey==='boolean'),'AI 设置格式无效。')
     const values={baseUrl:req.baseUrl.trim(),model:req.model.trim(),profile:req.profile??'auto'}
     const {env,url,endpoint}=validate(values)
-    const key=req.apiKey?.trim()||''
+    let key=req.apiKey?.trim()||''
+    if(req.importId!==undefined){
+      requireThat(!key&&!req.clearKey&&staged&&req.importId===staged.id&&endpoint===staged.endpoint&&Date.now()<staged.until,
+        '导入已失效或地址已更改，请重新读取 OpenCode 配置。')
+      key=staged.key
+    }
     requireThat(key.length<=4096&&!/[^!-~]/.test(key)&&!(key&&req.clearKey),'请检查 API Key，不能包含空格或换行。')
     let previous
     try{previous=saved?validate(saved).endpoint:deviceEndpoint()}catch{}
@@ -137,6 +170,7 @@ function createAiSettings({dir,defaults={},safeStorage,confirmHost}){
       }catch{throw Error('无法加密 API Key，原配置未修改。')}
     }
     write(data)
+    staged=null
     return describe(data)
   }
   return {handle,environment}

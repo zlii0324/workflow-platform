@@ -15,7 +15,13 @@ class PackagingTests(unittest.TestCase):
             ui = root / "ui"
             (ui / "dist").mkdir(parents=True)
             (ui / "dist/index.html").write_text("test")
-            for name in ("react", "react-dom", "scheduler", "lucide-react", "electron"):
+            with self.assertRaisesRegex(ValueError, "graph.cjs"):
+                build.common(root, root / "site", "test", root, ui)
+            (ui / "dist/graph.cjs").write_text("test")
+            with self.assertRaisesRegex(ValueError, "llm-agent.cjs"):
+                build.common(root, root / "site", "test", root, ui)
+            (ui / "dist/llm-agent.cjs").write_text("bundled network client")
+            for name in ("react", "react-dom", "scheduler", "lucide-react", "electron", "undici"):
                 notice = ui / "notices" / name
                 notice.mkdir(parents=True)
                 (notice / "package.json").write_text('{"version":"test"}')
@@ -34,10 +40,13 @@ class PackagingTests(unittest.TestCase):
                     )
                     app = resources / "app"
                     self.assertTrue((app / "dist/index.html").is_file())
+                    self.assertTrue((app / "dist/graph.cjs").is_file())
+                    self.assertEqual((app / "llm-agent.cjs").read_text(), "bundled network client")
                     config = json.loads((app / "package.json").read_bytes())
                     self.assertIs(config["workflowStandalone"], standalone)
                     self.assertTrue((app / config["main"]).is_file())
-                    self.assertTrue((app / "ai-settings.cjs").is_file())
+                    for name in ("ai-settings.cjs", "ai-revision.cjs", "local-settings.cjs", "reader.cjs"):
+                        self.assertTrue((app / name).is_file())
                     backend = resources / "backend"
                     for file in (
                         "client/engine/cli.py",
@@ -49,6 +58,8 @@ class PackagingTests(unittest.TestCase):
                         "client/demos/quality.py",
                         "client/demos/excel.py",
                         "client/migration/client.sql",
+                        "client/migration/client_v12_publisher.sql",
+                        "client/engine/generated.py",
                         "shared/database.py",
                         "shared/resources.py",
                     ):

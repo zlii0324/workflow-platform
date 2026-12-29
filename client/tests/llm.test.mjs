@@ -18,7 +18,8 @@ async function setup(t,kind='step'){
     if(answer==='redirect'){res.writeHead(302,{Location:'/redirect'});res.end();return}
     if(answer==='httpError'){res.writeHead(403);res.end('私有的错误正文');return}
     res.writeHead(200,{'content-type':'application/json'})
-    res.end(JSON.stringify({choices:[{finish_reason:answer==='truncated'?'length':'stop',message:{content:typeof answer==='string'?answer:JSON.stringify(answer)}}]}))
+    const current=Array.isArray(answer)?answer.shift():answer
+    res.end(JSON.stringify({choices:[{finish_reason:answer==='truncated'?'length':'stop',message:{content:typeof current==='string'?current:JSON.stringify(current)}}]}))
   })
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
@@ -167,6 +168,119 @@ test('Flash 使用 JSON 输出，预览与实际请求一致，兼容模式保�
   const official=await run('llmPreview')
   assert.equal(official.body.model,'deepseek-flash')
   assert.equal(official.body.response_format.type,'json_object')
+  assert.equal(official.body.max_tokens,393216)
+})
+
+function mockFlash(t){
+  const env={WF_LLM_BASE_URL:'https://api.deepseek.com/v1',WF_LLM_ALLOWED_HOSTS:'api.deepseek.com',
+    WF_LLM_MODEL:'deepseek-flash',WF_LLM_PROFILE:'auto'}
+  const calls=[],message={content:JSON.stringify(step),reasoning_content:''}
+  const reply={choices:[{message}]}
+  t.mock.method(AbortSignal,'timeout',ms=>Object.assign(new AbortController().signal,{ms}))
+  t.mock.method(globalThis,'fetch',async (endpoint,{body,signal})=>{
+    calls.push({endpoint,body:JSON.parse(body),timeout:signal.ms})
+    return Response.json(reply)
+  })
+  const read=async ({action,kind})=>{
+    if(action==='llmCandidates')return [{...local,kind}]
+    assert.equal(action,'validate')
+    return {valid:true}
+  }
+  const run=(action,options)=>compose({action,kind:'step',turns:['整理文本'],...options},read,()=>true,env)
+  return {env,calls,message,reply,run}
+}
+
+test('DeepSeek 官方接口的步骤、流程和助手按预览发送，生成默认等待 30 分钟',async t=>{
+  const {env,calls,message,run}=mockFlash(t)
+  for(const kind of ['step','workflow','assistant']){
+    env.WF_LLM_PROFILE=kind==='workflow'?'deepseek':'auto'
+    const {body,digest}=await run('llmPreview',{kind})
+    assert.equal(body.max_tokens,393216)
+    assert.deepEqual(body.response_format,{type:'json_object'})
+    message.content=JSON.stringify(kind==='step'?step:{...metadata,nodes:[{resource:'r1'}]})
+    const {value}=await run('llmGenerate',{kind,digest,consent:true})
+    assert.equal(value.name,metadata.name)
+    assert.equal(calls.at(-1).endpoint,'https://api.deepseek.com/v1/chat/completions')
+    assert.equal(calls.at(-1).timeout,1800000)
+    assert.deepEqual(calls.at(-1).body,body)
+  }
+  assert.equal(calls.length,3)
+})
+
+test('DeepSeek 官方生成允许含推理内容的 8 MiB 回复，多一个字节即拒绝',async t=>{
+  const {message,reply,run}=mockFlash(t)
+  const {digest}=await run('llmPreview')
+  const send=()=>run('llmGenerate',{digest,consent:true})
+  message.reasoning_content='x'.repeat(8*1024*1024-Buffer.byteLength(JSON.stringify(reply)))
+  assert.equal((await send()).value.code,step.code)
+  message.reasoning_content+='x'
+  await assert.rejects(send(),/回复过大/)
+})
+
+test('DeepSeek 官方连接测试仍使用短消息、8 个 token、15 秒和 1 MiB 限制',async t=>{
+  const {env,calls,message,run}=mockFlash(t)
+  env.WF_LLM_TIMEOUT_SECONDS='3600'
+  message.content='OK'
+  assert.deepEqual(await run('llmTest'),{connected:true})
+  assert.equal(calls[0].timeout,15000)
+  assert.deepEqual(calls[0].body,{model:'deepseek-flash',stream:false,max_tokens:8,
+    thinking:{type:'disabled'},messages:[{role:'user',content:'请只回复 OK。'}]})
+  message.reasoning_content='x'.repeat(1024*1024)
+  await assert.rejects(run('llmTest'),/回复过大/)
+})
+
+test('DeepSeek 自定义网关和官方兼容模式保留原生成参数，也支持长时间、大回复',async t=>{
+  const {env,calls,message,run}=mockFlash(t)
+  for(const [host,profile,maxTokens] of [['gateway.invalid','deepseek',16384],['api.deepseek.com','compatible',undefined]]){
+    env.WF_LLM_BASE_URL='https://'+host
+    env.WF_LLM_ALLOWED_HOSTS=host
+    env.WF_LLM_PROFILE=profile
+    const {body,digest}=await run('llmPreview')
+    assert.equal(body.max_tokens,maxTokens)
+    assert.deepEqual(body.response_format,profile==='compatible'?undefined:{type:'json_object'})
+    message.reasoning_content='x'.repeat(1024*1024)
+    const {value}=await run('llmGenerate',{digest,consent:true})
+    assert.equal(value.code,step.code)
+    assert.equal(calls.at(-1).endpoint,'https://'+host+'/chat/completions')
+    assert.equal(calls.at(-1).timeout,1800000)
+    assert.deepEqual(calls.at(-1).body,body)
+  }
+})
+
+test('内网生成超时按秒设置，可覆盖默认值，支持 60 秒至 1 小时',async t=>{
+  const {env,calls,run}=mockFlash(t)
+  env.WF_LLM_BASE_URL='http://localhost/v1'
+  env.WF_LLM_PROFILE='compatible'
+  for(const [raw,seconds] of [['',1800],['60',60],['2700',2700],['3600',3600]]){
+    env.WF_LLM_TIMEOUT_SECONDS=raw
+    const {digest,timeoutSeconds}=await run('llmPreview')
+    assert.equal(timeoutSeconds,seconds)
+    await run('llmGenerate',{digest,consent:true})
+    assert.equal(calls.at(-1).timeout,seconds*1000)
+  }
+  for(const raw of ['59','3601','60.5','3600s']){
+    env.WF_LLM_TIMEOUT_SECONDS=raw
+    await assert.rejects(run('llmPreview'),/WF_LLM_TIMEOUT_SECONDS/)
+  }
+  assert.equal(calls.length,4)
+})
+
+test('用户停止等待与模型超时分别提示，均不会自动重发',async t=>{
+  const env={WF_LLM_BASE_URL:'http://localhost/v1',WF_LLM_TIMEOUT_SECONDS:'3600'}
+  const run=(action,options,signal)=>compose({action,kind:'step',turns:['整理文本'],...options},null,()=>true,env,null,signal)
+  const {digest}=await run('llmPreview')
+  const cancel=new AbortController(),deadline=new AbortController()
+  const sources=[cancel,deadline]
+  t.mock.method(AbortSignal,'timeout',()=>deadline.signal)
+  const post=t.mock.method(globalThis,'fetch',async (_,{signal})=>{
+    sources.shift().abort()
+    signal.throwIfAborted()
+    return Response.json({})
+  })
+  const send=signal=>run('llmGenerate',{digest,consent:true,allowRetry:true},signal)
+  await assert.rejects(send(cancel.signal),/停止等待/)
+  await assert.rejects(send(new AbortController().signal),/超时.*3600/)
+  assert.equal(post.mock.callCount(),2)
 })
 
 test('三类管理员模板与内置规则不重复，格式示例符合客户端协议',async t=>{
@@ -210,4 +324,115 @@ test('文件编排预览只传 file 和 save-file 类型标记，不带本机路
   const wire=body.messages[1].content
   assert.deepEqual(JSON.parse(wire).candidates[0].inputs.map(p=>p.format),['file','save-file'])
   assert.doesNotMatch(wire,/private|local.xlsx|"source"|"target"/)
+})
+
+test('空步骤库可生成多步工作流，步骤仅在本机分配身份并强制确认',async t=>{
+  const {compileGraph}=await import('../src/graph.ts')
+  const {env,reply,calls}=await setup(t,'workflow')
+  const checked=[]
+  const run=(action,params={})=>compose({kind:'workflow',turns:['整理标题，输出处理结果'],action,...params},async payload=>{
+    if(payload.action==='llmCandidates')return []
+    assert.equal(payload.action,'validate')
+    checked.push(payload)
+    return {valid:true}
+  },()=>true,env)
+  const {digest,catalog,body}=await run('llmPreview')
+  assert.deepEqual(catalog,[])
+  assert.match(body.messages[0].content,/补齐/)
+  const upper={...step,name:'统一标题大小写',code:'def execute(inputs, context):\n    return {"text":inputs["text"].upper()}'}
+  const nodes=[{step},{step:upper,bindings:{i1:{node:1,field:'o1'}}}]
+  reply({...metadata,nodes})
+  const {value,generatedSteps}=await run('llmGenerate',{digest,consent:true})
+  assert.equal(generatedSteps.length,2)
+  assert.notEqual(generatedSteps[0].uuid,generatedSteps[1].uuid)
+  assert.ok(generatedSteps.every((s,i)=>s.uuid===value.nodes[i].uuid&&s.version==='1.0.0'&&s.confirm_required&&!s.idempotent&&!s.max_retries))
+  assert.ok(!('step' in value.nodes[0]))
+  assert.equal(checked.length,2)
+  const graph=compileGraph('workflow',value.nodes,generatedSteps)
+  await run('llmValidate',{digest,value:{...value,...graph},generatedSteps})
+  assert.deepEqual(checked.at(-1).generatedSteps,generatedSteps)
+  assert.equal(calls.length,1)
+  assert.doesNotMatch(calls[0].raw,/业务数据-7890/)
+  await assert.rejects(run('llmValidate',{digest,value:{...value,...graph}}),/候选版本/)
+  reply({...metadata,nodes:[{step:{...step,uuid:local.uuid}}]})
+  await assert.rejects(run('llmGenerate',{digest,consent:true}),/未声明/)
+})
+
+test('混合本机构件和新步骤，拒绝越权、非法映射、未校验代码',async t=>{
+  const {send}=await setup(t,'workflow')
+  const binding={i1:{node:1,field:'o1'}}
+  const {value,generatedSteps}=await send({...metadata,nodes:[{resource:'r1'},{step,bindings:binding}]})
+  assert.equal(generatedSteps.length,1)
+  assert.equal(value.nodes[0].uuid,local.uuid)
+  assert.deepEqual(value.nodes[1].bindings.text,{source:'node',node:'n1',path:'/text'})
+  await assert.rejects(send({...metadata,nodes:[{resource:'r1',step}]}),/不能同时/)
+  await assert.rejects(send({...metadata,nodes:[{step:{...step,code:'invalid'}}]}),/入口无效/)
+  const file={...schema,properties:{text:{type:'string',format:'save-file',description:'另存为'}}}
+  await assert.rejects(send({...metadata,nodes:[{resource:'r1'},{step:{...step,input_schema:file},bindings:binding}]}),/不兼容/)
+  const assistant=await setup(t,'assistant')
+  await assert.rejects(assistant.send({...metadata,nodes:[{step,depends_on:[]}]}),/未声明/)
+})
+
+test('用户允许后最多重生成一次，重复澄清、接口故障与会话失效不形成循环',async t=>{
+  const {env,calls,reply}=await setup(t,'workflow')
+  const run=async(kind,turns,allowRetry=true,isCurrent=()=>true)=>{
+    const request={kind,turns}
+    const read=async p=>p.action==='llmCandidates'?[]:{valid:true}
+    const {digest}=await compose({...request,action:'llmPreview'},read,isCurrent,env)
+    return compose({...request,action:'llmGenerate',consent:true,digest,allowRetry},read,isCurrent,env)
+  }
+  reply({question:'A 还是 B？'})
+  await assert.rejects(run('workflow',['处理报表']),/停止追问/)
+  assert.equal(calls.length,2)
+  assert.match(calls[1].raw,/禁止提问/)
+  assert.doesNotMatch(calls[1].raw,/A 还是 B/)
+  assert.deepEqual(await run('step',['处理报表']),{question:'A 还是 B？'})
+  await assert.rejects(run('step',['处理报表','只整理文本']),/停止追问/)
+  assert.equal(calls.length,5)
+  reply('空白回复')
+  await assert.rejects(run('step',['整理文本'],false),/JSON/)
+  assert.equal(calls.length,6)
+  reply('httpError')
+  await assert.rejects(run('step',['整理文本']),/HTTP 403/)
+  assert.equal(calls.length,7)
+  reply('wrong')
+  await assert.rejects(run('step',['整理文本'],true,()=>calls.length<8),/JSON|会话已结束/)
+  assert.equal(calls.length,8)
+})
+
+test('无效方案自动恢复时不泄露错误文本，检查授权范围与候选刷新',async t=>{
+  const {env,calls,reply}=await setup(t,'workflow')
+  let entries=[]
+  const read=async p=>p.action==='llmCandidates'?entries:{valid:true}
+  const run=(action,params={})=>compose({kind:'workflow',turns:['整理文本'],action,...params},read,()=>true,env)
+  const {digest}=await run('llmPreview')
+  entries=[{...local,name:'最新步骤',uuid:'zzz'},...Array.from({length:25},(_,i)=>({...local,uuid:'other-'+i}))]
+  await assert.rejects(run('llmGenerate',{digest,consent:true}),/发生变化/)
+  assert.equal(calls.length,0)
+  const fresh=await run('llmPreview')
+  assert.equal(fresh.catalog[0].name,'最新步骤')
+  assert.equal(fresh.catalog.length,20)
+  reply([{question:'请在本地创建步骤或选择 A/B。'},{...metadata,nodes:[{step}]}])
+  const result=await run('llmGenerate',{digest:fresh.digest,consent:true,allowRetry:true})
+  assert.equal(result.retried,true)
+  assert.equal(result.generatedSteps.length,1)
+  assert.equal(calls.length,2)
+  assert.doesNotMatch(calls[1].raw,/请在本地创建步骤|最新步骤/)
+  const second=JSON.parse(calls[1].raw)
+  const approved=structuredClone(fresh.body)
+  approved.messages[0].content+='\n'+fresh.retryInstruction
+  assert.deepEqual(second,approved)
+})
+
+test('Enter 只在首次按下发送，Shift+Enter 和输入法确认保持原行为',async()=>{
+  const {sendKey}=await import('../src/composeKeys.ts')
+  const simulate=patch=>{
+    let prevented=0,sent=0
+    sendKey({key:'Enter',preventDefault(){prevented++},...patch},()=>sent++)
+    return [prevented,sent]
+  }
+  assert.deepEqual(simulate({}),[1,1])
+  assert.deepEqual(simulate({repeat:true}),[1,0])
+  for(const patch of [{shiftKey:true},{isComposing:true},{keyCode:229},{key:'a'}])
+    assert.deepEqual(simulate(patch),[0,0])
 })
