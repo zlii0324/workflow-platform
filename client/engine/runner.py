@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -26,14 +26,16 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from referencing import Registry
 
-from client.engine.debug import Control, preview, trim_logs
+from client.engine.debug import Control, open_journal, preview, trim_logs
 from client.engine.dependencies import DependencyError, prepare, venv_python
-from client.engine.processes import terminate
+from client.engine.processes import resident_tree, terminate
 from shared.protocol import check_files, script_alias
 
 _WORKER = Path(__file__).resolve().with_name("worker.py")
 _DESKTOP = threading.Lock()
 _PROMPT = threading.Lock()
+_HEARTBEAT_SECONDS = 15
+_STOP_GRACE_SECONDS = 2
 _ENV_KEYS = {
     "PATH",
     "SYSTEMROOT",
@@ -269,12 +271,15 @@ class Runner:
         on_event=None,
         control=None,
         debug=None,
+        resident=None,
     ):
         self.workspace = Path(workspace).resolve()
         self.resolve = resolve
         self.confirm = confirm
         self.on_event = on_event
         self.debug = debug or {}
+        # Already checked against the saved local graph in Local.action().
+        self._resident = resident
         self.control = control or Control()
         self._external = control is not None
         self._cancel = self.control.cancelled
@@ -319,7 +324,7 @@ class Runner:
             if self.on_event:
                 live = {**event, "name": spec.get("name", spec["uuid"])}
                 for key, value in (("inputs", inputs), ("outputs", outputs)):
-                    if value is not None:
+                    if value is not None and not self._resident:
                         summary = preview(value, spec[key[:-1] + "_schema"])
                         live[key] = (
                             summary
@@ -379,7 +384,7 @@ class Runner:
             trim_logs(self.workspace / "logs")
             journal = self.workspace / "logs" / (self.last_execution_id + ".jsonl")
             with (
-                journal.open("xb") as self._journal,
+                open_journal(journal) as self._journal,
                 tempfile.TemporaryDirectory(
                     dir=self.workspace / "temp", prefix="run-"
                 ) as work,
@@ -391,6 +396,12 @@ class Runner:
                     self._freeze(
                         spec
                     )  # no child process until all references have resolved
+                    if self._resident and (
+                        not self._assistant or self.debug
+                        or self._specs.get(self._resident, {}).get("kind") != "step"
+                    ):
+                        raise RunnerError("INVALID_ARGUMENT", "常驻运行需要完整助手及其引用的步骤版本")
+                    self._gate()
                     try:
                         self._venv = prepare(
                             self.workspace,
@@ -447,6 +458,7 @@ class Runner:
 
     def _run_node(self, spec, raw, path, workflow, require_confirmation):
         self._gate()
+        listener = self._resident == (spec["uuid"], spec["version"])
         try:
             inputs = _validate(spec, "input", raw)
         except RunnerError as error:
@@ -456,6 +468,7 @@ class Runner:
         def request_confirmation():
             if (
                 require_confirmation
+                or listener
                 or spec.get("confirm_required")
                 or spec.get("origin") in ("generated", "imported")
             ):
@@ -495,7 +508,7 @@ class Runner:
             )
             self._gate()
             request_confirmation()
-            retries = spec.get("max_retries", 0) if spec.get("idempotent") else 0
+            retries = spec.get("max_retries", 0) if not listener and spec.get("idempotent") else 0
             for attempt in range(1, retries + 2):
                 self._gate()
                 start = time.monotonic()
@@ -609,7 +622,7 @@ class Runner:
                         else:
                             completed[key] = self._run_node(*args)
                     if running:
-                        finished, _ = wait(running, return_when=FIRST_COMPLETED)
+                        finished, _ = wait(running, timeout=0.2, return_when=FIRST_COMPLETED)
                         for future in finished:
                             completed[running.pop(future)] = future.result()
             except BaseException:
@@ -655,6 +668,8 @@ class Runner:
             "output_dir": str(output),
             "temp_dir": str(temp),
         }
+        if self._resident == (spec["uuid"], spec["version"]):
+            context["long_running"] = True
         raw = _strict_json(
             {
                 "inputs": inputs,
@@ -665,7 +680,7 @@ class Runner:
         python = venv_python(self._venv)
         env["VIRTUAL_ENV"] = str(self._venv)
         env["PATH"] = os.pathsep.join([str(python.parent), env.get("PATH", os.defpath)])
-        deadline = time.monotonic() + spec.get("timeout_seconds", 60)
+        self._gate()
         with subprocess.Popen(
             [str(python), "-I", "-B", str(_WORKER)],
             stdin=subprocess.PIPE,
@@ -675,21 +690,7 @@ class Runner:
             env=env,
             start_new_session=(os.name == "posix"),
         ) as proc:
-            try:
-                while True:
-                    if self._cancel.is_set():
-                        raise RunnerError("USER_CANCELLED")
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise RunnerError("TIMEOUT")
-                    try:
-                        data, _ = proc.communicate(raw, timeout=min(0.15, remaining))
-                        break
-                    except subprocess.TimeoutExpired:
-                        raw = None
-            except BaseException:
-                terminate(proc)
-                raise
+            data = self._communicate(proc, raw, spec, context, temp)
             try:
                 envelope = json.loads(data)
             except (ValueError, UnicodeDecodeError):
@@ -702,3 +703,59 @@ class Runner:
                     error.script_line = envelope["script_line"]
                 raise error
             return envelope["outputs"]
+
+    def _communicate(self, proc, raw, spec, context, temp):
+        # One communicate() call owns all three pipes. Re-entering it after
+        # timeouts can lose pending stdin or race reader threads on Windows.
+        done = Future()
+
+        def exchange():
+            try:
+                done.set_result(proc.communicate(raw)[0])
+            except BaseException as error:
+                done.set_exception(error)
+
+        io = threading.Thread(target=exchange, daemon=True)
+        started = time.monotonic()
+        listener = context.get("long_running", False)
+        deadline = None if listener else started + spec.get("timeout_seconds", 60)
+        heartbeat = started + _HEARTBEAT_SECONDS
+        try:
+            with resident_tree(proc) if self._resident else nullcontext():
+                io.start()
+                while not done.done():
+                    if self._cancel.is_set():
+                        if listener:
+                            try:
+                                (temp / ".stop-requested").touch(exist_ok=False)
+                            except OSError:
+                                pass
+                            else:
+                                wait([done], timeout=_STOP_GRACE_SECONDS)
+                        raise RunnerError("USER_CANCELLED")
+                    now = time.monotonic()
+                    if deadline is not None and now >= deadline:
+                        raise RunnerError("TIMEOUT")
+                    if listener and self.on_event and now >= heartbeat:
+                        # Live status only. A long-lived worker must not grow
+                        # the journal indefinitely or emit any message data.
+                        heartbeat = now + _HEARTBEAT_SECONDS
+                        with self._journal_lock:
+                            self.on_event({
+                                "execution_id": self.last_execution_id,
+                                "status": "heartbeat", "at": _now(),
+                                "node_path": context["node_path"],
+                                "name": spec.get("name", spec["uuid"]),
+                                "uuid": spec["uuid"], "version": spec["version"],
+                                "duration_ms": round((now - started) * 1000),
+                            })
+                    wait([done], timeout=min(0.15, deadline - now) if deadline else 0.15)
+                self._gate()
+                return done.result()
+        except BaseException:
+            if not self._resident:
+                terminate(proc)
+            raise
+        finally:
+            if io.ident is not None:
+                io.join()

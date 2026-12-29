@@ -1,9 +1,11 @@
 """In-memory controls and redacted, bounded previews for an interactive run."""
 
 import json
+import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from queue import Queue
 
 from shared.protocol import file_format
@@ -90,22 +92,48 @@ def preview(data, schema, depth=0):
     return data[:500] + "…" if isinstance(data, str) and len(data) > 500 else data
 
 
+@contextmanager
+def open_journal(path):
+    # Windows prevents deletion of an open journal. POSIX allows unlinking
+    # it, so coordinate writers and maintenance across independent runners.
+    with path.open("xb") as stream:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(stream, fcntl.LOCK_SH)
+        yield stream
+
+
+def _logs(directory):
+    files = []
+    for file in directory.glob("*.jsonl"):
+        if not re.fullmatch("[0-9a-f]{32}", file.stem) or file.is_symlink():
+            continue
+        try:
+            files.append((file, file.stat()))
+        except OSError:
+            continue
+    return sorted(files, key=lambda item: item[1].st_mtime, reverse=True)
+
+
 def trim_logs(directory):
     size, cutoff = 0, time.time() - 30 * 86400
-    try:
-        files = [
-            f
-            for f in directory.glob("*.jsonl")
-            if re.fullmatch(r"[0-9a-f]{32}", f.stem) and not f.is_symlink()
-        ]
-        for file in sorted(files, key=lambda f: f.stat().st_mtime, reverse=True):
-            info = file.stat()
-            size += info.st_size
-            if info.st_mtime < cutoff or size > 500 * 1024**2:
+    for file, info in _logs(directory):
+        size += info.st_size
+        if info.st_mtime >= cutoff and size <= 500 * 1024**2:
+            continue
+        try:
+            if os.name == "posix":
+                import fcntl
+
+                with file.open("rb") as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    file.unlink(missing_ok=True)
+            else:
                 file.unlink(missing_ok=True)
-    except OSError:
-        # Maintenance must not interrupt an execution in another process.
-        pass
+        except OSError:
+            # A live run or another process's cleanup takes priority.
+            continue
 
 
 def history(directory, version):
@@ -126,12 +154,7 @@ def history(directory, version):
         "input_count",
         "output_count",
     )
-    files = [
-        p
-        for p in directory.glob("*.jsonl")
-        if re.fullmatch("[0-9a-f]{32}", p.stem) and not p.is_symlink()
-    ]
-    for file in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True):
+    for file, _ in _logs(directory):
         try:
             with file.open("rb") as stream:
                 first = json.loads(stream.readline(65536))

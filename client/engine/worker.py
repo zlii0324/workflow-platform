@@ -24,6 +24,11 @@ def main():
             channel.close()
             return
         entry = runpy.run_path(str(Path.cwd() / "main.py"))["execute"]
+        if message["context"].get("long_running") is True:
+            # The runner creates this marker only on cancellation. Resolve
+            # before execute so the script can safely change directories.
+            stop = Path(message["context"]["temp_dir"]) / ".stop-requested"
+            message["context"]["stop_requested"] = stop.exists
         value = entry(message["inputs"], message["context"])
         if not isinstance(value, dict):
             result = {"error": "OUTPUT_VALIDATION_ERROR"}

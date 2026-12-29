@@ -59,6 +59,22 @@ class Local:
 
     def action(self, req, confirm=None):
         act = req["action"]
+        resident = None
+        if "resident" in req:
+            choice = req["resident"]
+            ensure(
+                act == "run" and req.get("interactive") is True
+                and isinstance(req.get("_control"), Control) and callable(confirm)
+                and not {"draft", "generatedSteps", "generatedWorkflows", "debug",
+                         "remote", "connection"}.intersection(req),
+                "常驻运行仅支持交互确认的已保存本机助手，不支持草稿、导入或调试",
+            )
+            ensure(
+                isinstance(choice, dict) and set(choice) == {"uuid", "version"}
+                and all(isinstance(v, str) and v for v in choice.values()),
+                "请明确选择常驻步骤及其版本",
+            )
+            resident = key(choice)
         if act == "llmContracts":
             # The planner has no executable source. Check every interface before
             # a paid implementation request. Never use this as save validation.
@@ -303,6 +319,24 @@ class Local:
                 frozen[key(obj)] = obj
             if act == "export":
                 return list(frozen.values())
+            if resident:
+                # resolve() above has verified the origin and status of every
+                # version reachable from this exact saved assistant.
+                ensure(root["kind"] == "assistant", "仅助手支持常驻运行")
+                ensure(
+                    frozen.get(resident, {}).get("kind") == "step",
+                    "所选常驻步骤版本未被该助手引用",
+                )
+                for obj in frozen.values():
+                    for field in ("capabilities", "permissions"):
+                        permissions = obj.get(field, [])
+                        if isinstance(permissions, dict):
+                            permissions = [k for k, enabled in permissions.items() if enabled]
+                        ensure(
+                            isinstance(permissions, list)
+                            and not {"desktop_control", "clipboard"}.intersection(permissions),
+                            "常驻助手不能使用桌面控制或剪贴板",
+                        )
             ensure(req.get("confirmed") is True, "请审阅并确认执行本机脚本")
             consents = {}
             for obj in frozen.values():
@@ -351,9 +385,11 @@ class Local:
             confirm=prompt,
             control=req.get("_control"),
             debug=req.get("debug"),
+            resident=resident,
             on_event=req.get("_on_event") if callable(req.get("_on_event")) else None,
         )
-        return runner.run(root, req.get("inputs", {}))
+        result = runner.run(root, req.get("inputs", {}))
+        return {} if resident else result
 
 
 def ipc_progress(data):
