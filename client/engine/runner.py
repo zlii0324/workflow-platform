@@ -184,6 +184,18 @@ def _apply_defaults(schema, value):
             _apply_defaults(schema["items"], item)
 
 
+def _require_new_file(value):
+    # Check even dangling symlinks. Writers still need exclusive creation
+    # because a different process may create the file after this check.
+    try:
+        os.lstat(value)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise RunnerError("PERMISSION_DENIED", "无法检查另存位置") from None
+    raise RunnerError("FILE_ALREADY_EXISTS", "另存位置已存在，请换一个新文件名")
+
+
 def _validate(spec, direction, data):
     value = json.loads(_strict_json(data))
     schema = dict(spec[direction + "_schema"])
@@ -198,7 +210,7 @@ def _validate(spec, direction, data):
         location = "/".join(map(str, error.absolute_path)) if error else ""
         raise RunnerError(direction.upper() + "_VALIDATION_ERROR", "/" + location)
     try:
-        check_files(schema, value)
+        check_files(schema, value, on_save=_require_new_file if direction == "input" else None)
     except ValueError as exc:
         raise RunnerError(direction.upper() + "_VALIDATION_ERROR", str(exc)) from None
     return value
@@ -566,9 +578,20 @@ class Runner:
         return _map(spec.get("outputs", {}), inputs, completed, spec["output_schema"])
 
     def _worker(self, spec, inputs, path, workflow, attempt):
+        # An operator can leave a confirmation dialog open for a long time.
+        # Recheck save destinations after approval, before starting the script.
+        check_files(spec["input_schema"], inputs, on_save=_require_new_file)
         # The generated directory is never derived from node IDs or other user inputs.
         temp = Path(tempfile.mkdtemp(prefix="step-", dir=self._work))
         (temp / "main.py").write_text(spec["code"], encoding="utf-8")
+        output = Path(os.getenv("WF_OUTPUT_DIR") or self.workspace / "outputs")
+        if "file_write" in spec.get("capabilities", []):
+            try:
+                if not output.is_absolute() or output.is_symlink() or output.is_junction():
+                    raise RunnerError("PERMISSION_DENIED", "输出目录应为本机绝对路径，不能使用链接")
+                output.mkdir(mode=0o700, parents=True, exist_ok=True)
+            except OSError:
+                raise RunnerError("PERMISSION_DENIED", "无法创建脚本输出目录，请修改本机配置") from None
         context = {
             "execution_id": self.last_execution_id,
             "node_id": path[-1] if path else "root",
@@ -584,6 +607,7 @@ class Runner:
             "language": "zh-CN",
             "platform": self._platform,
             "workspace_dir": str(self._work),
+            "output_dir": str(output),
             "temp_dir": str(temp),
         }
         raw = _strict_json(

@@ -210,12 +210,19 @@ class Remote:
                         ),
                         "版本来源冲突",
                     )
-                if not s.get(db.tables["t_local_origin"], vid):
+                origin = s.get(db.tables["t_local_origin"], vid)
+                name = item.get("owner_name")
+                if not isinstance(name, str) or not name.strip():
+                    name = None
+                if origin and origin.origin_kind == "imported" and name:
+                    origin.publisher_name = name
+                if not origin:
                     s.add(
                         db.tables["t_local_origin"](
                             version_id=vid,
                             origin_kind="imported",
                             publisher_uuid=item["owner"],
+                            publisher_name=name,
                             manifest_hash=digest(scope),
                             recorded_at=now(),
                         )

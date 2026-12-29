@@ -343,6 +343,7 @@ CREATE INDEX ix_step_wheel_1 ON t_step_wheel (sha256);
 CREATE TABLE t_local_origin (
   version_id TEXT NOT NULL CHECK (length(trim(version_id))>0),
   origin_kind TEXT NOT NULL CHECK (origin_kind IN ('local', 'generated', 'imported', 'unknown')),
+  publisher_name TEXT,
   publisher_uuid TEXT CHECK (length(trim(publisher_uuid))>0),
   manifest_hash TEXT CHECK (length(manifest_hash)=64),
   recorded_at TEXT NOT NULL,

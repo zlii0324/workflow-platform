@@ -82,6 +82,28 @@ class FileFieldTests(unittest.TestCase):
             with self.assertRaisesRegex(RunnerError, "OUTPUT_VALIDATION_ERROR"):
                 runner.run(step, {"text": ["private.csv"]})
 
+    def test_save_file_rechecked_after_confirmation_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "result.txt"
+            step = dict(examples()[0], confirm_required=True)
+            step["input_schema"]["properties"]["text"].update(
+                type="array", items={"type": "string", "format": "save-file"}
+            )
+            step["code"] = (
+                "def execute(inputs, context):\n"
+                "    with open(inputs['text'][0], 'w') as f: f.write('changed')\n"
+                "    return {'result': 'done'}"
+            )
+
+            def approve(spec, inputs):
+                dest.write_text("created while waiting")
+                return True
+
+            runner = Runner(Path(tmp), None, confirm=approve)
+            with self.assertRaisesRegex(RunnerError, "FILE_ALREADY_EXISTS"):
+                runner.run(step, {"text": [str(dest)]})
+            self.assertEqual(dest.read_text(), "created while waiting")
+
     def test_local_copy_via_assistant_preserves_results_but_not_paths(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -126,6 +148,10 @@ class FileFieldTests(unittest.TestCase):
             {"result": str(dst)},
         )
         self.assertEqual(dst.read_bytes(), src.read_bytes())
+        for collision in (dst, src):
+            with self.assertRaisesRegex(RunnerError, "FILE_ALREADY_EXISTS"):
+                app.action(dict(request, inputs={"text": str(src), "target": str(collision)}))
+            self.assertEqual(collision.read_bytes(), b"private-contents")
         self.assertTrue(any(e.get("outputs") == {"result": "••••"} for e in events))
         report = json.dumps(
             [

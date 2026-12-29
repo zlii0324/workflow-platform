@@ -74,6 +74,17 @@ class RunnerTests(unittest.TestCase):
             self.runner.run(spec, {"x": 10} if inputs is None else inputs)
         self.assertEqual(caught.exception.code, code)
 
+    def test_file_writer_gets_persistent_project_or_custom_output_directory(self):
+        spec = step(
+            'from pathlib import Path\n    (Path(context["output_dir"]) / "result.txt").write_text("ok")\n    return inputs',
+            capabilities=["file_write"],
+        )
+        for custom in ("", str(self.work / "custom")):
+            with patch.dict(os.environ, WF_OUTPUT_DIR=custom):
+                self.runner.run(spec, {"x": 1})
+            folder = Path(custom) if custom else self.work / "outputs"
+            self.assertEqual((folder / "result.txt").read_text(), "ok")
+
     def test_native_execution_from_local_catalog(self):
         from client.engine.cli import Local
         from client.demos.title import examples

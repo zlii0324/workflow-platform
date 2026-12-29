@@ -1,5 +1,5 @@
 <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>客户端数据库设计</title><style>body{font:16px/1.7 system-ui,sans-serif;color:#203348;background:#f4f7f9;margin:auto;max-width:1080px;padding:4vw}h1{font-size:2.1rem}h2,h3{margin-top:3em;color:#115367}h3{border-top:3px solid #23867d;padding-top:1em}h4{margin:2em 0 0;color:#115367;font-size:1.2em}table{border-collapse:collapse;min-width:100%;background:white;table-layout:auto;width:100%}col{width:auto!important}td,th{padding:8px 12px;text-align:left;overflow-wrap:anywhere;border-bottom:1px solid #dce5e8}th{background:#163c53;color:white}td:first-child{font-weight:600}h4+ p{color:#24556b}h2{font-size:1.32em}h1{color:#153e59}body{background:white}a{word-break:break-word}th{white-space:nowrap}nav{overflow-x:auto;white-space:nowrap}svg{height:auto!important}h2,h3{scroll-margin-top:76px}tr:nth-child(even){background:#ecf2f4}a{color:#00706a}.chart{padding:16px;background:white;overflow:auto;border:1px solid #dce5e8;border-radius:12px}svg{max-width:100%;height:auto;min-width:540px;display:block;margin:auto}code{overflow-wrap:anywhere}nav{position:sticky;top:0;background:#163c53;padding:.5em;z-index:1}nav a{color:white;margin:0 1em}a[id],h2,h3{scroll-margin-top:75px}@media print{nav{display:none}tr,svg{break-inside:avoid}body{font-size:10pt}h3,h4{break-after:avoid}}</style><body><nav><a href="#">回到顶部</a><a href="#directory">表目录</a><a href="#erd">关系图</a><a href="#check">事务规则</a><a href="#upgrade">升级与验收</a></nav><h1 id="客户端数据库设计">客户端数据库设计</h1>
-<p>工作流平台 v1.2　/　逻辑设计与 SQLite 建表草案　/　29 张表 · 8 张分区 ERD · 178 个字段</p>
+<p>工作流平台 v1.2　/　逻辑设计与 SQLite 建表草案　/　29 张表 · 8 张分区 ERD · 179 个字段</p>
 <p>每个本地用户一个 SQLite 工作库，随客户端内置。自建资源可离线使用。导入资源按入口许可执行。只有用户明确上传的资源才进入服务器库。</p>
 <h2 id="本版变更">本版变更</h2>
 <p>沿用 v1.1 的 24 张表，新增 5 张。按《工作流平台设计与步骤规范 v1.2》第 5、6、7、8、9 节设计。表结构是建议实现，阈值是可调整的策略初值。</p>
@@ -2589,7 +2589,7 @@
 </div>
 <p><a id="t_local_origin"></a></p>
 <h4 id="t_local_origin-版本来源">t_local_origin　版本来源</h4>
-<p>本地版本的来源证据。导入时保留原发布者与验证过的清单摘要。多处导入同版时保留首个可信来源，各账号授权另按连接记录。</p>
+<p>本地版本的来源证据。导入时保留原发布者、显示名与验证过的清单摘要。多处导入同版时保留首个可信来源，各账号授权另按连接记录。</p>
 <p>维护方：本地数据服务。保留规则：来源随版本保留，许可复核后替换，确认历史按留存策略清理。</p>
 <table>
 <colgroup>
@@ -2620,18 +2620,24 @@
 <td>自写或模型或导入或待核实（local / generated / imported / unknown）</td>
 </tr>
 <tr class="odd">
+<td>publisher_name</td>
+<td>文本 / TEXT</td>
+<td>是</td>
+<td>签名清单中的发布者显示名，旧版本可为空</td>
+</tr>
+<tr class="even">
 <td>publisher_uuid</td>
 <td>文本 / TEXT</td>
 <td>是</td>
 <td>来源发布者UUID</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td>manifest_hash</td>
 <td>摘要 / TEXT</td>
 <td>是</td>
 <td>已验签的来源清单摘要</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td>recorded_at</td>
 <td>时间 / TEXT</td>
 <td>否</td>

@@ -67,25 +67,28 @@ def _extensions(field):
     return tuple(result)
 
 
-def check_files(field, value, *, stored=False):
+def check_files(field, value, *, stored=False, on_save=None):
     """File paths are runtime values, including those inside objects and arrays."""
     if not isinstance(field, dict):
         return
-    if file_format(field):
+    fmt = file_format(field)
+    if fmt:
         if stored:
             ensure(value == "", "文件路径只能在运行时提供，不能写入资源定义")
         else:
             ensure(text(value) and "\0" not in value, "文件路径无效")
             exts = _extensions(field)
             ensure(not exts or value.lower().endswith(exts), "文件扩展名不符合要求")
+            if fmt == "save-file" and on_save is not None:
+                on_save(value)
     elif isinstance(value, dict):
         props = field.get("properties", {})
         for name, item in value.items():
             rule = props.get(name, field.get("additionalProperties"))
-            check_files(rule, item, stored=stored)
+            check_files(rule, item, stored=stored, on_save=on_save)
     elif isinstance(value, list) and "items" in field:
         for item in value:
-            check_files(field["items"], item, stored=stored)
+            check_files(field["items"], item, stored=stored, on_save=on_save)
 
 
 def schema_check(field, depth=0, *, output=False):

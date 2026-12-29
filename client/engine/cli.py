@@ -8,6 +8,8 @@ import threading
 from pathlib import Path
 from uuid import UUID
 
+from sqlalchemy import select
+
 from client.demos import NAMES, definitions, run_example
 from client.engine.debug import Control, history
 from client.engine.dependencies import available
@@ -41,6 +43,13 @@ class Local:
 
     def action(self, req, confirm=None):
         act = req["action"]
+        draft_run = act == "run" and "draft" in req
+        has_proposals = "generatedSteps" in req or "generatedWorkflows" in req
+        if has_proposals:
+            ensure(
+                act in ("validate", "save") or draft_run,
+                "生成资源仅可随草稿校验、调试或保存",
+            )
         if act == "history":
             return history(self.db.home / "logs", key(req))
         if act in ("draftGet", "draftPut", "draftDelete"):
@@ -60,7 +69,6 @@ class Local:
             from client.engine.exchange import dispatch
 
             return dispatch(self, req)
-        draft_run = act == "run" and "draft" in req
         if act == "run" and not draft_run and req.get("connection"):
             with self.db.session() as s:
                 vid = self.db.resources(s).version_id(*key(req))
@@ -77,7 +85,15 @@ class Local:
             repo = self.db.resources(s)
             Origin = self.db.tables["t_local_origin"]
 
+            proposed = {}
+            if has_proposals:
+                from client.engine.generated import proposed_resources
+
+                proposed = proposed_resources(req, repo)
+
             def resolve(u, v):
+                if (u, v) in proposed:
+                    return proposed[u, v]
                 spec = repo.load(u, v)
                 vid = repo.version_id(u, v)
                 state = s.get(self.db.tables["t_resource_version"], vid)
@@ -104,23 +120,40 @@ class Local:
                 )
 
             def catalog():
+                # Fetch provenance and current visibility together. Never expose
+                # imported dependency-only versions as stand-alone resources.
+                state = self.db.tables["t_remote_state"]
+                allowed = select(state.version_id).where(
+                    state.can_execute == 1, state.remote_status == "ready"
+                )
+                origins = dict(s.execute(
+                    select(Origin.version_id, Origin.origin_kind).where(
+                        Origin.origin_kind.in_(["local", "generated"])
+                        | Origin.version_id.in_(allowed)
+                    )
+                ).all())
                 return [
-                    dict(r, origin=s.get(Origin, r["id"]).origin_kind)
-                    for r in repo.list()
-                    if visible(r["id"])
+                    dict(r, origin=origins[r["id"]])
+                    for r in repo.list() if r["id"] in origins
                 ]
 
+            if act in ("validate", "save") or draft_run:
+                for child in proposed.values():
+                    validate(child, resolve)
+                validate(req["draft"] if draft_run else req["spec"], resolve)
             if act == "validate":
-                validate(req["spec"], resolve)
                 return {"valid": True}
             if act == "llmCandidates":
                 ensure(req["kind"] in ("workflow", "step"), "候选类型无效")
+                kinds = {req["kind"]}
+                if req["kind"] == "workflow" and req.get("includeSteps") is True:
+                    kinds.add("step")
                 platform = {"darwin": "macos", "win32": "windows"}.get(
                     sys.platform, sys.platform
                 )
                 candidates = []
                 for row in catalog():
-                    if row["kind"] != req["kind"] or row["origin"] == "imported":
+                    if row["kind"] not in kinds or row["origin"] == "imported":
                         continue
                     try:
                         spec = resolve(*key(row))
@@ -155,17 +188,21 @@ class Local:
                 items = (
                     definitions(req.get("demo", "title"))
                     if act == "seed"
-                    else [req["spec"]]
+                    else [*proposed.values(), req["spec"]]
                 )
                 for spec in items:
-                    validate(spec, resolve)
+                    if act == "seed":
+                        # Seed definitions resolve earlier items from this transaction.
+                        validate(spec, resolve)
                     vid = repo.save(spec, self.owner)
                     if not s.get(Origin, vid):
                         s.add(
                             Origin(
                                 version_id=vid,
                                 origin_kind=(
-                                    "generated" if req.get("generated") else "local"
+                                    "generated"
+                                    if key(spec) in proposed or req.get("generated")
+                                    else "local"
                                 ),
                                 recorded_at=now(),
                             )
@@ -198,6 +235,7 @@ class Local:
                         kind=obj["kind"],
                         root=key(obj) == key(req),
                         publisher=origin.publisher_uuid or self.owner,
+                        publisher_name=origin.publisher_name,
                         capabilities=permissions,
                         dependencies=obj.get("dependencies", []),
                     )
@@ -206,7 +244,6 @@ class Local:
             if draft_run:
                 root = req["draft"]
                 ensure(key(root) == key(req), "调试版本不一致")
-                validate(root, resolve)
             else:
                 root = repo.load(req["uuid"], req["version"])
             if act == "run" and req.get("remote"):
@@ -227,7 +264,7 @@ class Local:
             ensure(req.get("confirmed") is True, "请审阅并确认执行本机脚本")
             consents = {}
             for obj in frozen.values():
-                if draft_run and obj is root:
+                if draft_run and (obj is root or key(obj) in proposed):
                     continue
                 vid = repo.version_id(*key(obj))
                 origin = s.get(Origin, vid)
@@ -250,7 +287,7 @@ class Local:
         # All dialogs and scripts run outside write transactions. Confirmation is per node occurrence.
         def prompt(obj, args):
             accepted = confirm is not None and confirm(obj) is True
-            if draft_run and key(obj) == key(root):
+            if draft_run and (key(obj) == key(root) or key(obj) in proposed):
                 return accepted
             vid, sha, _ = consents[key(obj)]
             with self.db.session(write=True) as tx:
@@ -312,6 +349,7 @@ def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("ipc")
+    commands.add_parser("reader")
     commands.add_parser("list")
     for action in ("seed", "demo"):
         command = commands.add_parser(action)
@@ -322,6 +360,19 @@ def main():
     cmd = args.command
     try:
         app = Local(os.getenv("WF_CLIENT_HOME", str(Path.home() / ".workflow-local")))
+        if cmd == "reader":
+            allowed = {"list", "get", "history", "inspect", "draftGet", "llmCandidates", "validate"}
+            for line in messages():
+                try:
+                    req = json.loads(line)
+                    ensure(req["action"] in allowed, "此通道仅允许读取")
+                    reply = {"ok": True, "data": app.action(req)}
+                    raw = json.dumps(reply, ensure_ascii=False, allow_nan=False)
+                except Exception as exc:
+                    raw = json.dumps({"ok": False, "error": str(exc)[:500]})
+                sys.stdout.buffer.write((raw + "\n").encode())
+                sys.stdout.buffer.flush()
+            return
         if cmd == "demo":
             data = run_example(app, args.demo, args.output)
         elif cmd == "ipc":
