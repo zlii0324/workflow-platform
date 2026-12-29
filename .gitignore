@@ -1,23 +1,37 @@
 .env
 .env.*
-!.env.example*
+*.env
+*.env.*
+!/server/.env.example
+!/server/.env.example.test
+!/server/.env.example.prod
+!/client/settings.example.env
 .venv/
 var/
 *.db*
 *.sqlite*
 *.key
+*.p12
+*.pfx
+*.pem
 *.zip
 *.log
 __pycache__/
 *.py[cod]
 .ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
 node_modules/
 dist/
 .DS_Store
+.Rhistory
 
-!docs/database/*.db
+# Only the two schema-only inspection databases belong in Git.
+!/docs/database/client.db
+!/docs/database/server.db
 
 /server/packages/
 *.whl
 ai-settings.json
-ai-settings.json.*.tmp
+ai-settings.json.*
