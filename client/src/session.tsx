@@ -6,11 +6,30 @@ import {confirmAction} from './confirm.ts'
 type User={setup?:boolean;offline?:boolean;id:string;uuid:string;login:string;display_name:string;employee_no:string|null;admin:boolean;is_active:boolean}
 type Reply<T>={ok:true;data:T}|{ok:false;error:string;code?:'AUTH_REQUIRED'|'UNAVAILABLE'|'BUSY'}
 declare global {
-  interface Window {workflow?:{onProgress?:(callback:(event:RunEvent)=>void)=>()=>void;request<T>(req:object):Promise<Reply<T>>}}
+  interface Window {workflow?:{
+    onProgress?:(callback:(event:RunEvent)=>void)=>()=>void
+    onModelProgress?:(callback:(event:ModelProgress)=>void)=>()=>void
+    onMcpReview?:(callback:(event:McpReview|null)=>void)=>()=>void
+    onMcpRefresh?:(callback:()=>void)=>()=>void
+    onResidents?:(callback:(jobs:ResidentJob[])=>void)=>()=>void
+    onCliProgress?:(callback:(phase:'starting'|'running'|'tool'|'responding')=>void)=>()=>void
+    request<T>(req:object):Promise<Reply<T>>
+  }}
 }
+export type ResidentJob={
+  uuid:string;version:string;name:string;step:{name:string;uuid:string;version:string}
+  status:'starting'|'running'|'waiting'|'stopping'|'stopped'|'completed'|'failed'
+  startedAt:number;updatedAt:number;endedAt?:number;error?:string
+  events:{at:number;status:string;name:string;error?:string}[]
+}
+export type McpReview={id:string;action:'save'|'run'|'output';title:string;detail:string;content:string}
+export type ModelProgress={phase:'plan'|'implement'|'validate'|'assemble';calls:number;completed:number;total:number}
 export type RunEvent={name:string;node_path:string[];status:string;duration_ms?:number;script_line?:number;error_code?:string;attempt?:number;inputs?:unknown;outputs?:unknown;execution_id?:string;at?:string}
 type Action='browse'|'outputFile'|'llmSettingsOpenCode'|'chooseFile'|'config'|'llmTest'|'history'|'admin'|'llmPreview'|'llmGenerate'|'llmValidate'|'control'|'list'|'get'|'save'|'seed'|'run'|'inspect'|'draftPut'|'draftGet'|'draftDelete'
   |'llmSettings'|'llmSettingsSave'|'llmSettingsReset'|'llmSettingsTest'|'llmCancel'
+  |'mcpStatus'|'mcpEnable'|'mcpDisable'|'mcpDecision'
+  |'residentList'|'residentStart'|'residentStop'
+  |'llmAssistPreview'|'llmAssist'|'cliPaths'|'cliPick'|'cliRun'|'cliCancel'
   |'preflight'|'upload'|'library'|'download'|'access'|'recipients'|'share'|'delegate'
 type Session={
   user:User

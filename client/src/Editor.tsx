@@ -13,7 +13,7 @@ import {excelStep} from './excel.ts'
 const template='def execute(inputs: dict, context: dict) -> dict:\n    text = inputs["text"].strip()\n    return {"text": text}'
 const schema=(description:string)=>({type:'object',properties:{text:{type:'string',description}},required:['text'],additionalProperties:false})
 const abilities={file_read:'读取文件',file_write:'写入文件',file_delete:'删除文件',network:'网络',clipboard:'剪贴板',desktop_control:'桌面控制',subprocess:'子进程',database:'数据库'}
-type Props={beforeLeave:RefObject<null|(()=>Promise<boolean>)>;kind:Kind;base?:Spec;library:Meta[];done:(m:Meta)=>void;cancel:()=>void}
+type Props={aiPrompt?:string;beforeLeave:RefObject<null|(()=>Promise<boolean>)>;kind:Kind;base?:Spec;library:Meta[];done:(m:Meta)=>void;cancel:()=>void}
 type Settings={platforms?:string[];category?:string;tags?:string[];idempotent?:boolean;max_retries?:number;retry_interval_seconds?:number}
 function initial(base?:Spec & Settings){
   return {uuid:base?.uuid??crypto.randomUUID(),name:base?.name??'',description:base?.description??'',scenes:base?.scenarios.join('\n')??'',
@@ -29,6 +29,7 @@ type Stored={document:Draft;updated_at:string}
 function slot({kind,base}:Props){return {kind,base:base?ref(base):undefined}}
 export function Editor(props:Props){
   const {call}=useSession()
+  const [prompt,setPrompt]=useState(props.aiPrompt)
   const [stored,setStored]=useState<Stored|null>(),[error,fail]=useState('')
   function load(){
     fail('')
@@ -39,9 +40,9 @@ export function Editor(props:Props){
     {error?<div role="alert" className="error">草稿读取失败 · DRAFT_READ · {error} <button onClick={load}>重试</button></div>:
       <div className="draft-loading" role="status" aria-label="正在读取草稿"><div/><div/><div/></div>}
     <button onClick={props.cancel}>返回</button></main>
-  return <DocumentEditor key={stored?.updated_at??'new'} {...props} stored={stored} discard={()=>setStored(null)}/>
+  return <DocumentEditor key={stored?.updated_at??'new'} {...props} aiPrompt={prompt} consumed={()=>setPrompt(undefined)} stored={stored} discard={()=>setStored(null)}/>
 }
-function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
+function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consumed:()=>void}){
   const {kind,base,library,done,cancel,stored,discard}=props
   const {call}=useSession()
   const version=base?nextPatch(base,library):'1.0.0'
@@ -180,7 +181,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
     <header><h2>{base?'修订':'新建'}{kinds[kind]}</h2><code>v{version}</code>
       <small className="grow" role="status">{note}</small>
       {!base&&kind==='step'&&<button disabled={busy} onClick={()=>once(applyExcelTemplate)} title="读取 .xlsx，整理首张表并另存为新文件"><FileSpreadsheet/>Excel 模板</button>}
-      {!busy&&<Composer kind={kind} base={base} version={version} draft={doc} onApply={patch=>{
+      {!busy&&<Composer initialPrompt={props.aiPrompt} consumed={props.consumed} kind={kind} base={base} version={version} draft={doc} onApply={patch=>{
         if(base){
           patch.changelog=doc.changelog.trim()||'基于 '+base.version+' 的 AI 辅助修订'
         }

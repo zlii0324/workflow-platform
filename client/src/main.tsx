@@ -1,11 +1,14 @@
 import {fieldLabel} from './inputModel.ts'
 import {useEffect,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {Play,Plus,Search,RefreshCw,Database,Code2,Braces,Workflow,Layers3,CircleAlert,Library,PackagePlus,Pencil,LogOut,CircleUserRound,Cloud,CloudOff,PanelLeftClose,PanelLeftOpen} from 'lucide-react'
+import {Play,Plus,Search,RefreshCw,Database,Code2,Braces,Workflow,Layers3,CircleAlert,Library,PackagePlus,Pencil,LogOut,CircleUserRound,Cloud,CloudOff,PanelLeftClose,PanelLeftOpen,Activity} from 'lucide-react'
 import {kinds,key,ref,pretty,isLocal,type Kind,type Spec,type Meta,type Ref,type Schema} from './model.ts'
 import {Editor} from './Editor.tsx'
 import {AiSettingsButton} from './AiSettings.tsx'
+import {OpenCodeButton} from './OpenCode.tsx'
+import {PlatformAI} from './PlatformAI.tsx'
 import {Run} from './Run.tsx'
+import {Residents,useResidents} from './Resident.tsx'
 import {DemoPicker,DemoGuide} from './Demos.tsx'
 import {GraphPreview} from './Canvas.tsx'
 import {UploadButton,SharedLibrary} from './Sharing.tsx'
@@ -51,10 +54,13 @@ function Detail({spec,library,open,revise,goShared}:{goShared:(id:string)=>void,
 }
 
 function Workspace(){
-  const {user,call,logout,running,leaving}=useSession()
+  const {user,call,logout,running,leaving,refreshCatalog}=useSession()
   const [items,setItems]=useState<Meta[]>([]),[item,setItem]=useState<Spec>(),[filter,menu]=useState<'all'|Kind>('all')
   const [search,query]=useState(''),[editor,edit]=useState<Kind|'revision'>(),[error,fail]=useState(''),[loading,busy]=useState(false)
   const [shared,goShared]=useState<string>()
+  const [resident,showResidents]=useState(false)
+  const [aiPrompt,setPrompt]=useState<string>()
+  const jobs=useResidents()
   const [collapsed,collapse]=useState(false),[notice,notify]=useState('')
   const [showDemos,pickDemo]=useState(false)
   const listBox=useRef<HTMLDivElement>(null)
@@ -67,6 +73,7 @@ function Workspace(){
     try{
       if(editor && beforeLeave.current && !await beforeLeave.current())return
       edit(undefined)
+      setPrompt(undefined)
       next()
     }finally{switching.current=false}
   }
@@ -111,6 +118,12 @@ function Workspace(){
       window.removeEventListener('workflow:refresh',sync)
     }
   },[editor,running,leaving])
+  useEffect(()=>window.workflow?.onMcpRefresh?.(()=>{
+    // An external save must not replace the current selection or editor draft.
+    if(editor)refreshCatalog()
+    else void reload()
+    notify('已将 OpenCode 创建的资源保存到本机')
+  }),[editor,filter,item])
   useEffect(()=>{
     if(!notice)return
     const timer=window.setTimeout(()=>notify(''),3200)
@@ -118,7 +131,7 @@ function Workspace(){
   },[notice])
   useEffect(()=>{listBox.current?.querySelector('.selected')?.scrollIntoView?.({block:'nearest'})},[item])
   function changeFilter(k:'all'|Kind){
-    goShared(undefined);menu(k);query('')
+    showResidents(false);goShared(undefined);menu(k);query('')
     if(item&&(k==='all'||item.kind===k)&&!loading&&!error)return
     const first=items.find(x=>k==='all'||x.kind===k)
     if(first)void open(first)
@@ -136,12 +149,21 @@ function Workspace(){
     {editor&&error&&<div className="status-note error" role="alert">{error}<button onClick={()=>window.dispatchEvent(new Event('workflow:refresh'))}>重试</button></div>}
     <nav aria-label="工作区导航"><div className="brand"><b><Workflow size={20}/></b><span>工作流平台</span>
       <button className="collapse-nav" aria-expanded={!collapsed} aria-label={collapsed?'展开导航':'折叠导航'} title={collapsed?'展开导航':'折叠导航'} onClick={()=>collapse(!collapsed)}>{collapsed?<PanelLeftOpen/>:<PanelLeftClose/>}</button></div>
+      <PlatformAI disabled={running||leaving} onCreate={(kind,prompt)=>navigate(()=>{
+        changeFilter(kind);setPrompt(prompt);edit(kind)
+      })} onResidents={()=>navigate(()=>{goShared(undefined);showResidents(true);void jobs.refresh()})}/>
       <small>本地工作区</small>
-      {(['all',...options] as const).map(k=>{const Glyph=icons[k];return <button disabled={running||leaving} title={k==='all'?'全部资源':kinds[k]+'库'} aria-current={shared===undefined&&filter===k?'page':undefined} className={shared===undefined&&filter===k?'active':''} key={k} onClick={()=>navigate(()=>changeFilter(k))}><Glyph/><span className="grow">{k==='all'?'全部资源':kinds[k]+'库'}</span><small>{items.filter(i=>k==='all'||i.kind===k).length}</small></button>})}
+      {(['all',...options] as const).map(k=>{const Glyph=icons[k],active=!resident&&shared===undefined&&filter===k;return <button disabled={running||leaving} title={k==='all'?'全部资源':kinds[k]+'库'} aria-current={active?'page':undefined} className={active?'active':''} key={k} onClick={()=>navigate(()=>changeFilter(k))}><Glyph/><span className="grow">{k==='all'?'全部资源':kinds[k]+'库'}</span><small>{items.filter(i=>k==='all'||i.kind===k).length}</small></button>})}
+      <button title="长期运行助手" aria-label="长期运行助手" aria-description={'活跃任务 '+jobs.active.length+' 个'}
+        className={'resident-link'+(resident?' active':'')} disabled={running||leaving} aria-current={resident?'page':undefined}
+        onClick={()=>navigate(()=>{goShared(undefined);showResidents(true);void jobs.refresh()})}>
+        <Activity/><span className="grow">长期运行助手</span><small className={jobs.active.length?'resident-count':''}>{jobs.active.length}</small>
+      </button>
       <small>服务器</small>
-      <button title="共享库" disabled={running||leaving} className={shared!==undefined?'active':''} onClick={()=>navigate(()=>goShared(''))}><Cloud/>共享库</button>
+      <button title="共享库" disabled={running||leaving} className={shared!==undefined?'active':''} onClick={()=>navigate(()=>{showResidents(false);goShared('')})}><Cloud/>共享库</button>
       {user.admin&&<button title="管理后台" disabled={running||leaving||user.offline} onClick={()=>call('admin').catch(e=>window.alert(String(e)))}><Database/>管理后台</button>}
       <div className="grow"/>
+      <OpenCodeButton disabled={running||leaving}/>
       <AiSettingsButton disabled={running||leaving}/>
       {user.admin&&<LocalSettingsButton disabled={running||leaving||user.offline||!!editor} onApplied={()=>notify('本机配置已保存并生效')}/>}
       <div className="local">{user.offline?<><CloudOff/>离线 · 本机工作区</>:shared!==undefined?<><Cloud/>已连接服务器</>:<><Database/>本机保存 · 手动上传</>}</div>
@@ -152,10 +174,12 @@ function Workspace(){
           <small>{user.admin?'管理员':'用户'} · {user.login}</small>
         </div>
         <button title="退出登录" aria-label="退出登录" disabled={running||leaving}
-          onClick={async()=>{if(await confirmAction('退出当前账号？','将结束本机登录会话，重新访问需输入账号密码。','退出登录'))void navigate(logout)}}><LogOut/></button>
+          onClick={async()=>{if(await confirmAction('退出当前账号？','将结束本机登录会话，重新访问需输入账号密码。'+
+            (jobs.active.length?'当前 '+jobs.active.length+' 个长期运行任务将停止，已完成的操作不会撤销。':'退出会停止当前账号的长期运行任务。'),'退出登录'))void navigate(logout)}}><LogOut/></button>
       </div>
     </nav>
-    {editor?<Editor beforeLeave={beforeLeave} kind={editor==='revision'?item!.kind:editor} base={editor==='revision'?item:undefined} library={items} done={async m=>{edit(undefined);query('');await reload(m)}} cancel={()=>edit(undefined)}/>:shared!==undefined?
+    {resident?<Residents jobs={jobs} library={items} loading={loading} error={error} reload={()=>reload()} openLibrary={()=>changeFilter('assistant')}/>:
+      editor?<Editor key={editor+String(aiPrompt)} aiPrompt={aiPrompt} beforeLeave={beforeLeave} kind={editor==='revision'?item!.kind:editor} base={editor==='revision'?item:undefined} library={items} done={async m=>{edit(undefined);setPrompt(undefined);query('');await reload(m)}} cancel={()=>{edit(undefined);setPrompt(undefined)}}/>:shared!==undefined?
       <SharedLibrary focusId={shared||undefined} onDownloaded={r=>{goShared(undefined);menu('all');query('');void reload(r,'all')}}/>:<>
       <aside><header><h2 className="grow">{name}</h2>{filter==='all'&&<button disabled={loading} onClick={()=>pickDemo(true)}><PackagePlus/>载入示例</button>}<button disabled={loading} title="刷新" onClick={()=>reload()}><RefreshCw/></button></header>
         <div className="search"><Search size={15}/><input aria-label="搜索本地资源" placeholder="搜索名称、分类、标签或描述" value={search} onChange={e=>query(e.target.value)}/></div>

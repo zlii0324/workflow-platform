@@ -42,3 +42,18 @@ dialog.composer-dialog{width:min(720px,94vw);max-height:91vh;min-width:0;overflo
 .revision-base span{font-size:12px;color:var(--accent);font-variant-numeric:tabular-nums}
 .composer-dialog .revision-base p{flex-basis:100%;margin:0;font-size:12px}
 .composer-dialog .composer-warning summary{color:var(--warning)}
+.composer-mode{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.composer-mode strong{margin-right:4px}
+.composer-mode label{display:flex;align-items:center;gap:8px;margin:0;padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius);cursor:pointer;font-weight:500}
+.composer-mode input{margin:0;width:16px;height:16px;accent-color:var(--accent)}
+.composer-mode label:has(:checked){color:var(--accent);border-color:var(--accent);background:var(--tint);font-weight:600}
+.composer-mode label:has(:enabled):hover{border-color:var(--hover);color:var(--hover)}
+.composer-mode label:has(:focus-visible){outline:2px solid var(--focus);outline-offset:2px}
+.composer-mode label:has(:enabled):active{color:white;background:var(--hover)}
+.composer-mode label:has(:disabled){color:var(--muted);cursor:default}
+.composer-dialog[aria-busy=true] .composer-mode label{cursor:progress}
+.composer-dialog .composer-stages{margin:12px 0;padding:8px 12px;background:var(--tint);border-radius:var(--radius);color:var(--accent)}
+.composer-stages p{margin:4px 0 0;color:var(--ink)}
+.composer-progress{position:sticky;bottom:-24px;background:white;border-top:1px solid var(--line);padding:12px 0;font-variant-numeric:tabular-nums}
+.composer-progress strong{color:var(--accent)}
+.composer-progress small{margin-left:12px;color:var(--muted)}
