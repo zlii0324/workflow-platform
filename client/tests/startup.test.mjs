@@ -25,6 +25,7 @@ async function boot({packaged=false,standalone,env={},settings,platform='darwin'
   let ready,workspace,handler,window
   const calls=[]
   const overrides={
+    './residents.cjs':load('../residents.cjs'),
     './package.json':{workflowStandalone:standalone},
     './workspace.cjs':{createWorkspace(opts){
       workspace=opts

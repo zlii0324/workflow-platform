@@ -35,3 +35,9 @@ dist/
 *.whl
 ai-settings.json
 ai-settings.json.*
+
+# OpenCode belongs to the workstation. Its local config can contain credentials.
+opencode
+opencode.exe
+opencode.json
+opencode.jsonc

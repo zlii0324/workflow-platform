@@ -119,8 +119,64 @@ async function localSettings(req,admin,dir,authorize){
   }
   return {reconnect}
 }
+const residents=require('./residents.cjs').createResidents({
+  launch:dir=>spawn(python,[...flags,'client.engine.cli','ipc'],{
+    cwd:root,windowsHide:true,env:engineEnv(dir),stdio:['pipe','pipe','ignore']
+  }),
+  publish:jobs=>{if(win&&!win.isDestroyed())win.webContents.send('wf:residents',jobs)},
+  confirmStep,
+  async confirmStart({name,version,step,items}){
+    const capabilities=[...new Set(items.flatMap(i=>i.capabilities||[]))]
+    const answer=await dialog.showMessageBox(win,{type:'warning',title:'启动长期运行助手',
+      message:'允许「'+name+'」v'+version+' 在后台运行？',
+      detail:'仅「'+step.name+'」v'+step.version+' 可持续执行，其他步骤保留超时限制。\n声明的能力：'+(capabilities.join('、')||'无')+
+        '\n脚本拥有本机用户权限。请先核对代码和资源占用。登录自然到期后继续运行，手动停止、退出账号或关闭窗口时结束。不会自动重启。',
+      buttons:['取消','确认启动'],defaultId:0,cancelId:0,noLink:true})
+    return answer.response===1
+  }
+})
+const cli={
+  discover:()=>require('./opencode-cli.cjs').discoverOpenCode(),
+  progress({phase}){
+    if(win&&!win.isDestroyed())win.webContents.send('wf:cli-progress',phase)
+  },
+  async pick(field){
+    const file=field==='executable'
+    const result=await dialog.showOpenDialog(win,{title:file?'选择可信的 OpenCode 程序':'选择可信的 OpenCode 工作目录',
+      properties:[file?'openFile':'openDirectory']})
+    return result.canceled?null:result.filePaths[0]
+  },
+  async confirm({directory,executable,prompt}){
+    const answer=await dialog.showMessageBox(win,{type:'warning',title:'交给 OpenCode CLI',
+      message:'允许 OpenCode 在本机执行这项任务？',
+      detail:'程序：'+executable+'\n工作目录：'+directory+
+        '\n工作目录不限制访问范围。OpenCode 可能加载项目配置、向其模型发送内容，并按已有权限读写文件、联网或操作其他应用。请只使用可信程序和项目。\n\n任务全文\n'+prompt,
+      buttons:['取消','交给 OpenCode 执行'],defaultId:0,cancelId:0,noLink:true})
+    return answer.response===1
+  },
+  run:opts=>require('./opencode-cli.cjs').runOpenCode(opts)
+}
 function connect(url,publicKey) {
-  workspace=createWorkspace({url,publicKey,home,send,dispatchEngine,stopReader,confirmRun,chooseFile,localSettings,
+  workspace=createWorkspace({url,publicKey,home,send,dispatchEngine,stopReader,confirmRun,chooseFile,localSettings,residents,cli,
+    openMcp(options){
+      return require('./mcp-service.cjs').openMcp({...options,root,data,python,
+        publish(review){
+          if(!win||win.isDestroyed())return
+          if(review){
+            if(win.isMinimized())win.restore()
+            win.show()
+            win.focus()
+          }
+          win.webContents.send('wf:mcp-review',review)
+        },
+        refresh(){
+          if(win&&!win.isDestroyed())win.webContents.send('wf:mcp-refresh')
+        }
+      })
+    },
+    onModelProgress(data){
+      if(win&&!win.isDestroyed())win.webContents.send('wf:model-progress',data)
+    },
     outputFile:(dir,extensions)=>settings().outputPath(dir,config.WF_OUTPUT_DIR,extensions,false),
     llmEnv,
     safeStorage,
@@ -157,7 +213,7 @@ async function launchLocalService(){
   let active=false,stopped=false,event
   function stop(){
     active=false
-    app.removeListener('before-quit',stop)
+    app.removeListener('will-quit',stop)
     server.stdin.end()
   }
   function failed(){
@@ -178,7 +234,7 @@ async function launchLocalService(){
   }
   try{event=await next()}catch(e){stop();throw e}
   function activate(){
-    if(!active)app.once('before-quit',stop)
+    if(!active)app.once('will-quit',stop)
     active=true
     if(event.ready){
       connect('http://127.0.0.1:'+event.port,event.publicKey)
@@ -225,7 +281,7 @@ async function confirmRun(req) {
 async function confirmStep(event) {
   const {response}=await dialog.showMessageBox(win,{
     type:'warning',title:'关键步骤确认',message:'允许执行此步骤？',
-    detail:event.name+'   v'+event.version+
+    detail:(event.assistant?'长期运行助手 · '+event.assistant+'\n':'')+event.name+'   v'+event.version+
       '\n本次确认仅对当前步骤有效。拒绝不会回滚已经完成的操作。',
     buttons:['拒绝','执行此步骤'],cancelId:0,defaultId:0,noLink:true
   })
@@ -282,6 +338,26 @@ function send(req,dir) {
   })
 }
 
+let quitting=false,closing=false
+app.on('before-quit',()=>{quitting=true})
+async function closeWindow(event){
+  if(workspace?.isRunning()||closing){event.preventDefault();if(!closing)quitting=false;return}
+  const count=residents.count()
+  if(!count&&!workspace?.cliRunning())return
+  event.preventDefault()
+  closing=true
+  try{
+    const {response}=await dialog.showMessageBox(win,{type:'warning',title:'确认关闭工作区',
+      message:'停止后台任务并关闭窗口？',
+      detail:'长期运行助手 '+count+' 个'+(workspace?.cliRunning()?'，OpenCode CLI 任务 1 个':'')+'。已完成的操作不会撤销。',
+      buttons:['取消','停止并关闭'],defaultId:0,cancelId:0,noLink:true})
+    if(response!==1){quitting=false;return}
+    await Promise.all([residents.halt(),workspace?.stopCli()])
+  }catch{quitting=false;return}
+  finally{closing=false}
+  if(quitting)app.quit()
+  else if(!win.isDestroyed())win.close()
+}
 function createWindow() {
 
   win = new BrowserWindow({width:1280,height:850,minWidth:940,minHeight:670,
@@ -289,7 +365,8 @@ function createWindow() {
     webPreferences:{contextIsolation:true,sandbox:true,nodeIntegration:false,webSecurity:true,preload:path.join(__dirname,'preload.cjs')}})
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-navigate',e=>e.preventDefault())
-  win.on('close',e=>{if(workspace?.isRunning())e.preventDefault()})
+  win.webContents.on('did-start-loading',()=>{void workspace?.request({action:'mcpDisable'});void workspace?.stopCli()})
+  win.on('close',closeWindow)
   win.on('closed',()=>{void workspace?.logout()})
   win.loadFile(entry)
 }

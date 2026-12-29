@@ -21,6 +21,9 @@ class PackagingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "llm-agent.cjs"):
                 build.common(root, root / "site", "test", root, ui)
             (ui / "dist/llm-agent.cjs").write_text("bundled network client")
+            workstation_files = {"opencode", "opencode.exe", "opencode.json", "opencode.jsonc"}
+            for filename in workstation_files:
+                (ui / "dist" / filename).write_text("local OpenCode fixture")
             for name in ("react", "react-dom", "scheduler", "lucide-react", "electron", "undici"):
                 notice = ui / "notices" / name
                 notice.mkdir(parents=True)
@@ -41,15 +44,19 @@ class PackagingTests(unittest.TestCase):
                     app = resources / "app"
                     self.assertTrue((app / "dist/index.html").is_file())
                     self.assertTrue((app / "dist/graph.cjs").is_file())
+                    self.assertFalse(any(p.name in workstation_files for p in resources.rglob("*")))
                     self.assertEqual((app / "llm-agent.cjs").read_text(), "bundled network client")
                     config = json.loads((app / "package.json").read_bytes())
                     self.assertIs(config["workflowStandalone"], standalone)
                     self.assertTrue((app / config["main"]).is_file())
-                    for name in ("ai-settings.cjs", "ai-revision.cjs", "local-settings.cjs", "reader.cjs"):
+                    for name in ("ai-settings.cjs", "ai-revision.cjs", "candidate-shapes.cjs", "local-settings.cjs", "reader.cjs",
+                                 "mcp-service.cjs", "mcp-tools.cjs", "mcp-transport.cjs",
+                                 "residents.cjs", "opencode-cli.cjs"):
                         self.assertTrue((app / name).is_file())
                     backend = resources / "backend"
                     for file in (
                         "client/engine/cli.py",
+                        "client/engine/mcp_stdio.py",
                         "client/engine/runner.py",
                         "client/engine/worker.py",
                         "client/engine/embedded_venv.py",

@@ -37,7 +37,7 @@ function serverURL(value) {
   return url.href.replace(/\/+$/, '')
 }
 
-function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader,confirmRun,control,llmEnv,safeStorage,confirmHost,openAdmin,revealConfig,chooseFile,outputFile,localSettings,fetchImpl=fetch}) {
+function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader,confirmRun,control,llmEnv,onModelProgress,safeStorage,confirmHost,openAdmin,revealConfig,chooseFile,outputFile,localSettings,openMcp,residents,cli,fetchImpl=fetch}) {
   let base
   try { base = serverURL(url) } catch { /* Report configuration errors on login. */ }
   let current = null, signingIn = false, running = false
@@ -60,6 +60,9 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
     if (current) return {ok:false,error:'请先退出当前账号。'}
     signingIn = true
     try {
+      // Count the session from before the network round trip. A delayed login
+      // response must not turn natural expiry into a perceived revocation.
+      const expires=Date.now()+3600000
       const res = await api('login',null,{login:login.trim(),password})
       if ([400,401,403].includes(res.status)) return {ok:false,error:'账号或密码错误，或账号已停用。'}
       if (!res.ok) return unavailable()
@@ -71,24 +74,105 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
           typeof user.uuid!=='string' || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(user.uuid))
         return unavailable()
       const site = createHash('sha256').update(base).digest('hex').slice(0,16)
-      current = {token,user,publicKey:pinned||public_key,expires:Date.now()+3600000,dir:path.join(home,'accounts',site,user.uuid)}
-      current.ai=createAiSettings({dir:current.dir,defaults:llmEnv,safeStorage,confirmHost})
+      const next={token,user,publicKey:pinned||public_key,expires,dir:path.join(home,'accounts',site,user.uuid)}
+      next.ai=createAiSettings({dir:next.dir,defaults:llmEnv,safeStorage,confirmHost})
+      await residents?.attach(next.dir,next.expires)
+      current=next
       return success(user)
     } catch { return unavailable() }
     finally { signingIn = false }
   }
 
-  function clearSession(session){
+  function clearSession(session,keepLocal=session?.expires<=Date.now()){
     if(session&&session===current){
       current=null
+      residents?.detach(session.dir,keepLocal)
+      session.cliTask?.controller.abort()
+      stopMcp(session)
       session.generation?.abort()
       session.generation=null
       stopReader?.()
     }
   }
+  async function stopCli(){
+    const job=current?.cliTask
+    if(!job)return false
+    job.controller.abort()
+    try{await job.result}catch{}
+    return true
+  }
+  async function openCodeTask(session,req){
+    if(!cli)return {ok:false,error:'未安装 OpenCode 调用组件。'}
+    if(session.cliTask)return busy()
+    const paths=session.cliPaths??={directory:'',executable:cli.discover?.()??'opencode'}
+    if(req.action==='cliPaths')return success({...paths})
+    if(req.action==='cliPick'){
+      if(!['directory','executable'].includes(req.field))return {ok:false,error:'请选择目录或程序。'}
+      const selected=await cli.pick(req.field)
+      if(current!==session||session.expires<=Date.now())return denied()
+      if(selected)paths[req.field]=selected
+      return success({...paths})
+    }
+    // Only accept the exact program and working directory shown in this session.
+    if(req.directory!==paths.directory||!paths.directory||!paths.executable||req.executable!==paths.executable)
+      return {ok:false,error:'工作目录或程序已改变，请重新选择。'}
+    const prompt=req.prompt
+    if(req.consent!==true||typeof prompt!=='string'||!prompt.trim()||Buffer.byteLength(prompt)>32768||
+        /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(prompt))
+      return {ok:false,error:'请核对任务描述，移除控制字符并限制在 32 KB 内。'}
+    const params={...paths,prompt}
+    const job={controller:new AbortController()}
+    session.cliTask=job
+    const {signal}=job.controller
+    const timer=setTimeout(()=>job.controller.abort(),Math.max(0,session.expires-Date.now()))
+    try{
+      if(!await cli.confirm(params)||signal.aborted)return {ok:false,error:'已取消，未启动 OpenCode。'}
+      const check=await verify(session,signal)
+      if(current!==session||session.expires<=Date.now())return denied()
+      if(signal.aborted)return {ok:false,code:'CANCELLED',error:'已取消，未启动 OpenCode。'}
+      if(!check.ok)return check
+      const options={...params,signal}
+      if(cli.progress)options.onProgress=event=>{
+        if(current===session&&session.cliTask===job&&!signal.aborted&&session.expires>Date.now()&&
+          ['starting','running','tool','responding'].includes(event?.phase))cli.progress({phase:event.phase})
+      }
+      job.result=cli.run(options)
+      const result=await job.result
+      if(current!==session||session.expires<=Date.now())return denied()
+      if(signal.aborted)return {ok:false,code:'CANCELLED',error:'OpenCode 任务已中止，请核对已完成的操作。'}
+      return success({text:result.text})
+    }catch(e){
+      if(current!==session||session.expires<=Date.now())return denied()
+      return {ok:false,error:/^(OPENCODE_[A-Z]+|CANCELLED)$/.test(e.code)?e.code+' · '+e.message:'OpenCode 启动失败，请检查程序和工作目录。'}
+    }finally{clearTimeout(timer);session.cliTask=null}
+  }
+  function stopMcp(session){
+    clearTimeout(session.mcpExpiry)
+    session.mcp?.close()
+    session.mcp=null
+  }
+  async function enableMcp(session){
+    if(!openMcp)return {ok:false,error:'此客户端未安装 OpenCode 接入组件。'}
+    if(session.mcp)return success(session.mcp.status)
+    const check=await verify(session)
+    if(!check.ok)return check
+    if(current!==session||session.expires<=Date.now())return denied()
+    const bridge=await openMcp({dir:session.dir,access:(request,signal)=>{
+      if(session!==current||session.mcp!==bridge||signal.aborted)return denied()
+      // Only the in-process tool handlers hold this closure. No renderer or
+      // external JSON property can select the privileged dispatch route.
+      return dispatch(request,{session,signal})
+    }})
+    if(current!==session||session.expires<=Date.now()){bridge.close();return denied()}
+    session.mcp=bridge
+    session.mcpExpiry=setTimeout(()=>stopMcp(session),session.expires-Date.now())
+    session.mcpExpiry.unref()
+    return success(bridge.status)
+  }
   async function logout() {
     const previous = current
-    clearSession(previous)
+    clearSession(previous,false)
+    await residents?.halt()
     if (previous) {
       // Always clear the local session even if the server is offline.
       try { await api('logout',previous.token,{}) } catch {}
@@ -137,7 +221,35 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
     return success(detail.ok?{items,detail:detail.data}:{items,error:detail.error})
   }
 
-  async function request(req) {
+  async function request(req,external) {
+    if(external&&(external.session!==current||external.signal.aborted||
+        !['list','get','inspect','session','llmCandidates','validate','save','run'].includes(req.action)))return denied()
+    if(req?.action==='cliCancel')return success(await stopCli())
+    if(residents&&['residentList','residentStop','residentStart'].includes(req?.action)){
+      const session=current
+      if(!session||session.expires<=Date.now()){clearSession(session);return denied()}
+      if(req.action==='residentList')return success(residents.list(session.dir))
+      if(req.action==='residentStop')return success(residents.stop(session.dir,req))
+      const check=await verify(session)
+      if(!check.ok)return check
+      const read=async payload=>{
+        if(current!==session)throw Error('登录状态已变化。')
+        const result=await dispatchEngine(payload,session.dir)
+        if(!result.ok||current!==session)throw Error('无法读取本机助手，请刷新重试。')
+        return result.data
+      }
+      const authorize=async()=>current===session&&(await verify(session)).ok&&current===session
+      return success(await residents.start(session.dir,req,read,authorize))
+    }
+    if(['mcpStatus','mcpDisable','mcpDecision'].includes(req?.action)){
+      if(!current||current.expires<=Date.now()){clearSession(current);return denied()}
+      if(req.action==='mcpDecision'){
+        if(!current.mcp?.decide(req.id,req.approved===true))return {ok:false,error:'请求已结束，请重新检查连接。'}
+        return success(true)
+      }
+      if(req.action==='mcpDisable')stopMcp(current)
+      return success(current.mcp?.status??{enabled:false})
+    }
     // Cancellation is local, including during the initial /me check.
     if(req?.action==='llmCancel'){
       if(!current||current.expires<=Date.now()){clearSession(current);return denied()}
@@ -161,29 +273,39 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
     }
     if (!session) return action==='session' ? success(null) : denied()
     if (session.expires<=Date.now()) { clearSession(session); return denied() }
+    if(action==='mcpEnable')return enableMcp(session)
+    if(['cliPaths','cliPick','cliRun'].includes(action))return openCodeTask(session,req)
     const fields = remoteFields.get(action)
     if (action==='session') {
       const check=await verify(session)
       if (current!==session) return denied()
-      return check.code==='UNAVAILABLE' ? success({...session.user,offline:true}) : check
+      return check.code==='UNAVAILABLE'&&!external ? success({...session.user,offline:true}) : check
     }
-    const llm = settingsActions.has(action)||['llmPreview','llmGenerate','llmValidate','llmTest'].includes(action)
-    if (!llm && !settings && action!=='chooseFile' && action!=='config' && action!=='admin' && !fields && !localActions.has(action)) return {ok:false,error:'拒绝请求'}
+    const llm = settingsActions.has(action)||['llmPreview','llmGenerate','llmValidate','llmTest','llmAssistPreview','llmAssist'].includes(action)
+    if (!external && !llm && !settings && action!=='chooseFile' && action!=='config' && action!=='admin' && !fields && !localActions.has(action)) return {ok:false,error:'拒绝请求'}
     const isRun = action==='run'
     if (isRun) running = true
-    const generating = action==='llmGenerate'
+    const generating = action==='llmGenerate'||action==='llmAssist'
     if(generating&&session.generation)return busy()
     if(generating)session.generation=new AbortController()
-    const signal=generating?session.generation.signal:undefined
+    const signal=generating?session.generation.signal:external?.signal
+    const cancelRun=()=>control?.('cancel')
     try {
       // Confirm before the final session check. A dialog can remain open past expiry.
-      if (isRun && !await confirmRun(req)) return {ok:false,error:'已取消，未启动脚本。'}
+      // External runs already passed a dedicated desktop review of the exact
+      // inputs and dependency list. Per-step confirmation still runs in Python.
+      if (isRun && !external && !await confirmRun(req)) return {ok:false,error:'已取消，未启动脚本。'}
       const draft = action.startsWith('draft')
       const check = draft ? success(null) : await (localReads.has(action)?readCheck(session):verify(session,signal))
       if (current!==session || session.expires<=Date.now()) { clearSession(session); return denied() }
       if(signal?.aborted)return cancelled()
       const offline = check.code==='UNAVAILABLE'
+      if(external&&!check.ok)return check
       if (!check.ok && !offline) return check
+      if(external&&(action==='llmCandidates'||action==='validate')){
+        const result=await dispatchEngine(req,session.dir)
+        return current===session?result:denied()
+      }
       if (fields && offline) return {ok:false,error:'服务连接中断，暂时无法访问共享库。'}
       if(settings){
         if(!check.data?.admin||!localSettings)return {ok:false,error:'请使用在线管理员账号。'}
@@ -224,6 +346,15 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
             const result=await session.ai.handle(req,isCurrent)
             return isCurrent()?success(result):denied()
           }
+          // A cancelled generation can still finish local reads. Never forward
+          // stale events, request contents or model replies to the next caller.
+          const report=generating&&req.progressive===true&&onModelProgress?event=>{
+            if(!isCurrent()||session.generation?.signal!==signal||!event)return
+            const {phase,calls,completed,total}=event
+            if(!['plan','implement','validate','assemble'].includes(phase)||
+                ![calls,completed,total].every(n=>Number.isSafeInteger(n)&&n>=0)||completed>total)return
+            onModelProgress({phase,calls,completed,total})
+          }:undefined
           const task=require('./llm.cjs').compose(req,async payload=>{
             if(!isCurrent())throw Error('会话已结束。')
             const r=await dispatchEngine(payload,session.dir)
@@ -235,7 +366,7 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
             const r=await api('prompts',session.token,undefined,signal)
             if(!r.ok)throw Error('无法读取管理员提示词。')
             return (await r.json()).items
-          },signal)
+          },signal,report)
           const data=await waitForModel(task,signal)
           if(current!==session)return denied()
           return signal?.aborted?cancelled():success(data)
@@ -267,10 +398,14 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
         }
       }
       if (action==='save') Object.assign(payload,{spec:req.spec,generated:req.generated===true})
+      if(isRun&&external)signal.addEventListener('abort',cancelRun,{once:true})
       const result = await dispatchEngine(payload,session.dir)
       return current===session ? result : denied()
     } finally {
-      if (isRun) running = false
+      if (isRun){
+        signal?.removeEventListener('abort',cancelRun)
+        running=false
+      }
       if (generating) session.generation=null
     }
   }
@@ -278,19 +413,21 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
   // reads remain concurrent, autosaves are serialized by the editor.
   const guarded=new Set(['login','logout','save','seed','run','upload','download','share','delegate','control',
     'llmTest','llmSettingsTest','llmSettingsSave','llmSettingsReset','llmSettingsOpenCode',
-    'draftDelete','localSettingsSave','localSettingsPick','chooseFile','admin'])
+    'draftDelete','localSettingsSave','localSettingsPick','chooseFile','admin','mcpEnable','mcpDisable','residentStart','residentStop',
+    'cliPick','cliRun','cliCancel'])
   const pending=new Set()
-  async function dispatch(req){
+  async function dispatch(req,external){
     const action=req?.action
-    if((pending.has('localSettingsSave')&&action!=='llmCancel')||
+    if((pending.has('localSettingsSave')&&!['llmCancel','mcpDisable','mcpDecision','residentStop','residentList'].includes(action))||
+       (pending.has('mcpEnable')&&action==='mcpDisable')||(pending.has('cliPick')&&action==='cliRun')||
        (action==='localSettingsSave'&&(pending.size||current?.generation))||pending.has(action))return busy()
     const lock=guarded.has(action)
     if(lock)pending.add(action)
-    try{return await request(req)}
+    try{return await request(req,external)}
     catch(e){return {ok:false,error:e instanceof Error?e.message:'本机操作失败，请重试。'}}
     finally{if(lock)pending.delete(action)}
   }
-  return {request:dispatch,logout,isRunning:()=>running}
+  return {request:req=>dispatch(req),logout,isRunning:()=>running,cliRunning:()=>!!current?.cliTask,stopCli}
 }
 
 module.exports = {createWorkspace}

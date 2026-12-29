@@ -4,6 +4,7 @@ import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {createWorkspace} from '../workspace.cjs'
+import llm from '../llm.cjs'
 
 const alice = {uuid:'08e82bec-6167-4c85-9e4a-308ae30d0738',login:'alice',is_active:true}
 const bob = {...alice,uuid:'f800546d-aa2b-46b2-8fb6-65342d90c560',login:'bob'}
@@ -255,6 +256,44 @@ test('只合并同一账号同时发起的读取校验，后续请求和写入�
 })
 
 const cancel={action:'llmCancel'}
+test('只转发进行中渐进式生成的阶段和计数，忽略取消或完成后迟到的通知',async t=>{
+  const events=[],started=Promise.withResolvers()
+  const {request}=setup({onModelProgress:event=>events.push(event)})
+  const plan={phase:'plan',calls:1,completed:0,total:0}
+  const implement={phase:'implement',calls:2,completed:0,total:1}
+  let finished
+  t.mock.method(llm,'compose',async(req,_read,_current,_env,_prompts,signal,report)=>{
+    if(req.action!=='llmGenerate'||!req.progressive){
+      assert.equal(report,undefined)
+      return {}
+    }
+    report({...plan,code:'不要发送',instructions:['私人需求']})
+    report({...plan,phase:'其他信息'})
+    report({...plan,completed:1})
+    report({...plan,calls:'隐藏内容'})
+    if(req.wait){
+      started.resolve(report)
+      await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}))
+    }else finished=report
+    report(implement)
+    return {}
+  })
+  await request(login)
+  for(const action of ['llmPreview','llmValidate','llmGenerate']){
+    assert.ok((await request({action,progressive:action!=='llmGenerate'})).ok)
+  }
+  const req={action:'llmGenerate',progressive:true}
+  const pending=request({...req,wait:true})
+  const cancelled=await started.promise
+  assert.deepEqual(events,[plan])
+  assert.ok((await request(cancel)).ok)
+  assert.equal((await pending).code,'CANCELLED')
+  assert.ok((await request(req)).ok)
+  cancelled(implement)
+  finished(implement)
+  assert.deepEqual(events,[plan,plan,implement])
+})
+
 function generationSetup(t,fetchModel,options={}){
   t.mock.method(globalThis,'fetch',fetchModel)
   const workspace=setup({

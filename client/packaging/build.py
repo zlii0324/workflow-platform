@@ -21,7 +21,8 @@ OUT = CLIENT / "out"
 VERSION = json.loads((CLIENT / "package.json").read_bytes())["version"]
 IDENTIFIER = "com.workflowstudio.desktop"
 EXCLUDE = shutil.ignore_patterns(
-    "__pycache__", "*.pyc", "test", "tests", "sitecustomize.py", ".DS_Store"
+    "__pycache__", "*.pyc", "test", "tests", "sitecustomize.py", ".DS_Store",
+    "opencode", "opencode.exe", "opencode.json", "opencode.jsonc",
 )
 
 # Only include runtime sources. In particular never walk client/ recursively:
@@ -122,6 +123,11 @@ def common(resources, site, target, cache, ui=CLIENT, *, standalone=False):
         "ai-settings.cjs",
         "ai-revision.cjs",
         "candidate-shapes.cjs",
+        "mcp-service.cjs",
+        "mcp-tools.cjs",
+        "mcp-transport.cjs",
+        "residents.cjs",
+        "opencode-cli.cjs",
         "llm.cjs",
         "prompts.cjs",
         "preload.cjs",
