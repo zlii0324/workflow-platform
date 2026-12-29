@@ -121,6 +121,7 @@ def common(resources, site, target, cache, ui=CLIENT, *, standalone=False):
         "local-settings.cjs",
         "ai-settings.cjs",
         "ai-revision.cjs",
+        "candidate-shapes.cjs",
         "llm.cjs",
         "prompts.cjs",
         "preload.cjs",

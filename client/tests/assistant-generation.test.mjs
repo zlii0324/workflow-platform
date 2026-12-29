@@ -204,3 +204,104 @@ test('工作流内联步骤同样保留明确的 Windows 或 macOS 平台，不�
   platforms.splice(0,2)
   await assert.rejects(generate(),/支持系统/)
 })
+
+test('复用数组输出时只披露匿名结构，新步骤读取代号，原版本和模型源码不变',async t=>{
+  const source=local('step')
+  const detail={type:'object',properties:{
+    private_count:{type:'integer',description:'标题数量',default:781945},
+    private_name:{type:'string',description:'不可外发',examples:['private value']}
+  },required:['private_count','private_name'],additionalProperties:false}
+  source.output_schema={type:'object',properties:{private_rows:{type:'array',description:'标题列表',items:detail}},required:['private_rows']}
+  const initial=structuredClone(source)
+  const {send,state,wire,preview}=await setup(t,[source])
+  const system=preview.body.messages[0].content
+  assert.match(system,/模块顶层/)
+  assert.match(system,/wf_key_/)
+  const shape=wire.stepCandidates[0].outputs[0].shape
+  assert.deepEqual(shape.items.required,['wf_key_1','wf_key_2'])
+  assert.equal(shape.items.properties.wf_key_1.type,'integer')
+  assert.ok(shape.items.properties.wf_key_1.matches.includes('标题'))
+  for(const word of ['private_', '不可外发','781945','private value','x-wf-alias'])
+    assert(!JSON.stringify(preview.body).includes(word))
+  assert(!Object.hasOwn(preview,'aliases'))
+  const code="def execute(inputs, context):\n    return {'result': str(sum(r['wf_key_1'] for r in inputs['rows']))}"
+  const rows=structuredClone(shape)
+  rows.description='数据行'
+  for(const field of Object.values(rows.items.properties)){
+    delete field.matches
+    field.description='匿名字段'
+  }
+  const input_schema={type:'object',properties:{rows},required:['rows'],additionalProperties:false}
+  const answer=()=>proposal(inline([{resource:'s1'},{step:{...examples.step,input_schema,code},bindings:{i1:mapping()}}]))
+  const result=await send(answer(),{allowRetry:false})
+  const [step]=result.generatedSteps
+  assert.equal(state.calls.length,1)
+  assert.equal(step.code,code)
+  assert.deepEqual(source,initial)
+  const restored=step.input_schema.properties.rows.items
+  assert.deepEqual(restored.required,detail.required)
+  assert.equal(restored.properties.private_count['x-wf-alias'],'wf_key_1')
+  assert.equal(restored.properties.private_name['x-wf-alias'],'wf_key_2')
+  assert.equal(result.generatedWorkflows[0].nodes[1].bindings.rows.path,'/private_rows')
+  rows.items.properties.wf_key_1.type='string'
+  await assert.rejects(send(answer()),/第 1 个流程.*n2.rows.*private_count.*integer.*string/)
+  rows.items.properties.wf_key_9={type:'string',description:'未知代号'}
+  await assert.rejects(send(answer()),/字段代号/)
+  delete rows.items.properties.wf_key_9
+  rows.items.properties.wf_key_1['x-wf-alias']='wf_key_2'
+  await assert.rejects(send(answer()),/只能由本机解析/)
+  assert.equal(state.checked.length,1)
+})
+
+test('敏感或未知形状的端口不会发送不完整的对象定义',async t=>{
+  const source=local('step')
+  const secret={type:'string',description:'标题','x-sensitive':true}
+  const records={type:'array',description:'标题',items:{type:'object',properties:{private_name:secret}}}
+  source.output_schema.properties={records,untyped:{type:'array',description:'标题'}}
+  const {wire}=await setup(t,[source])
+  assert(wire.stepCandidates[0].outputs.every(p=>!Object.hasOwn(p,'shape')))
+})
+
+test('密码、凭据控件及附加属性里的敏感字段隐藏整个端口结构',async t=>{
+  const source=local('step')
+  const field=widget=>({type:'string',description:'标题','x-ui':{widget}})
+  const record=value=>({type:'object',description:'记录',properties:{detail:value}})
+  const plain=record(field('text'))
+  const ports={
+    password:record(field('password')),
+    credential:{type:'array',description:'列表',items:record(field('credential'))},
+    extras:{...plain,additionalProperties:{type:'array',items:record({'x-sensitive':true,type:'string'})}},
+    plain
+  }
+  source.input_schema={type:'object',properties:ports}
+  source.output_schema={type:'object',properties:ports}
+  const {wire}=await setup(t,[source])
+  for(const group of ['inputs','outputs']){
+    assert.deepEqual(wire.stepCandidates[0][group].map(p=>Object.hasOwn(p,'shape')),[false,false,false,true])
+  }
+})
+
+test('重复的端口关键词不会压过准确命中的候选名称',async t=>{
+  const broad={...local('step'),name:'生成报表',input_schema:schema('first','second','third','fourth')}
+  const exact={...local('step'),name:'统一标题格式'}
+  for(const p of Object.values(broad.input_schema.properties))p.description='统一标题格式'
+  const {preview,wire}=await setup(t,[broad,exact])
+  assert.equal(preview.stepCatalog[0].uuid,exact.uuid)
+  assert.deepEqual(wire.stepCandidates[0].nameMatches,['统一','一标','标题','题格','格式'])
+})
+
+test('旧文件选择器的类型在规划和连线检查中保持一致，另存位置不能绑定上游',async t=>{
+  const existing=local('step')
+  existing.input_schema.properties.private_input['x-data-type']='save_file'
+  existing.output_schema.properties.private_output['x-ui']={widget:'file'}
+  const {send,wire}=await setup(t,[existing])
+  assert.equal(wire.stepCandidates[0].inputs[0].format,'save-file')
+  assert.equal(wire.stepCandidates[0].outputs[0].format,'file')
+  const next=structuredClone(examples.step)
+  const answer=proposal(inline([{resource:'s1'},{step:next,bindings:{i1:mapping()}}]))
+  next.input_schema.properties.text.format='file'
+  const result=await send(answer)
+  assert.equal(result.generatedWorkflows[0].nodes[1].bindings.text.path,'/private_output')
+  next.input_schema.properties.text.format='save_file'
+  await assert.rejects(send(answer),/不兼容/)
+})

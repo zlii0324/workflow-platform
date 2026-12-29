@@ -3,17 +3,31 @@
 const {loadRevision,selectRows,revisionData,restoreNodes,originalConstant,revisionRule}=require('./ai-revision.cjs')
 const {createHash,randomUUID}=require('node:crypto')
 const {llmTimeoutSeconds}=require('./local-settings.cjs')
+const {describeStructures,resolveInput,fileFormat}=require('./candidate-shapes.cjs')
 const OFFICIAL_MAX_TOKENS=384*1024
 const GATEWAY_MAX_TOKENS=16384
 const MAX_REPLY_BYTES=8*1024*1024
 const requireThat=(value,msg)=>{if(!value)throw Error(msg)}
 const text=value=>typeof value==='string'&&value.trim().length>0
 const object=value=>value&&typeof value==='object'&&!Array.isArray(value)
-const strict=(value,keys)=>requireThat(object(value)&&Object.keys(value).every(k=>keys.includes(k)),'模型返回了未声明的字段，请调整要求后重试。')
-const {layers,abilities,instruction}=require('./prompts.cjs')
+const {layers,abilities,instruction,planningInstruction,implementationInstruction}=require('./prompts.cjs')
+const MAX_NEW_STEPS=12
 const portTypes=['string','number','integer','boolean','array','object','null']
 const fields=['name','description','scenarios','category','tags']
 const stepFields=['code','input_schema','output_schema','dependencies','capabilities','timeout_seconds','platforms']
+// Display protocol vocabulary and local positions only. Arbitrary model keys
+// may contain business data and must not become part of diagnostics.
+const protocolKeys=new Set([...fields,...stepFields,'id','uuid','version','kind','type','index','metadata',
+  'assistant','workflow','step','plan','nodes','inputs','outputs','resource','depends_on','bindings',
+  'node','field','source','value','question','confirm_required','max_retries','idempotent'])
+function strict(value,keys,location='方案'){
+  requireThat(object(value),location+'需要 JSON 对象。')
+  const extra=Object.keys(value).filter(k=>!keys.includes(k))
+  if(!extra.length)return
+  const names=extra.filter(k=>protocolKeys.has(k)).slice(0,4)
+  const known=names.length?'（'+names.join('、')+'）':''
+  throw Error(location+'包含 '+extra.length+' 个未声明的字段'+known+'。仅允许 '+keys.join('、')+'。')
+}
 function config(env){
   const base=env.WF_LLM_BASE_URL?.trim()
   requireThat(base,'尚未配置模型。请打开「AI 访问凭证管理」填写 API 地址、模型和所需的 API Key。')
@@ -56,20 +70,23 @@ function rank(catalog,turns,kind){
   for(const item of catalog){
     if(item.kind!==kind||!text(item.name)||!text(item.description)||!item.scenarios?.length||
         item.origin==='imported'||item.status&&item.status!=='ready')continue
-    let score=0
     const hits=matches([item.name,item.description,...item.scenarios,item.category,...(item.tags||[])].join(' '))
-    score=hits.length*2+(raw.includes(item.name.toLowerCase())?12:0)
+    const nameMatches=matches(item.name)
+    let score=hits.length*2+nameMatches.length*3+(raw.includes(item.name.toLowerCase())?16:0)
+    const portHits=new Set()
     function ports(schema,prefix){
       return Object.entries(schema.properties||{}).map(([name,p],i)=>{
         requireThat(portTypes.includes(p.type)&&text(p.description),'本地参数缺少类型或说明。')
         const matchesHere=matches(name+' '+p.description)
-        score+=matchesHere.length
-        const format=['file','save-file'].includes(p.format)?{format:p.format}:{}
-        return {id:prefix+(i+1),type:p.type,...format,required:schema.required?.includes(name)===true,matches:matchesHere}
+        for(const term of matchesHere)portHits.add(term)
+        const format=fileFormat(p)
+        return {id:prefix+(i+1),type:p.type,...(format?{format}:{}),required:schema.required?.includes(name)===true,matches:matchesHere}
       })
     }
     const inputs=ports(item.input_schema,'i'),outputs=ports(item.output_schema,'o')
-    rows.push({score,item,wire:{matches:hits,inputs,outputs}})
+    // Multiple ports repeating the same words must not outscore a precise name.
+    score+=Math.min(portHits.size,16)
+    rows.push({score,item,matches,wire:{matches:hits,nameMatches,inputs,outputs}})
   }
   // The engine lists newest versions first. Preserve that order for equal
   // scores instead of dropping a newly saved step based on its random UUID.
@@ -101,26 +118,35 @@ async function prepare(req,read,env,loadPrompts){
     checkTurns([extra],env)
   }
   const context=revisionData(original,catalog,req.includeSource,env)
-  const system=instruction(kind,extra,canClarify(kind,turns,catalog))+
+  const staged=req.progressive===true
+  requireThat(!staged||!original,'修订版本请使用单次生成。')
+  const progressive=staged?{maxCalls:kind==='step'?2:1+MAX_NEW_STEPS,
+    implementationInstruction:implementationInstruction(extra)}:undefined
+  const system=staged?planningInstruction(kind,extra,MAX_NEW_STEPS):instruction(kind,extra,canClarify(kind,turns,catalog))+
     (original?'\n'+revisionRule(kind,req.includeSource===true):'')
   // Preserve the configured gateway's thinking policy. Include JSON mode and
   // output budget in both the approval preview and the actual request.
   const official=new URL(settings.endpoint).hostname==='api.deepseek.com'
   const output=settings.flash?{response_format:{type:'json_object'},max_tokens:official?OFFICIAL_MAX_TOKENS:GATEWAY_MAX_TOKENS}:{}
   const timeoutSeconds=llmTimeoutSeconds(env.WF_LLM_TIMEOUT_SECONDS)
+  const message=()=>JSON.stringify({instructions:turns,candidates,stepCandidates,original:context})
   const body={model:settings.model,stream:false,temperature:0.1,...output,messages:[
-    {role:'system',content:system},
-    {role:'user',content:JSON.stringify({instructions:turns,candidates,stepCandidates,original:context})}
+    {role:'system',content:system},{role:'user',content:message()}
   ]}
   // Recovery never adds a model reply, validator text or additional context.
   // Its only difference from the approved request is this fixed instruction.
-  const retryInstruction='请重新生成一个完整、可解析的 JSON 方案。上次输出没有通过本机检查。禁止提问或输出 Markdown。逐项核对必填字段、端口编号、JSON 转义和输出类型。所有步骤 platforms 只能包含 windows、macos。每层 Schema（含数组 items）的 type 都必须是单个字符串，不得使用联合类型。'+
+  const retryInstruction=staged?'':'请重新生成一个完整、可解析的 JSON 方案。上次输出没有通过本机检查。禁止提问或输出 Markdown。逐项核对必填字段、端口编号、JSON 转义和输出类型。所有步骤 platforms 只能包含 windows、macos。每层 Schema（含数组 items）的 type 都必须是单个字符串，不得使用联合类型。'+
     (assistant?'没有可复用流程时，返回包含 workflow 对象的助手节点。没有可复用步骤时，在 workflow.nodes 的节点内填写完整 step 对象。禁止在助手顶层直接使用 step。':
       kind==='workflow'?'即便没有可复用候选也要返回 nodes。将缺失能力作为完整的 step 对象嵌入节点。必要时可将无法拆分的动作合并为一个完整步骤。':'')
-  requireThat(Buffer.byteLength(JSON.stringify(body))+Buffer.byteLength(retryInstruction)+2<=100000,'候选参数过多，请缩小范围。')
+  const spare=100000-Buffer.byteLength(JSON.stringify(body))-Buffer.byteLength(retryInstruction)-2
+  requireThat(spare>=0,'候选参数过多，请缩小范围。')
+  // Prioritize step outputs for mixed existing/new workflows. Budget after
+  // double JSON encoding so shapes never displace an approved candidate.
+  const aliases=describeStructures([...stepRows,...rows],spare)
+  body.messages[1].content=message()
   const refs=[...catalog,...stepCatalog].map(v=>[v.kind,v.uuid,v.version])
-  const digest=createHash('sha256').update(JSON.stringify({settings,body,timeoutSeconds,retryInstruction,revision:env.llmRevision,original,refs})).digest('hex')
-  return {settings,body,timeoutSeconds,catalog,...(assistant?{stepCatalog}:{}),digest,retryInstruction,original}
+  const digest=createHash('sha256').update(JSON.stringify({settings,body,timeoutSeconds,retryInstruction,progressive,revision:env.llmRevision,original,refs,aliases:[...aliases]})).digest('hex')
+  return {settings,body,timeoutSeconds,catalog,...(assistant?{stepCatalog}:{}),digest,retryInstruction,original,aliases,...(staged?{progressive}:{})}
 }
 function canClarify(kind,turns,catalog){
   return turns.length===1&&(kind==='step'||kind==='assistant'&&catalog.length>0)
@@ -196,23 +222,30 @@ function compiled(kind,proposal,catalog){
   const parts=nodes.map(n=>available.find(v=>v.uuid===n.uuid&&v.version===n.version))
   return {...proposal.value,...compileGraph(kind,nodes,parts)}
 }
-function plan(raw,catalog,kind,stepCatalog=[],nested=false){
-  strict(raw,[...fields,'nodes'])
+function plan(raw,catalog,kind,stepCatalog=[],aliases,nested=false,defineStep=withSafety,external){
+  strict(raw,[...fields,'nodes'],layers[kind]+'定义')
   requireThat(Array.isArray(raw.nodes)&&raw.nodes.length>=1&&raw.nodes.length<=(kind==='workflow'?100:30),'节点数量无效。')
   const children=[],depths=[],lanes=[],generatedSteps=[],generatedWorkflows=[]
   const nodes=raw.nodes.map((node,i)=>{
-    strict(node,['resource','depends_on','bindings',kind==='workflow'?'step':'workflow'])
+    const location=layers[kind]+'的第 '+(i+1)+' 个节点'
+    strict(node,['resource','depends_on','bindings',kind==='workflow'?'step':'workflow'],location)
     let item
     if(node.workflow!==undefined){
       requireThat(node.resource===undefined,'节点不能同时引用候选和生成新流程。')
-      const inner=plan(node.workflow,stepCatalog,'workflow',[],true)
-      item={...compiled('workflow',inner,stepCatalog),uuid:randomUUID(),version:'1.0.0',kind:'workflow'}
+      let inner
+      try{
+        inner=plan(node.workflow,stepCatalog,'workflow',[],aliases,true,defineStep,external)
+        item={...compiled('workflow',inner,stepCatalog),uuid:randomUUID(),version:'1.0.0',kind:'workflow'}
+      }catch(e){throw Error('第 '+(i+1)+' 个流程：'+e.message)}
       generatedWorkflows.push(item)
       generatedSteps.push(...inner.generatedSteps??[])
     }else if(node.step!==undefined){
       requireThat(node.resource===undefined,'节点不能同时引用候选和生成新步骤。')
-      item={...withSafety(node.step),uuid:randomUUID(),version:'1.0.0',kind:'step'}
+      item={...defineStep(node.step),uuid:randomUUID(),version:'1.0.0',kind:'step'}
+      if(!external)item.input_schema=resolveInput(item.input_schema,aliases)
       generatedSteps.push(item)
+    }else if(external){
+      item=external(node.resource,kind==='assistant'?'workflow':'step')
     }else{
       const pattern=nested?/^s[1-9]\d*$/:/^r[1-9]\d*$/
       requireThat(typeof node.resource==='string'&&pattern.test(node.resource),'节点缺少合法的候选编号或'+(kind==='assistant'?'流程':'步骤')+'定义。')
@@ -225,14 +258,17 @@ function plan(raw,catalog,kind,stepCatalog=[],nested=false){
     const input=Object.keys(item.input_schema.properties||{})
     requireThat(node.bindings===undefined||object(node.bindings),'参数映射必须是对象。')
     const bindings=Object.fromEntries(Object.entries(node.bindings??{}).map(([name,b])=>{
-      strict(b,['node','field'])
-      requireThat(/^i[1-9]\d*$/.test(name)&&deps.includes(b.node)&&typeof b.field==='string'&&/^o[1-9]\d*$/.test(b.field),'只能引用已连接的上游参数。')
-      const output=Object.keys(children[b.node-1].output_schema.properties||{})[Number(b.field.slice(1))-1]
-      const field=input[Number(name.slice(1))-1]
+      strict(b,['node','field'],location+'的参数映射')
+      requireThat(deps.includes(b.node)&&typeof b.field==='string'&&
+        (external||(/^i[1-9]\d*$/.test(name)&&/^o[1-9]\d*$/.test(b.field))),'只能引用已连接的上游参数。')
+      const outputs=Object.keys(children[b.node-1].output_schema.properties||{})
+      const output=external?(outputs.includes(b.field)&&b.field):outputs[Number(b.field.slice(1))-1]
+      const field=external?(input.includes(name)&&name):input[Number(name.slice(1))-1]
       requireThat(field&&output,'引用的参数不存在。')
       const from=children[b.node-1].output_schema.properties[output],to=item.input_schema.properties[field]
-      requireThat((from.type===to.type||from.type==='integer'&&to.type==='number')&&to.format!=='save-file'&&
-        (from.format==='file')===(to.format==='file'),'上游输出与下游参数不兼容，请检查数据类型和文件格式。')
+      const sourceFormat=fileFormat(from),targetFormat=fileFormat(to)
+      requireThat((from.type===to.type||from.type==='integer'&&to.type==='number')&&targetFormat!=='save-file'&&
+        sourceFormat===targetFormat,'n'+(i+1)+'.'+field+' 和上游字段类型不兼容。n'+b.node+'.'+output+' 为 '+(sourceFormat||from.type)+'，目标需要 '+(targetFormat||to.type)+'。')
       return [field,{source:'node',node:'n'+b.node,path:'/'+output}]
     }))
     const depth=Math.max(0,...deps.map(n=>depths[n-1]+1))
@@ -280,10 +316,124 @@ async function verify(read,kind,value,preview,{generatedSteps=[],generatedWorkfl
   return {valid:true}
 }
 
+// Keep the model's anonymous interfaces separate from local field names and
+// UUIDs. Every planned input is type-checked before any code is commissioned.
+async function develop(req,preview,aliases,key,read,isCurrent,signal,onProgress){
+  const {body,catalog,stepCatalog,settings,timeoutSeconds,progressive}=preview
+  const {kind,turns}=req
+  const contracts=[]
+  let calls=0,completed=0,phase='plan'
+  function active(){
+    requireThat(!signal?.aborted,'已取消生成。')
+    requireThat(isCurrent(),'会话已结束。')
+  }
+  function progress(next){
+    active()
+    phase=next
+    onProgress?.({phase,calls,completed,total:contracts.length})
+  }
+  async function ask(next,request){
+    active()
+    requireThat(calls<progressive.maxCalls,'已达到本次授权的调用次数上限。')
+    requireThat(Buffer.byteLength(JSON.stringify(request))<=100000,'单步接口过大，请缩小范围。')
+    calls++
+    progress(next)
+    active()
+    const answer=await chat(settings.endpoint,request,key,{timeoutSeconds,signal})
+    active()
+    return answer
+  }
+  function declare(raw){
+    strict(raw,[...fields,'input_schema','output_schema'],'第 '+(contracts.length+1)+' 个新步骤的接口')
+    const {input_schema,output_schema}=raw
+    requireThat(object(input_schema)&&object(output_schema),'新步骤需要完整输入和输出接口。')
+    requireThat(contracts.length<progressive.maxCalls-1,'需要生成的步骤超出本次授权上限，请拆分需求。')
+    const contract={...metadata(raw),input_schema,output_schema}
+    contracts.push(contract)
+    return contract
+  }
+  try{
+    const reply=await ask('plan',body)
+    // Some JSON gateways wrap the root with the resource kind. Only unwrap an
+    // exact, single-key envelope. The entire contents still go through plan().
+    const raw=object(reply)&&Object.keys(reply).length===1&&Object.hasOwn(reply,kind)?reply[kind]:reply
+    const proposal=kind==='step'?{value:declare(raw)}:plan(raw,catalog,kind,stepCatalog,aliases,false,declare)
+    // A standalone step has no upstream candidates or client-issued aliases.
+    if(kind==='step')resolveInput(proposal.value.input_schema,aliases)
+    const steps=kind==='step'?[proposal.value]:proposal.generatedSteps??[]
+    const graph=kind==='step'?null:compiled(kind,proposal,catalog)
+    progress('validate')
+    if(steps.length){
+      const result=await read({action:'llmContracts',contracts:steps.map(({input_schema,output_schema})=>({input_schema,output_schema}))})
+      requireThat(result?.valid===true,'本机接口校验失败。')
+    }
+    for(const [i,contract] of contracts.entries()){
+      const implementation=await ask('implement',{...body,messages:[
+        {role:'system',content:progressive.implementationInstruction},
+        {role:'user',content:JSON.stringify({instructions:turns,contract})}
+      ]})
+      progress('validate')
+      const required=['code','dependencies','capabilities','platforms','timeout_seconds']
+      strict(implementation,required,'步骤实现')
+      requireThat(required.every(field=>Object.hasOwn(implementation,field)),'步骤实现缺少必填字段，请完整声明代码、依赖、权限、系统和超时。')
+      // The model cannot change a previously checked interface or runtime policy.
+      const target=steps[i]
+      const value=step({...contract,...implementation,input_schema:target.input_schema})
+      if(kind==='step'){
+        proposal.value=value
+        await verify(read,kind,value,preview)
+      }else{
+        Object.assign(target,value,{confirm_required:true,idempotent:false,max_retries:0})
+        const result=await read({action:'validate',spec:target})
+        requireThat(result?.valid===true,'步骤定义未通过本机校验。')
+      }
+      active()
+      completed++
+    }
+    progress('assemble')
+    if(graph)await verify(read,kind,graph,preview,proposal)
+    active()
+    return {...proposal,stages:{calls,steps:completed,workflows:proposal.generatedWorkflows?.length??0}}
+  }catch(e){
+    const stage=phase==='assemble'?'组装':calls<=1?'规划':'第 '+(completed+1)+' 个新步骤'
+    throw Error('渐进式生成在'+stage+'阶段停止（已请求 '+calls+' 次）。'+e.message)
+  }
+}
+
+// The router may suggest one local view. It has no tool executor and cannot
+// author the text handed to the generator or to the command-line client.
+const routes=['reply','run','assistant','workflow','step','resident','opencode']
+const guide=[
+  '你是工作流平台的共用 AI。只返回 JSON 对象，字段为 reply（简明中文答复）、action（一个操作）、query（可选，用户原话中的助手名称）。',
+  '收到的是用户按顺序提出的需求，结合补充说明，以最新需求为准。遇到使用问题直接回答，缺少关键信息时最多提一个明确问题。',
+  'action 取值：reply 普通答复，run 运行已有助手，assistant 创建助手，workflow 创建流程，step 创建步骤，resident 管理长期运行助手，opencode 通过 OpenCode CLI 操作电脑或其他应用。',
+  '助手由流程编排，流程包含步骤，创建时平台可逐步补齐缺失的依赖。创建监听助手用 assistant，启动已有监听用 resident。',
+  '你看不到本机资源或运行结果。只建议下一步，所有操作都需用户确认。不得声称已执行，不输出命令或代码，不索要凭据。'
+].join('\n')
+async function assist(req,env,isCurrent,signal){
+  const {turns}=req
+  checkTurns(turns,env)
+  requireThat(turns.length>0&&isCurrent(),'请填写需求并确认登录状态。')
+  const {model,endpoint,flash}=config(env)
+  const timeoutSeconds=llmTimeoutSeconds(env.WF_LLM_TIMEOUT_SECONDS)
+  const body={model,stream:false,temperature:0.1,...(flash?{response_format:{type:'json_object'},max_tokens:8192}:{}),
+    messages:[{role:'system',content:guide},{role:'user',content:JSON.stringify(turns)}]}
+  const digest=createHash('sha256').update(JSON.stringify({endpoint,body,revision:env.llmRevision,timeoutSeconds})).digest('hex')
+  if(req.action==='llmAssistPreview')return {model,endpoint,digest}
+  requireThat(req.consent===true&&req.digest===digest,'发送范围或模型已变化，请重新确认。')
+  const answer=await chat(endpoint,body,env.WF_LLM_API_KEY,{timeoutSeconds,signal})
+  requireThat(isCurrent()&&!signal?.aborted,'对话已结束。')
+  strict(answer,['reply','action','query'],'平台 AI 回复')
+  requireThat(routes.includes(answer.action)&&text(answer.reply),'无法识别平台 AI 回复，请重试或手动选择操作。')
+  const query=text(answer.query)&&answer.query.length<=100&&turns.some(t=>t.includes(answer.query))?answer.query:''
+  return {reply:answer.reply.slice(0,3000),action:answer.action,query}
+}
+
 // Rebuild the exact payload at send time. No caller-supplied model URL, messages,
 // catalog, credentials or child identities are trusted.
-async function compose(req,read,isCurrent,env=process.env,loadPrompts,signal){
+async function compose(req,read,isCurrent,env=process.env,loadPrompts,signal,onProgress){
   const {kind,action}=req
+  if(action==='llmAssist'||action==='llmAssistPreview')return assist(req,env,isCurrent,signal)
   if(action==='llmTest'){
     const {endpoint,model,testMessage,flash}=config(env)
     requireThat(isCurrent(),'会话已结束。')
@@ -294,13 +444,14 @@ async function compose(req,read,isCurrent,env=process.env,loadPrompts,signal){
     requireThat(ok,'已连接服务，但模型未按要求回复 OK，请检查模型配置。')
     return {connected:true}
   }
-  const {original,...preview}=await prepare(req,read,env,loadPrompts)
+  const {original,aliases,...preview}=await prepare(req,read,env,loadPrompts)
   const {settings,body,catalog,digest}=preview
   requireThat(isCurrent(),'会话已结束。')
   if(action==='llmPreview')return preview
   requireThat(body&&req.digest===digest,'需求、提示词、模型配置或候选版本发生变化，请重新核对发送范围。')
   if(action==='llmValidate')return verify(read,kind,req.value,preview,req,original)
   requireThat(action==='llmGenerate'&&req.consent===true,'请先核对发送内容并确认。')
+  if(preview.progressive)return develop(req,preview,aliases,env.WF_LLM_API_KEY,read,isCurrent,signal,onProgress)
   async function generate(retry){
     const messages=body.messages
     const request=retry?{...body,messages:[{role:'system',content:messages[0].content+'\n'+preview.retryInstruction},messages[1]]}:body
@@ -316,10 +467,11 @@ async function compose(req,read,isCurrent,env=process.env,loadPrompts,signal){
       }
       if(kind==='step'){
         const value=step(raw)
+        if(!original)resolveInput(value.input_schema,aliases)
         await verify(read,kind,value,preview)
         return {value}
       }
-      const proposal=plan(raw,catalog,kind,preview.stepCatalog)
+      const proposal=plan(raw,catalog,kind,preview.stepCatalog,aliases)
       if(original)proposal.value.nodes=restoreNodes(proposal.value.nodes,original)
       if(proposal.generatedWorkflows){
         // Check the complete graph in a single read-only transaction. The
@@ -330,8 +482,13 @@ async function compose(req,read,isCurrent,env=process.env,loadPrompts,signal){
       }
       for(const spec of proposal.generatedSteps??[]){
         requireThat(isCurrent(),'会话已结束。')
-        const result=await read({action:'validate',spec})
-        requireThat(result?.valid===true,'生成步骤未通过本机校验。')
+        try{
+          const result=await read({action:'validate',spec})
+          requireThat(result?.valid===true,'生成步骤未通过本机校验。')
+        }catch(e){
+          const position=proposal.value.nodes.findIndex(n=>n.uuid===spec.uuid)+1
+          throw Error('第 '+position+' 个步骤：'+e.message)
+        }
       }
       return proposal
     }catch(e){throw new InvalidReply(e.message)}
@@ -343,4 +500,13 @@ async function compose(req,read,isCurrent,env=process.env,loadPrompts,signal){
   }
 }
 
-module.exports={compose,config}
+// OpenCode has an explicitly authorised view of real port names. It submits
+// definitions directly, without an extra model call or a caller-supplied ID.
+function compileExternal(kind,definition,catalog,resolve){
+  const identity={kind,uuid:randomUUID(),version:'1.0.0'}
+  if(kind==='step')return {spec:{...withSafety(definition),...identity}}
+  const proposal=plan(definition,catalog,kind,catalog,undefined,false,withSafety,resolve)
+  const {generatedSteps=[],generatedWorkflows=[]}=proposal
+  return {spec:{...compiled(kind,proposal,catalog),...identity},generatedSteps,generatedWorkflows}
+}
+module.exports={compose,config,compileExternal}

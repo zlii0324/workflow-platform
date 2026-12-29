@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
 import {compose} from '../llm.cjs'
+import {instruction} from '../prompts.cjs'
 
 const schema={type:'object',required:['text'],properties:{text:{type:'string',description:'本机字段名称',default:'业务数据-7890'}},additionalProperties:false}
 const metadata={name:'整理文本',description:'整理用户提供的中英文文本',scenarios:['文本排版']}
@@ -84,7 +85,11 @@ test('本地筛选和匿名端口映射冻结精确版本，不传目录、脚�
   const posted=JSON.parse(calls[0].raw)
   const {candidates}=JSON.parse(posted.messages[1].content)
   assert.equal(candidates.length,1)
-  for(const term of ['本机字段名称','业务数据','private.csv','内部客户姓名','内部机密',local.uuid,local.version,'def execute','test-only-key-123'])assert(!calls[0].raw.includes(term))
+  // The fixed system prompt includes a runnable synthetic example. No source
+  // from the local step belongs in either part of the request.
+  assert.equal(posted.messages[0].content,instruction('workflow','',false))
+  assert(!posted.messages[1].content.includes('def execute'))
+  for(const term of ['本机字段名称','业务数据','private.csv','内部客户姓名','内部机密',local.uuid,local.version,local.code,'test-only-key-123'])assert(!JSON.stringify(posted).includes(JSON.stringify(term).slice(1,-1)))
   assert.equal(value.nodes[0].uuid,local.uuid)
   assert.equal(value.nodes[1].version,local.version)
   assert.deepEqual(value.nodes[1].bindings.text,{source:'node',node:'n1',path:'/text'})
