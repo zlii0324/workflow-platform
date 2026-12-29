@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from client.engine.runner import Runner, RunnerError
+from client.engine.runner import Runner, RunnerError, _script_view
 
 
 def schema(name="x", dtype="integer", **kwargs):
@@ -124,6 +124,96 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(self.runner.run(spec, {}), {"x": 4})
         self.assert_code("INPUT_VALIDATION_ERROR", spec, {"x": None})
         self.assertEqual(list((self.work / "temp").iterdir()), [])
+
+    def test_plain_inputs_need_no_projection(self):
+        ordinary = schema(dtype="array", items=schema("wf_key_1", "string"))
+        self.assertIsNone(_script_view(ordinary)[1])
+        data = {"x": [{"x-wf-alias": "wf_key_1", "value": "untouched"}]}
+        plain = schema(dtype="array")
+        echo = step("return inputs", input_schema=plain, output_schema=plain)
+        self.assertEqual(self.runner.run(echo, data), data)
+
+    def test_nested_aliases_are_local_to_the_worker(self):
+        row = schema(
+            "detail",
+            "object",
+            properties={
+                "count": {"type": "integer", "x-wf-alias": "wf_key_12", "default": 1},
+                "memo": {"type": "string"},
+            },
+            **{"x-wf-alias": "wf_key_1"},
+        )
+        records = schema(dtype="array", items=row)
+        data = {
+            "x": [
+                {"detail": {"count": 3, "memo": "count"}},
+                {"detail": {"memo": "wf_key_1"}},
+            ]
+        }
+        expected = {
+            "x": [
+                {"wf_key_1": {"wf_key_12": 3, "memo": "count"}},
+                {"wf_key_1": {"wf_key_12": 1, "memo": "wf_key_1"}},
+            ]
+        }
+        generated = step(
+            f'assert inputs == {expected!r}; return {{"x": 4}}',
+            origin="generated",
+            input_schema=records,
+        )
+        other = step(
+            'return {"x": inputs["x"][0]["detail"]["count"]}',
+            uuid="other",
+            input_schema=schema(dtype="array"),
+        )
+        self.register(generated, other)
+        flow = graph(node(generated, "generated"), node(other, "other"))
+        flow["input_schema"] = schema(dtype="array")
+        events, confirmed = [], []
+        self.runner.on_event = events.append
+        self.runner.confirm = lambda _, values: confirmed.append(values) is None
+        self.assertEqual(self.runner.run(flow, data), {"x": 3})
+        live = next(
+            e
+            for e in events
+            if e["status"] == "running" and e["node_path"] == ["generated"]
+        )
+        self.assertEqual(live["inputs"], confirmed[0])
+        self.assertEqual(
+            confirmed[0]["x"][1]["detail"], {"count": 1, "memo": "wf_key_1"}
+        )
+        self.assertEqual(data["x"][1]["detail"], {"memo": "wf_key_1"})
+
+    def test_input_aliases_reject_invalid_annotations_and_collisions(self):
+        rule = {"type": "integer", "x-wf-alias": "wf_key_1"}
+        fields = {"count": rule}
+        spec = step(input_schema=schema(dtype="object", properties=fields))
+        for alias in (None, 2, "wf_key_0", "wf_key_01", "wf_key_1\n", "other"):
+            with self.subTest(alias=alias):
+                rule["x-wf-alias"] = alias
+                self.assert_code("STEP_FORMAT_ERROR", spec, {"x": {}})
+        rule["x-wf-alias"] = "wf_key_1"
+        for extra in (
+            {"wf_key_1": 1, "count": 2},
+            {"count": 2, "wf_key_1": 1},
+            {"wf_key_1": 1},
+        ):
+            self.assert_code("INPUT_VALIDATION_ERROR", spec, {"x": extra})
+        fields["other"] = dict(rule)
+        self.assert_code("STEP_FORMAT_ERROR", spec, {"x": {}})
+        self.assert_code(
+            "STEP_FORMAT_ERROR", step(input_schema=schema(**{"x-wf-alias": "wf_key_1"}))
+        )
+
+    def test_aliases_preserve_file_recheck_after_confirmation(self):
+        dest = self.work / "result.csv"
+        target = {"type": "string", "format": "save-file", "x-wf-alias": "wf_key_1"}
+        spec = step(
+            input_schema=schema(dtype="object", properties={"dest": target}),
+            confirm_required=True,
+        )
+        self.runner.confirm = lambda *_: dest.touch() is None
+        self.assert_code("FILE_ALREADY_EXISTS", spec, {"x": {"dest": str(dest)}})
 
     def test_never_log_sensitive_material(self):
         private = "never-display-4345"

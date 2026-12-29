@@ -49,22 +49,45 @@ function ordered(kind:Layer,cards:Card[],parts:Spec[]){
   return {index,sorted,ends:sorted.filter(c=>!used.has(c.id))}
 }
 
-export function accepts(source:Field|undefined,target:Field):boolean{
-  if(!source)return false
-  if(source.type!==target.type)return source.type==='integer'&&target.type==='number'
+function bindingType(field:Field){
+  const file=fileOptions(field)
+  return file?(file.save?'save-file（另存为）':'file（文件）'):field.type
+}
+
+// The canvas and compiler must apply the same rules. Report only schema paths
+// and types, never field values, defaults or descriptions.
+function mismatch(source:Field|undefined,target:Field,output='',input=''):string|undefined{
+  if(!source)return output+' 未声明类型，'+input+' 需要 '+bindingType(target)+'。'
+  if(source.type==='integer'&&target.type==='number')return
   const from=fileOptions(source),to=fileOptions(target)
-  // A save destination must never silently reuse a preceding output file.
-  if(to?.save||from?.save)return !!to?.save&&!!from?.save
-  if(!!from!==!!to)return false
-  if(from?.accept.length&&to?.accept.length&&!from.accept.some(ext=>to.accept.includes(ext)))return false
-  if(target.type==='array'&&target.items)return accepts(source.items,target.items)
+  // Distinguish plain strings (undefined), files (false) and save destinations (true).
+  if(source.type!==target.type||from?.save!==to?.save)
+    return output+' 为 '+bindingType(source)+'，'+input+' 需要 '+bindingType(target)+'。'
+  if(to?.save)return
+  if(from?.accept.length&&to?.accept.length&&!from.accept.some(ext=>to.accept.includes(ext)))
+    return output+' 的文件扩展名为 '+from.accept.join('、')+'，'+input+' 只接受 '+to.accept.join('、')+'。'
+  if(target.type==='array'&&target.items)return mismatch(source.items,target.items,output+'[]',input+'[]')
   if(target.type==='object'){
     const src=source.properties??{},dest=target.properties??{}
-    if(target.required?.some(k=>!source.required?.includes(k)))return false
-    if(target.additionalProperties===false&&Object.keys(src).some(k=>!Object.hasOwn(dest,k)))return false
-    return Object.entries(dest).every(([k,p])=>!Object.hasOwn(src,k)||accepts(src[k],p))
+    for(const k of target.required??[]){
+      if(source.required?.includes(k))continue
+      if(!Object.hasOwn(src,k))return output+' 缺少必填字段 '+k+'，'+input+'.'+k+' 必须提供。'
+      return output+'.'+k+' 是可选字段，'+input+'.'+k+' 是必填字段。'
+    }
+    if(target.additionalProperties===false){
+      const extra=Object.keys(src).find(k=>!Object.hasOwn(dest,k))
+      if(extra!==undefined)return input+' 不允许额外字段 '+output+'.'+extra+'。'
+    }
+    for(const [k,p] of Object.entries(dest)){
+      if(!Object.hasOwn(src,k))continue
+      const reason=mismatch(src[k],p,output+'.'+k,input+'.'+k)
+      if(reason)return reason
+    }
   }
-  return true
+}
+
+export function accepts(source:Field|undefined,target:Field):boolean{
+  return mismatch(source,target)===undefined
 }
 
 function constant(value:unknown,p:Field):boolean{
@@ -159,12 +182,16 @@ export function compileGraph(kind:Layer,cards:Card[],parts:Spec[]):Pick<Spec,'no
         if(source!=='node'||!node||!upstream.includes(node))throw Error(label+' 必须引用已连接的前驱节点。')
         if(!path?.startsWith('/'))throw Error(label+' 的上游路径应以 / 开头。')
         let output:Field|undefined={...index.get(node)!.output_schema,description:'输出'}
+        let origin=node
         for(const key of path.slice(1).split('/')){
-          if(!fieldName.test(key)||!output?.properties||!Object.hasOwn(output.properties,key))
-            throw Error(label+' 的上游字段不存在。')
+          if(!fieldName.test(key))throw Error(label+' 的上游字段不存在。')
+          origin+='.'+key
+          if(!output?.properties||!Object.hasOwn(output.properties,key))
+            throw Error(label+' 的上游字段不存在。请检查 '+origin+'。')
           output=output.properties[key]
         }
-        if(!accepts(output,goal))throw Error(label+' 和上游字段类型不兼容。')
+        const reason=mismatch(output,goal,origin,label)
+        if(reason)throw Error(label+' 和上游字段类型不兼容。'+reason)
         return {source,node,path}
       }
       if(allows(goal,'node')){

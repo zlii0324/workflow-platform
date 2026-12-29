@@ -17,7 +17,23 @@ from client.engine.runner import Runner
 from client.engine.storage import ClientDatabase
 from shared.database import now, uid
 from shared.files import publish
-from shared.protocol import digest, ensure, key, validate, walk
+from shared.protocol import digest, ensure, key, safe_schema, validate, walk
+
+
+def _proposal_location(root, proposed, child):
+    """Find the first use in graph order, counting saved nodes too."""
+    for i, node in enumerate(root["nodes"], 1):
+        item = proposed.get(key(node))
+        if root["kind"] == "workflow":
+            if item is child:
+                return f"第 {i} 个步骤"
+        elif item and item["kind"] == "workflow":
+            if item is child:
+                return f"第 {i} 个流程"
+            for j, step in enumerate(item["nodes"], 1):
+                if proposed.get(key(step)) is child:
+                    return f"第 {i} 个流程的第 {j} 个步骤"
+    return "生成资源"
 
 
 class Local:
@@ -43,6 +59,23 @@ class Local:
 
     def action(self, req, confirm=None):
         act = req["action"]
+        if act == "llmContracts":
+            # The planner has no executable source. Check every interface before
+            # a paid implementation request. Never use this as save validation.
+            contracts = req.get("contracts")
+            ensure(isinstance(contracts, list) and 1 <= len(contracts) <= 12, "待校验步骤数量无效")
+            for index, contract in enumerate(contracts, 1):
+                ensure(
+                    isinstance(contract, dict)
+                    and set(contract) == {"input_schema", "output_schema"},
+                    "步骤规划只接受输入和输出定义",
+                )
+                try:
+                    safe_schema(contract["input_schema"])
+                    safe_schema(contract["output_schema"], output=True)
+                except ValueError as error:
+                    raise ValueError(f"第 {index} 个新步骤的接口校验失败。{error}") from None
+            return {"valid": True}
         draft_run = act == "run" and "draft" in req
         has_proposals = "generatedSteps" in req or "generatedWorkflows" in req
         if has_proposals:
@@ -138,9 +171,18 @@ class Local:
                 ]
 
             if act in ("validate", "save") or draft_run:
+                root = req["draft"] if draft_run else req["spec"]
                 for child in proposed.values():
-                    validate(child, resolve)
-                validate(req["draft"] if draft_run else req["spec"], resolve)
+                    try:
+                        validate(child, resolve)
+                    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                        location = _proposal_location(root, proposed, child)
+                        detail = (
+                            str(exc) if isinstance(exc, ValueError)
+                            else "缺少字段或字段类型不正确"
+                        )
+                        raise ValueError(f"{location}：{detail}") from exc
+                validate(root, resolve)
             if act == "validate":
                 return {"valid": True}
             if act == "llmCandidates":
@@ -361,7 +403,7 @@ def main():
     try:
         app = Local(os.getenv("WF_CLIENT_HOME", str(Path.home() / ".workflow-local")))
         if cmd == "reader":
-            allowed = {"list", "get", "history", "inspect", "draftGet", "llmCandidates", "validate"}
+            allowed = {"list", "get", "history", "inspect", "draftGet", "llmCandidates", "llmContracts", "validate"}
             for line in messages():
                 try:
                     req = json.loads(line)

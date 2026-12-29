@@ -29,7 +29,7 @@ from referencing import Registry
 from client.engine.debug import Control, preview, trim_logs
 from client.engine.dependencies import DependencyError, prepare, venv_python
 from client.engine.processes import terminate
-from shared.protocol import check_files
+from shared.protocol import check_files, script_alias
 
 _WORKER = Path(__file__).resolve().with_name("worker.py")
 _DESKTOP = threading.Lock()
@@ -182,6 +182,48 @@ def _apply_defaults(schema, value):
     elif isinstance(value, list) and isinstance(schema.get("items"), dict):
         for item in value:
             _apply_defaults(schema["items"], item)
+
+
+def _script_view(field, name=None, depth=0):
+    """Build a key projection from the schema. Skip data walks for unaliased inputs."""
+    if not isinstance(field, dict):
+        return name, None
+    try:
+        target = script_alias(name, field, nested=depth > 1)
+    except ValueError as exc:
+        raise RunnerError("STEP_FORMAT_ERROR", str(exc)) from None
+    fields = {}
+    names = set()
+    for key, child in field.get("properties", {}).items():
+        alias, project = _script_view(child, key, depth + 1)
+        if alias in names:
+            raise RunnerError("STEP_FORMAT_ERROR", "步骤输入字段别名重复")
+        names.add(alias)
+        if alias != key or project:
+            fields[key] = alias, project
+    items = None
+    if "items" in field:
+        _, items = _script_view(field["items"], depth=depth + 1)
+    if not fields and not items:
+        return target, None
+
+    def apply(value):
+        if items and isinstance(value, list):
+            return [items(item) for item in value]
+        if not fields or not isinstance(value, dict):
+            return value
+        result = {}
+        for key, data in value.items():
+            # An extra property cannot occupy even an absent optional field's alias.
+            if key in names and key not in field["properties"]:
+                raise RunnerError(
+                    "INPUT_VALIDATION_ERROR", "额外字段与步骤输入别名冲突"
+                )
+            alias, project = fields.get(key, (key, None))
+            result[alias] = project(data) if project else data
+        return result
+
+    return target, apply
 
 
 def _require_new_file(value):
@@ -581,6 +623,9 @@ class Runner:
         # An operator can leave a confirmation dialog open for a long time.
         # Recheck save destinations after approval, before starting the script.
         check_files(spec["input_schema"], inputs, on_save=_require_new_file)
+        _, project = _script_view(spec["input_schema"])
+        if project:
+            inputs = project(inputs)
         # The generated directory is never derived from node IDs or other user inputs.
         temp = Path(tempfile.mkdtemp(prefix="step-", dir=self._work))
         (temp / "main.py").write_text(spec["code"], encoding="utf-8")

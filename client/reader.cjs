@@ -1,7 +1,7 @@
 // One account and one ordered response stream per process. Each request opens a
 // fresh DB transaction. There is no cache of permissions or resource contents.
 const {createInterface}=require('node:readline')
-const readActions=new Set(['list','get','history','inspect','draftGet','llmCandidates','validate'])
+const readActions=new Set(['list','get','history','inspect','draftGet','llmCandidates','llmContracts','validate'])
 function createReader(launch){
   let active
   function close(worker=active){

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {compileGraph} from '../src/graph.ts'
+import {accepts,compileGraph} from '../src/graph.ts'
 
 const ref={uuid:'step-id',version:'1.0.2'}
 const field=(type,extra={})=>({type,description:'说明',...extra})
@@ -65,13 +65,53 @@ test('检查复杂类型、手动路径、常量和敏感字段',()=>{
   const source=part({},{row:field('object',{properties:{score:number},required:['score']})})
   const run=(binding,goal)=>compileGraph('workflow',[card('a'),card('b',['a'],{value:binding})],[source,part({value:goal})])
   assert.deepEqual(run(node('a','/row/score'),number).nodes[1].bindings.value,node('a','/row/score'))
-  assert.throws(()=>run(node('a','/row/score'),integer),/类型/)
-  assert.throws(()=>run(node('a','/row/missing'),text),/不存在/)
+  assert.throws(()=>run(node('a','/row/score'),integer),/a\.row\.score 为 number，b\.value 需要 integer/)
+  assert.throws(()=>run(node('a','/row/missing'),text),/不存在。请检查 a\.row\.missing/)
   assert.throws(()=>run(node('a','/row'),field('object',{properties:{score:integer},required:['score']})),/类型/)
   assert.throws(()=>run(constant('abc'),field('string',{'x-sensitive':true})),/敏感/)
   assert.throws(()=>run(constant(1.5),integer),/固定值/)
   assert.throws(()=>run(constant(['a',3]),field('array',{items:text})),/固定值/)
   assert.throws(()=>run(constant('x'),field('string',{'x-sources':['node']})),/来源/)
+})
+
+function rejectBinding(source,target,reason){
+  const cards=[card('n2'),card('n3',['n2'],{rows:node('n2','/records')})]
+  const parts=[part({},{records:source}),part({rows:target})]
+  assert.equal(accepts(source,target),false)
+  assert.throws(()=>compileGraph('workflow',cards,parts),{
+    message:'n3.rows 和上游字段类型不兼容。'+reason
+  })
+}
+
+test('数组绑定指出具体元素和对象字段，不回显默认值、枚举或描述',()=>{
+  const list=items=>field('array',{items})
+  const rows=amount=>list(schema({details:list(schema({amount}))}))
+  const sensitive=field('string',{'x-sensitive':true,description:'私密说明',default:'私密默认值',enum:['私密枚举']})
+  rejectBinding(rows(sensitive),rows(number),
+    'n2.records[].details[].amount 为 string，n3.rows[].details[].amount 需要 number。')
+  rejectBinding(list(),list(number),'n2.records[] 未声明类型，n3.rows[] 需要 number。')
+  assert.equal(accepts(rows(integer),rows(number)),true)
+  assert.equal(accepts(list(text),list()),true)
+})
+
+test('对象绑定区分必填字段缺失、可选和下游禁止额外字段',()=>{
+  const rows=(props,required)=>field('array',{items:schema(props,required)})
+  const target=rows({name:text})
+  rejectBinding(rows({}),target,'n2.records[] 缺少必填字段 name，n3.rows[].name 必须提供。')
+  rejectBinding(rows({name:text},[]),target,'n2.records[].name 是可选字段，n3.rows[].name 是必填字段。')
+  rejectBinding(rows({name:text,extra:number}),target,'n3.rows[] 不允许额外字段 n2.records[].extra。')
+  assert.equal(accepts(rows({}),rows({name:text},[])),true)
+})
+
+test('文件绑定区分普通字符串、文件、另存为和扩展名范围',()=>{
+  const file=field('string',{'x-ui':{widget:'file',accept:'*.CSV,.xlsx'}})
+  const pdf=field('string',{format:'file',accept:['.pdf']})
+  const save=field('string',{'x-data-type':'save_file'})
+  rejectBinding(text,file,'n2.records 为 string，n3.rows 需要 file（文件）。')
+  rejectBinding(file,save,'n2.records 为 file（文件），n3.rows 需要 save-file（另存为）。')
+  rejectBinding(pdf,file,'n2.records 的文件扩展名为 .pdf，n3.rows 只接受 .csv、.xlsx。')
+  assert.equal(accepts(file,field('string',{format:'file',accept:['.xlsx']})),true)
+  assert.equal(accepts(save,field('string',{format:'save-file'})),true)
 })
 
 test('拒绝循环、断开、重复、悬空、版本错配和流程分叉',()=>{

@@ -91,8 +91,22 @@ def check_files(field, value, *, stored=False, on_save=None):
             check_files(field["items"], item, stored=stored, on_save=on_save)
 
 
-def schema_check(field, depth=0, *, output=False):
+def script_alias(name, field, *, nested):
+    """Only named properties of nested input objects may use anonymous keys."""
+    if "x-wf-alias" not in field:
+        return name
+    ensure(nested and name is not None, "x-wf-alias 仅适用于嵌套输入对象的属性")
+    alias = field["x-wf-alias"]
+    ensure(
+        isinstance(alias, str) and re.fullmatch(r"wf_key_[1-9][0-9]*", alias),
+        "x-wf-alias 应为 wf_key_ 加不含前导零的正整数",
+    )
+    return alias
+
+
+def schema_check(field, depth=0, *, output=False, name=None):
     ensure(depth < 16 and type(field) == dict, "参数结构错误或嵌套过深")
+    script_name = script_alias(name, field, nested=depth > 1 and not output)
     ty = field.get("type")
     ensure(
         ty in ("string", "integer", "number", "boolean", "array", "object", "null"),
@@ -108,9 +122,12 @@ def schema_check(field, depth=0, *, output=False):
     if ty == "object":
         props = field.get("properties", {})
         ensure(set(field.get("required", [])) <= props.keys(), "必填字段不存在")
-        for name, item in props.items():
-            ensure(re.fullmatch("[a-z_][a-z0-9_]*", name), "参数名需为英文 snake_case")
-            schema_check(item, depth + 1, output=output)
+        script_names = set()
+        for prop, item in props.items():
+            ensure(re.fullmatch("[a-z_][a-z0-9_]*", prop), "参数名需为英文 snake_case")
+            key = schema_check(item, depth + 1, output=output, name=prop)
+            ensure(key not in script_names, "x-wf-alias 导致同一对象内的脚本字段名重复")
+            script_names.add(key)
     if ty == "array" and field.get("items"):
         schema_check(
             {"description": "item", **field["items"]}, depth + 1, output=output
@@ -127,6 +144,7 @@ def schema_check(field, depth=0, *, output=False):
             and Validator(field).is_valid(field["default"]),
             "默认值不合法或包含敏感默认值",
         )
+    return script_name
 
 
 def safe_schema(schema, *, output=False):
@@ -155,9 +173,25 @@ def safe_schema(schema, *, output=False):
     )
 
 
+def _statement_kind(item):
+    """Describe the AST node without exposing source, identifiers or values."""
+    if isinstance(item, (ast.Assign, ast.AnnAssign)):
+        return "非字面量赋值" if item.value is not None else "无初值的类型注解"
+    if isinstance(item, ast.Expr) and isinstance(item.value, ast.Call):
+        return "函数调用"
+    if isinstance(item, ast.If):
+        return "if 语句"
+    return f"{type(item).__name__} 语句"
+
+
 def validate(spec, resolve):
     ensure(type(spec) == dict, "缺少定义")
-    ensure(str(UUID(str(spec["uuid"]))) == spec["uuid"], "UUID 不合法")
+    try:
+        identifier = UUID(str(spec["uuid"]))
+    except ValueError:
+        # UUID parsing can include malformed input verbatim in the exception.
+        raise ValueError("UUID 不合法") from None
+    ensure(str(identifier) == spec["uuid"], "UUID 不合法")
     ensure(
         re.fullmatch(
             r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", spec["version"]
@@ -251,7 +285,10 @@ def validate(spec, resolve):
                         continue
                     except (TypeError, ValueError):
                         pass
-                raise ValueError("业务逻辑必须放在函数内")
+                raise ValueError(
+                    f"业务逻辑必须放在函数内。第 {item.lineno} 行有顶层{_statement_kind(item)}，"
+                    "请将该语句移入 execute(inputs, context) 或由它调用的辅助函数内。"
+                )
         ensure(len(funcs) == 1, "必须有唯一 execute(inputs, context) 入口")
         args = funcs[0].args
         ensure(
