@@ -1,0 +1,386 @@
+[
+  {
+    "capabilities": [],
+    "category": "文本处理",
+    "confirm_required": true,
+    "dependencies": [],
+    "description": "逐行读取多行文本，去除两端空白并跳过空行，将订单号转换为大写后按首次出现顺序去重，返回订单号数组。",
+    "idempotent": false,
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "每行一个订单号的多行文本，允许空行与大小写混合",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "kind": "step",
+    "max_retries": 0,
+    "name": "提取去重订单号",
+    "output_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "order_numbers": {
+          "description": "按首次出现顺序排列的去重大写订单号",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "order_numbers"
+      ],
+      "type": "object"
+    },
+    "platforms": [
+      "windows",
+      "macos"
+    ],
+    "scenarios": [
+      "从多行订单号文本生成去重列表"
+    ],
+    "tags": [
+      "去重",
+      "大小写归一"
+    ],
+    "timeout_seconds": 30,
+    "uuid": "bdce2319-4391-4309-94c1-7fdb06223182",
+    "version": "1.0.0",
+    "code": "def execute(inputs, context):\n    text = inputs.get(\"text\", \"\")\n    if not isinstance(text, str):\n        text = \"\"\n\n    seen = set()\n    order_numbers = []\n    for raw_line in text.splitlines():\n        normalized = raw_line.strip().upper()\n        if not normalized:\n            continue\n        if normalized not in seen:\n            seen.add(normalized)\n            order_numbers.append(normalized)\n\n    return {\"order_numbers\": order_numbers}\n"
+  },
+  {
+    "category": "文本处理",
+    "description": "从多行文本中读取订单号，忽略空行与两端空白，不区分大小写，按首次出现顺序输出去重后的大写订单号。",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "每行一个订单号的多行文本，允许空行与大小写混合",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "kind": "workflow",
+    "name": "生成去重订单号列表",
+    "nodes": [
+      {
+        "bindings": {
+          "text": {
+            "path": "/text",
+            "source": "input"
+          }
+        },
+        "confirm_required": false,
+        "depends_on": [],
+        "id": "n1",
+        "uuid": "bdce2319-4391-4309-94c1-7fdb06223182",
+        "version": "1.0.0",
+        "x": 132,
+        "y": 48
+      }
+    ],
+    "output_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "order_numbers": {
+          "description": "按首次出现顺序排列的去重大写订单号",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "order_numbers"
+      ],
+      "type": "object"
+    },
+    "outputs": {
+      "order_numbers": {
+        "node": "n1",
+        "path": "/order_numbers",
+        "source": "node"
+      }
+    },
+    "scenarios": [
+      "需要按首次出现顺序获得去重订单号列表时"
+    ],
+    "tags": [
+      "订单号去重"
+    ],
+    "uuid": "a47dd406-6683-459b-953b-ee7d8fb7d448",
+    "version": "1.0.0"
+  },
+  {
+    "capabilities": [],
+    "category": "数据统计",
+    "confirm_required": true,
+    "dependencies": [],
+    "description": "逐行读取多行文本，去除两端空白并跳过空行，将订单号转换为大写后统计非空订单总数、不同订单号数量，重复条数为非空订单总数减去不同订单号数量。",
+    "idempotent": false,
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "每行一个订单号的多行文本，允许空行与大小写混合",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "kind": "step",
+    "max_retries": 0,
+    "name": "统计订单号数量与重复条数",
+    "output_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "distinct_orders": {
+          "description": "忽略大小写与两端空白后的不同订单号数量",
+          "type": "integer"
+        },
+        "duplicate_count": {
+          "description": "重复条数，等于非空订单总数减去不同订单号数量",
+          "type": "integer"
+        },
+        "total_orders": {
+          "description": "非空订单总数",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total_orders",
+        "distinct_orders",
+        "duplicate_count"
+      ],
+      "type": "object"
+    },
+    "platforms": [
+      "windows",
+      "macos"
+    ],
+    "scenarios": [
+      "从多行订单号文本生成数量与重复统计"
+    ],
+    "tags": [
+      "计数",
+      "重复条数"
+    ],
+    "timeout_seconds": 30,
+    "uuid": "88e56ff3-120a-4bff-b975-5ad6d726c5ed",
+    "version": "1.0.0",
+    "code": "def execute(inputs, context):\n    text = inputs.get(\"text\", \"\")\n    if not isinstance(text, str):\n        text = \"\"\n\n    seen = set()\n    total_orders = 0\n    for raw_line in text.splitlines():\n        normalized = raw_line.strip().upper()\n        if not normalized:\n            continue\n        total_orders += 1\n        seen.add(normalized)\n\n    distinct_orders = len(seen)\n    duplicate_count = total_orders - distinct_orders\n\n    return {\n        \"total_orders\": total_orders,\n        \"distinct_orders\": distinct_orders,\n        \"duplicate_count\": duplicate_count\n    }\n"
+  },
+  {
+    "category": "数据统计",
+    "description": "从多行文本中读取订单号，忽略空行与两端空白，不区分大小写，统计非空订单总数、不同订单号数量以及重复条数。",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "每行一个订单号的多行文本，允许空行与大小写混合",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "kind": "workflow",
+    "name": "统计订单号重复情况",
+    "nodes": [
+      {
+        "bindings": {
+          "text": {
+            "path": "/text",
+            "source": "input"
+          }
+        },
+        "confirm_required": false,
+        "depends_on": [],
+        "id": "n1",
+        "uuid": "88e56ff3-120a-4bff-b975-5ad6d726c5ed",
+        "version": "1.0.0",
+        "x": 132,
+        "y": 48
+      }
+    ],
+    "output_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "distinct_orders": {
+          "description": "忽略大小写与两端空白后的不同订单号数量",
+          "type": "integer"
+        },
+        "duplicate_count": {
+          "description": "重复条数，等于非空订单总数减去不同订单号数量",
+          "type": "integer"
+        },
+        "total_orders": {
+          "description": "非空订单总数",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total_orders",
+        "distinct_orders",
+        "duplicate_count"
+      ],
+      "type": "object"
+    },
+    "outputs": {
+      "distinct_orders": {
+        "node": "n1",
+        "path": "/distinct_orders",
+        "source": "node"
+      },
+      "duplicate_count": {
+        "node": "n1",
+        "path": "/duplicate_count",
+        "source": "node"
+      },
+      "total_orders": {
+        "node": "n1",
+        "path": "/total_orders",
+        "source": "node"
+      }
+    },
+    "scenarios": [
+      "需要统计订单号总数、不同数量和重复条数时"
+    ],
+    "tags": [
+      "订单号统计",
+      "重复检测"
+    ],
+    "uuid": "ba955b7d-1c19-4ac4-a8e2-76ea75dc6bc9",
+    "version": "1.0.0"
+  },
+  {
+    "category": "文本处理",
+    "changelog": "DeepSeek 实测初始版本",
+    "description": "接收每行一个订单号的多行文本，提供两份独立结果：一份按首次出现顺序去重并统一大写，另一份统计非空订单总数、不同订单号数量及重复条数。",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "每行一个订单号的多行文本，允许空行与大小写混合",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "kind": "assistant",
+    "name": "订单号质检助手",
+    "nodes": [
+      {
+        "bindings": {
+          "text": {
+            "path": "/text",
+            "source": "input"
+          }
+        },
+        "confirm_required": false,
+        "depends_on": [],
+        "id": "n1",
+        "uuid": "a47dd406-6683-459b-953b-ee7d8fb7d448",
+        "version": "1.0.0",
+        "x": 132,
+        "y": 48
+      },
+      {
+        "bindings": {
+          "text": {
+            "path": "/text",
+            "source": "input"
+          }
+        },
+        "confirm_required": false,
+        "depends_on": [],
+        "id": "n2",
+        "uuid": "ba955b7d-1c19-4ac4-a8e2-76ea75dc6bc9",
+        "version": "1.0.0",
+        "x": 132,
+        "y": 182
+      }
+    ],
+    "output_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "distinct_orders": {
+          "description": "忽略大小写与两端空白后的不同订单号数量",
+          "type": "integer"
+        },
+        "duplicate_count": {
+          "description": "重复条数，等于非空订单总数减去不同订单号数量",
+          "type": "integer"
+        },
+        "order_numbers": {
+          "description": "按首次出现顺序排列的去重大写订单号",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "total_orders": {
+          "description": "非空订单总数",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "order_numbers",
+        "total_orders",
+        "distinct_orders",
+        "duplicate_count"
+      ],
+      "type": "object"
+    },
+    "outputs": {
+      "distinct_orders": {
+        "node": "n2",
+        "path": "/distinct_orders",
+        "source": "node"
+      },
+      "duplicate_count": {
+        "node": "n2",
+        "path": "/duplicate_count",
+        "source": "node"
+      },
+      "order_numbers": {
+        "node": "n1",
+        "path": "/order_numbers",
+        "source": "node"
+      },
+      "total_orders": {
+        "node": "n2",
+        "path": "/total_orders",
+        "source": "node"
+      }
+    },
+    "scenarios": [
+      "需要对订单号列表去重并检查重复情况时"
+    ],
+    "tags": [
+      "订单号",
+      "去重",
+      "统计"
+    ],
+    "uuid": "62c040e0-67d4-4dd4-aa90-36c01b62b530",
+    "version": "1.0.0"
+  }
+]

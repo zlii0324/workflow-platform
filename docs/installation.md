@@ -110,7 +110,7 @@ $ui = 'client/packages/ui'
 if (Test-Path $ui) { throw '请先移走旧 ui 缓存，避免混用版本' }
 New-Item -ItemType Directory -Path "$ui/notices" -Force | Out-Null
 Copy-Item client/dist "$ui/dist" -Recurse
-foreach ($name in 'react','react-dom','scheduler','lucide-react','electron') {
+foreach ($name in 'react','react-dom','scheduler','lucide-react','electron','undici') {
     New-Item -ItemType Directory -Path "$ui/notices/$name" | Out-Null
     Copy-Item "client/node_modules/$name/package.json","client/node_modules/$name/LICENSE*" "$ui/notices/$name/"
 }

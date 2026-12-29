@@ -1,0 +1,394 @@
+[
+  {
+    "capabilities": [
+      "file_read"
+    ],
+    "category": "表格读取",
+    "confirm_required": true,
+    "dependencies": [
+      {
+        "name": "openpyxl",
+        "version": "3.1.5"
+      }
+    ],
+    "description": "读取运行时指定的 .xlsx 工作簿活动工作表，提取第一列中数据类型为文本的单元格值，返回源文件路径和按行顺序排列的文本列表。",
+    "idempotent": false,
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "source_file": {
+          "accept": [
+            ".xlsx"
+          ],
+          "description": "待处理的源 Excel 工作簿路径",
+          "format": "file",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_file"
+      ],
+      "type": "object"
+    },
+    "kind": "step",
+    "max_retries": 0,
+    "name": "读取首列文本",
+    "output_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "source_file": {
+          "description": "源 Excel 工作簿路径，供后续步骤继续使用",
+          "format": "file",
+          "type": "string"
+        },
+        "texts": {
+          "description": "按行顺序提取的第一列文本单元格值，仅包含文本类型单元格",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "source_file",
+        "texts"
+      ],
+      "type": "object"
+    },
+    "platforms": [
+      "windows",
+      "macos"
+    ],
+    "scenarios": [
+      "需要读取 Excel 第一列文本进行后续转换时"
+    ],
+    "tags": [
+      "Excel",
+      "读取首列"
+    ],
+    "timeout_seconds": 60,
+    "uuid": "5eb8e666-c882-4201-8eb5-739bc7d53a48",
+    "version": "1.0.0",
+    "code": "import openpyxl\n\ndef execute(inputs, context):\n    source_file = inputs.get(\"source_file\")\n    if not isinstance(source_file, str) or not source_file:\n        raise ValueError(\"source_file 必须是非空字符串\")\n    wb = openpyxl.load_workbook(source_file, read_only=True, data_only=False)\n    try:\n        ws = wb.active\n        texts = []\n        for row in ws.iter_rows(min_col=1, max_col=1):\n            cell = row[0]\n            if cell.data_type == \"s\" and isinstance(cell.value, str):\n                texts.append(cell.value)\n        return {\"source_file\": source_file, \"texts\": texts}\n    finally:\n        wb.close()\n"
+  },
+  {
+    "capabilities": [],
+    "category": "文本处理",
+    "confirm_required": true,
+    "dependencies": [],
+    "description": "接收源文件路径与首列文本列表，将每条文本转换为大写，返回大写后的文本列表和值发生变化的条目数；源文件路径原样传递。",
+    "idempotent": false,
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "source_file": {
+          "description": "源 Excel 工作簿路径",
+          "format": "file",
+          "type": "string"
+        },
+        "texts": {
+          "description": "需要转换为大写的首列文本列表",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "source_file",
+        "texts"
+      ],
+      "type": "object"
+    },
+    "kind": "step",
+    "max_retries": 0,
+    "name": "批量转换大写",
+    "output_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "changed_count": {
+          "description": "值发生变化的文本条目数",
+          "type": "integer"
+        },
+        "source_file": {
+          "description": "源 Excel 工作簿路径",
+          "format": "file",
+          "type": "string"
+        },
+        "uppercase_texts": {
+          "description": "转换为大写后的文本列表，顺序与输入一致",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "source_file",
+        "uppercase_texts",
+        "changed_count"
+      ],
+      "type": "object"
+    },
+    "platforms": [
+      "windows",
+      "macos"
+    ],
+    "scenarios": [
+      "需要将整列文本批量转换为大写时"
+    ],
+    "tags": [
+      "文本",
+      "大写转换"
+    ],
+    "timeout_seconds": 30,
+    "uuid": "662fd617-40ce-4956-8518-af8cc2949cd9",
+    "version": "1.0.0",
+    "code": "def execute(inputs, context):\n    source_file = inputs.get(\"source_file\")\n    if not isinstance(source_file, str) or not source_file:\n        raise ValueError(\"source_file 必须是非空字符串\")\n    texts = inputs.get(\"texts\")\n    if not isinstance(texts, list):\n        raise TypeError(\"texts 必须是字符串数组\")\n    uppercase_texts = []\n    changed_count = 0\n    for item in texts:\n        if not isinstance(item, str):\n            raise TypeError(\"texts 中的每一项都必须是字符串\")\n        upper = item.upper()\n        if upper != item:\n            changed_count += 1\n        uppercase_texts.append(upper)\n    return {\n        \"source_file\": source_file,\n        \"uppercase_texts\": uppercase_texts,\n        \"changed_count\": changed_count,\n    }\n"
+  },
+  {
+    "capabilities": [
+      "file_read",
+      "file_write"
+    ],
+    "category": "表格写入",
+    "confirm_required": true,
+    "dependencies": [
+      {
+        "name": "openpyxl",
+        "version": "3.1.5"
+      }
+    ],
+    "description": "根据源文件路径和首列大写文本列表，在活动工作表第一列写回文本结果并保留其他列，独占创建新的 .xlsx 文件；返回新文件路径、实际修改的文本项数和处理行数。",
+    "idempotent": false,
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "output_file": {
+          "accept": [
+            ".xlsx"
+          ],
+          "description": "另存为的新 Excel 文件路径；必须不存在，已存在时拒绝覆盖",
+          "format": "save-file",
+          "minLength": 1,
+          "type": "string"
+        },
+        "source_file": {
+          "description": "源 Excel 工作簿路径",
+          "format": "file",
+          "type": "string"
+        },
+        "uppercase_texts": {
+          "description": "按行顺序排列的首列大写文本结果",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "source_file",
+        "uppercase_texts",
+        "output_file"
+      ],
+      "type": "object"
+    },
+    "kind": "step",
+    "max_retries": 0,
+    "name": "另存新工作簿",
+    "output_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "modified_count": {
+          "description": "实际发生值变化的文本单元格数量",
+          "type": "integer"
+        },
+        "processed_rows": {
+          "description": "处理的工作表行数",
+          "type": "integer"
+        },
+        "saved_file": {
+          "description": "生成的新 Excel 文件路径",
+          "format": "file",
+          "type": "string"
+        }
+      },
+      "required": [
+        "saved_file",
+        "modified_count",
+        "processed_rows"
+      ],
+      "type": "object"
+    },
+    "platforms": [
+      "windows",
+      "macos"
+    ],
+    "scenarios": [
+      "需要把第一列大写结果写回并另存为新 Excel 文件时"
+    ],
+    "tags": [
+      "Excel",
+      "另存",
+      "大写结果"
+    ],
+    "timeout_seconds": 120,
+    "uuid": "9ca48422-2dfb-4aa4-badb-835d71c2a0fc",
+    "version": "1.0.0",
+    "code": "import os\nimport openpyxl\n\ndef execute(inputs, context):\n    source_file = inputs.get(\"source_file\")\n    output_file = inputs.get(\"output_file\")\n    uppercase_texts = inputs.get(\"uppercase_texts\")\n    if not isinstance(source_file, str) or not source_file:\n        raise ValueError(\"source_file 必须是非空字符串\")\n    if not isinstance(output_file, str) or not output_file:\n        raise ValueError(\"output_file 必须是非空字符串\")\n    if not isinstance(uppercase_texts, list):\n        raise TypeError(\"uppercase_texts 必须是字符串数组\")\n    if os.path.exists(output_file):\n        raise FileExistsError(\"目标文件已存在，拒绝覆盖\")\n    wb = openpyxl.load_workbook(source_file, data_only=False)\n    try:\n        ws = wb.active\n        index = 0\n        modified_count = 0\n        for row in ws.iter_rows(min_col=1, max_col=1):\n            cell = row[0]\n            if cell.data_type == \"s\" and isinstance(cell.value, str):\n                if index >= len(uppercase_texts):\n                    raise ValueError(\"首列文本数量与转换结果数量不一致\")\n                new_value = uppercase_texts[index]\n                if not isinstance(new_value, str):\n                    raise TypeError(\"uppercase_texts 中的每一项都必须是字符串\")\n                index += 1\n                if new_value != cell.value:\n                    cell.value = new_value\n                    if new_value.startswith(\"=\"):\n                        cell.data_type = \"s\"\n                    modified_count += 1\n        if index != len(uppercase_texts):\n            raise ValueError(\"首列文本数量与转换结果数量不一致\")\n        processed_rows = int(ws.max_row or 0)\n        with open(output_file, \"xb\") as file_obj:\n            wb.save(file_obj)\n        return {\n            \"saved_file\": output_file,\n            \"modified_count\": modified_count,\n            \"processed_rows\": processed_rows,\n        }\n    finally:\n        wb.close()\n"
+  },
+  {
+    "category": "表格处理",
+    "changelog": "DeepSeek 实测初始版本",
+    "description": "读取运行时指定的 Excel 文件，提取第一列文本并批量转为大写，保留其他列内容与样式后另存为新的 Excel 文件；目标文件已存在时拒绝覆盖。",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "output_file": {
+          "accept": [
+            ".xlsx"
+          ],
+          "description": "另存为的新 Excel 文件路径；必须不存在，已存在时拒绝覆盖",
+          "format": "save-file",
+          "minLength": 1,
+          "type": "string"
+        },
+        "source_file": {
+          "accept": [
+            ".xlsx"
+          ],
+          "description": "待处理的源 Excel 工作簿路径",
+          "format": "file",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_file",
+        "output_file"
+      ],
+      "type": "object"
+    },
+    "kind": "workflow",
+    "name": "首列文本转大写并另存工作簿",
+    "nodes": [
+      {
+        "bindings": {
+          "source_file": {
+            "path": "/source_file",
+            "source": "input"
+          }
+        },
+        "confirm_required": false,
+        "depends_on": [],
+        "id": "n1",
+        "uuid": "5eb8e666-c882-4201-8eb5-739bc7d53a48",
+        "version": "1.0.0",
+        "x": 132,
+        "y": 48
+      },
+      {
+        "bindings": {
+          "source_file": {
+            "node": "n1",
+            "path": "/source_file",
+            "source": "node"
+          },
+          "texts": {
+            "node": "n1",
+            "path": "/texts",
+            "source": "node"
+          }
+        },
+        "confirm_required": false,
+        "depends_on": [
+          "n1"
+        ],
+        "id": "n2",
+        "uuid": "662fd617-40ce-4956-8518-af8cc2949cd9",
+        "version": "1.0.0",
+        "x": 390,
+        "y": 48
+      },
+      {
+        "bindings": {
+          "output_file": {
+            "path": "/output_file",
+            "source": "input"
+          },
+          "source_file": {
+            "node": "n2",
+            "path": "/source_file",
+            "source": "node"
+          },
+          "uppercase_texts": {
+            "node": "n2",
+            "path": "/uppercase_texts",
+            "source": "node"
+          }
+        },
+        "confirm_required": false,
+        "depends_on": [
+          "n2"
+        ],
+        "id": "n3",
+        "uuid": "9ca48422-2dfb-4aa4-badb-835d71c2a0fc",
+        "version": "1.0.0",
+        "x": 648,
+        "y": 48
+      }
+    ],
+    "output_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "modified_count": {
+          "description": "实际发生值变化的文本单元格数量",
+          "type": "integer"
+        },
+        "processed_rows": {
+          "description": "处理的工作表行数",
+          "type": "integer"
+        },
+        "saved_file": {
+          "description": "生成的新 Excel 文件路径",
+          "format": "file",
+          "type": "string"
+        }
+      },
+      "required": [
+        "saved_file",
+        "modified_count",
+        "processed_rows"
+      ],
+      "type": "object"
+    },
+    "outputs": {
+      "modified_count": {
+        "node": "n3",
+        "path": "/modified_count",
+        "source": "node"
+      },
+      "processed_rows": {
+        "node": "n3",
+        "path": "/processed_rows",
+        "source": "node"
+      },
+      "saved_file": {
+        "node": "n3",
+        "path": "/saved_file",
+        "source": "node"
+      }
+    },
+    "scenarios": [
+      "需要将 Excel 第一列文本统一转为大写并生成新文件时"
+    ],
+    "tags": [
+      "Excel",
+      "首列大写",
+      "另存文件"
+    ],
+    "uuid": "fda9a90c-fea6-4355-aebf-2f0fd06159c0",
+    "version": "1.0.0"
+  }
+]

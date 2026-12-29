@@ -1,0 +1,15 @@
+{
+  "inputs": {
+    "text": "  ord-001   \n\nOrd-002\nORD-001\n   \n沪-a03 \nord-002\nord-001"
+  },
+  "outputs": {
+    "order_numbers": [
+      "ORD-001",
+      "ORD-002",
+      "沪-A03"
+    ],
+    "total_orders": 6,
+    "distinct_orders": 3,
+    "duplicate_count": 3
+  }
+}

@@ -5,7 +5,7 @@
 ## 存储分工
 
 - `server/router` 分派 HTTP 请求并管理会话，`server/service` 实现授权与分发，`server/repository` 通过 SQLAlchemy ORM 写入资源、关系和业务记录。`server/schema` 包含账号变更检查。`shared/protocol.py` 在两端校验资源定义。
-- `shared/database.py` 和 `shared/resources.py` 提供两端共用的存储实现。`client/engine/storage.py` 与 `server/database/models.py` 分别选择本端迁移 SQL 初始化 SQLite，再映射 ORM。默认启用外键、WAL 和事务。建库不使用 ORM create_all。两端数据库独立，主键无须跨库一致。跨端按 UUID、版本和内容摘要比对。
+- `shared/database.py` 和 `shared/resources.py` 提供两端共用的存储实现。`client/engine/storage.py` 与 `server/database/models.py` 分别选择本端迁移 SQL 初始化 SQLite，再映射 ORM。SQLite 启用外键、WAL 和事务。独立服务端另有 [OceanBase MySQL 模式适配与迁移](../server/README.md#数据库选择与回退)，从相同的服务端 SQL 派生表结构。两端数据库独立，主键无须跨库一致。跨端按 UUID、版本和内容摘要比对。
 - 每个客户端账号工作区和服务端必须使用不同的数据目录。初始化时 `.workflow-init.lock` 仅用于跨进程互斥，初始化完成后自动释放锁，备份时可保留该文件，运行中请勿删除。
 - `client.db` 和 `server.db` 存元数据、引用和映射。步骤脚本位于各自工作目录的 `steps/<本地版本主键>/main.py`。同目录的 `manifest.json` 保存可还原的资源定义，排除 Python 代码。流程和助手仅保存版本引用、编排及参数定义。写入时先生成完整临时目录，再原子重命名并提交索引。事务失败时清理未提交目录。异常断电可能留下孤立文件。
 - 客户端另有 `owner.uuid`、`proofs`、`temp` 和 `logs`。日志按执行 ID 记录节点路径、状态、耗时和错误码，不记录原始业务参数。备份应在应用停止后保存整个工作目录。服务端备份还须包括独立的签名密钥。
@@ -30,7 +30,7 @@
 
 ## HTTP 接口
 
-通过 `POST /api/login` 提交 login 和 password，后续使用 `Authorization: Bearer <token>`。登录会话有效期 1 小时。令牌仅在内存中保存。注销只撤销当前会话，修改账号资料、重置密码、停用或删除用户会使该账号所有旧会话失效。路径中的 id 为目标服务器内部主键。
+通过 `POST /api/login` 提交 login 和 password，后续使用 `Authorization: Bearer <token>`。登录会话有效期 1 小时。桌面端令牌只留在主进程内存，管理台在当前标签页 sessionStorage 保存令牌，刷新时通过 `GET /api/me` 复核权限。服务器按账号和会话核对审计表中的签发与注销记录。注销只撤销当前会话，修改账号资料、重置密码、停用或删除用户会使该账号所有旧会话失效。路径中的 id 为目标服务器内部主键。
 
 | 方法 | 路径 | 功能 |
 |---|---|---|

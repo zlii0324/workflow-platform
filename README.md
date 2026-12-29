@@ -34,8 +34,8 @@ Set-Location workflow-platform
 | [shared/](shared/) | 公共协议、存储和文件操作实现。部署任一端均须保留该目录和相应端的迁移 SQL |
 | [tests/](tests/) 和 [demo.py](demo.py) | 两端集成测试与临时数据演示。运行方法见[开发检查](docs/v1.2-gap-review.md#可重复的开发检查) |
 
-- 源码配置分开存放。服务端使用 `server/.env`，客户端使用 `client/.env`。升级旧检出时请按两端的模板分别迁移配置，根目录的 `.env` 不再使用。勿把服务端会话密钥、管理员密码或 `signing.key` 分发到终端。
-- 桌面端按 `WF_CLIENT_HOME/accounts/<服务地址摘要>/<账号 UUID>/` 隔离工作区，每个工作区有独立的 `client.db` 和 `steps/`。服务端默认在 `var/server/` 保存 `server.db`、`steps/` 和签名密钥。**两端禁止共用数据目录**。
+- 源码配置分开存放。服务端使用 `server/.env`，客户端使用 `client/.env`。升级旧检出时请按两端的模板分别迁移配置，仅 macOS 的 `start-local.command` 在缺少 `server/.env` 时兼容根目录旧配置中的服务端字段。勿把服务端会话密钥、管理员密码或 `signing.key` 分发到终端。
+- 桌面端按 `WF_CLIENT_HOME/accounts/<服务地址摘要>/<账号 UUID>/` 隔离工作区，每个工作区有独立的 `client.db` 和 `steps/`。独立服务端可[优先连接 OceanBase](server/README.md#数据库选择与回退)，在 `var/server/` 保存步骤文件、签名密钥及使用 SQLite 时的 `server.db`。**两端禁止共用数据目录**。
 - 升级前退出客户端，备份配置、完整工作区和单机版的本机服务数据。独立服务端停止后备份整个 `WF_SERVER_HOME` 和 `server/.env`。恢复后核对公钥再开放访问。
 
 ## 运行示例
@@ -57,7 +57,13 @@ Set-Location workflow-platform
 
 仅运行已核查的脚本及依赖。Python 子进程具有当前系统用户的权限，取消任务无法撤销文件写入或外部操作。
 
-登录后可在左侧「[AI 设置](docs/llm.md#个人-ai-设置)」填写 API 地址、密钥、模型和协议。测试连接后保存即可使用，个人设置只对当前设备、服务器和账号生效。
+登录后可在左侧「[AI 访问凭证管理](docs/llm.md#个人-ai-设置)」填写 API 地址、密钥、模型和协议。测试连接后保存即可使用，个人设置只对当前设备、服务器和账号生效。
+
+## 2026-12-29 变更
+
+- [工程方案](docs/change-plan-2026-12-29.md) · [逐项验收与限制](docs/acceptance-2026-12-29.md) · [管理台交互与专业度评审](docs/admin-review.md)
+- 登录页可直接编辑「本机配置」并保存生效。在线管理员还可设置输出目录与内网依赖源。升级后需重新登录。
+- 在 macOS 上可先运行 `./start-local.command --check`，确认临时服务与本机依赖可用。双击脚本会以项目环境启动实际开发服务与桌面端。
 
 ## 更多文档
 

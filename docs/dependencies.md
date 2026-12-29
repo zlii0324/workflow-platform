@@ -4,7 +4,7 @@
 
 ## Windows 配置
 
-源码版编辑 `client/.env`。安装版通过「本机配置」打开 `%LOCALAPPDATA%\WorkflowStudio\settings.env`。按下面一种方式修改对应字段，保存后完全退出并重启客户端。CLI 联调时请改用当前终端的同名环境变量。
+在线管理员在「本机配置」中选择 Wheel 目录、内网 pip 镜像、内部 CA 和超时。保存后从下一次准备依赖开始生效。若部署静态白名单或直接改文件，源码版编辑 `client/.env`，安装版编辑 `%LOCALAPPDATA%\WorkflowStudio\settings.env`，改完后重启客户端。CLI 联调时请改用当前终端的同名环境变量。
 
 ### 内网 pip 镜像
 

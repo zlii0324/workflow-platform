@@ -1,0 +1,14 @@
+{
+  "calls": 1,
+  "approvedRequestMatches": true,
+  "stepHashes": [
+    {
+      "name": "提取去重订单号",
+      "sha256": "8443a23c75d474ed7a2dac07662bff72242b16f92e5e24f60c774e3734ea99b1"
+    },
+    {
+      "name": "统计订单号数量与重复条数",
+      "sha256": "938ecfce2679dc9468b32f0e8e6eb7317cf043c327c56073f52f1d68773a8645"
+    }
+  ]
+}
