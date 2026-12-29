@@ -1,7 +1,7 @@
 import {fieldLabel} from './inputModel.ts'
 import {useEffect,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
-import {Play,Plus,Search,RefreshCw,Database,Code2,Braces,Workflow,Layers3,CircleAlert,Library,ArrowRight,PackagePlus,Pencil,LogOut,CircleUserRound,Cloud,CloudOff,Settings2} from 'lucide-react'
+import {Play,Plus,Search,RefreshCw,Database,Code2,Braces,Workflow,Layers3,CircleAlert,Library,PackagePlus,Pencil,LogOut,CircleUserRound,Cloud,CloudOff,PanelLeftClose,PanelLeftOpen} from 'lucide-react'
 import {kinds,key,ref,pretty,isLocal,type Kind,type Spec,type Meta,type Ref,type Schema} from './model.ts'
 import {Editor} from './Editor.tsx'
 import {AiSettingsButton} from './AiSettings.tsx'
@@ -10,6 +10,8 @@ import {DemoPicker,DemoGuide} from './Demos.tsx'
 import {GraphPreview} from './Canvas.tsx'
 import {UploadButton,SharedLibrary} from './Sharing.tsx'
 import {SessionGate,useSession} from './session.tsx'
+import {LocalSettingsButton} from './LocalSettings.tsx'
+import {confirmAction} from './confirm.ts'
 import './theme.css'
 
 const icons={step:Code2,workflow:Workflow,assistant:Layers3,all:Library}
@@ -42,7 +44,7 @@ function Detail({spec,library,open,revise,goShared}:{goShared:(id:string)=>void,
       {spec.kind==='step'?<div className="sheet"><h3><Code2/>Python 源码</h3><pre className="dark">{spec.code}</pre></div>:
         <GraphPreview spec={spec} library={library} onOpen={open}/>}
       <div className="sheet columns"><Parameters schema={spec.input_schema} label="输入参数"/><Parameters schema={spec.output_schema} label="输出参数"/></div>
-      <p className="uuid">UUID　{spec.uuid}</p>
+
     </>}
     {run&&<Run spec={spec} local={local} close={()=>setRun(false)}/>}
   </section>
@@ -53,9 +55,10 @@ function Workspace(){
   const [items,setItems]=useState<Meta[]>([]),[item,setItem]=useState<Spec>(),[filter,menu]=useState<'all'|Kind>('all')
   const [search,query]=useState(''),[editor,edit]=useState<Kind|'revision'>(),[error,fail]=useState(''),[loading,busy]=useState(false)
   const [shared,goShared]=useState<string>()
+  const [collapsed,collapse]=useState(false),[notice,notify]=useState('')
   const [showDemos,pickDemo]=useState(false)
   const listBox=useRef<HTMLDivElement>(null)
-  const seq=useRef(0)
+  const seq=useRef(0),catalogSeq=useRef(0)
   const beforeLeave=useRef<null|(()=>Promise<boolean>)>(null)
   const switching=useRef(false)
   async function navigate(next:()=>void){
@@ -75,32 +78,72 @@ function Workspace(){
     catch(e){if(token===seq.current)fail(String(e))}
     finally{if(token===seq.current)busy(false)}
   }
-  async function reload(select?:Ref){
-    const token=++seq.current;busy(true);fail('')
+  async function reload(select?:Ref,scope=filter){
+    const token=++seq.current;catalogSeq.current++;busy(true);fail('')
     try{
-      const list=await call<Meta[]>('list');if(token!==seq.current)return;setItems(list)
-      const focus=select??list.find(x=>item&&key(x)===key(item))??list.find(x=>x.kind==='assistant')??list[0]
-      if(focus)await open(focus)
-      else setItem(undefined)
+      const target=select??item
+      if(select)setItem(undefined)
+      const result=await call<{items:Meta[];detail?:Spec;error?:string}>('browse',
+        {kind:scope,...(target?ref(target):{})})
+      if(token!==seq.current)return
+      setItems(result.items);setItem(result.detail)
+      if(result.error)fail(result.error)
     }catch(e){if(token===seq.current)fail(String(e))}
     finally{if(token===seq.current)busy(false)}
   }
-  useEffect(()=>{reload()},[])
+  useEffect(()=>{void reload()},[])
+  useEffect(()=>{
+    if(!editor||running||leaving)return
+    let mounted=true
+    async function sync(){
+      const token=++catalogSeq.current
+      try{
+        const rows=await call<Meta[]>('list')
+        if(mounted&&token===catalogSeq.current){setItems(rows);fail('')}
+      }catch(e){if(mounted&&token===catalogSeq.current)fail('步骤库刷新失败 · '+String(e))}
+    }
+    void sync()
+    window.addEventListener('focus',sync)
+    window.addEventListener('workflow:refresh',sync)
+    return ()=>{
+      mounted=false
+      window.removeEventListener('focus',sync)
+      window.removeEventListener('workflow:refresh',sync)
+    }
+  },[editor,running,leaving])
+  useEffect(()=>{
+    if(!notice)return
+    const timer=window.setTimeout(()=>notify(''),3200)
+    return ()=>window.clearTimeout(timer)
+  },[notice])
   useEffect(()=>{listBox.current?.querySelector('.selected')?.scrollIntoView?.({block:'nearest'})},[item])
-  const demoButton=<button disabled={loading} onClick={()=>pickDemo(true)}><PackagePlus/>载入示例</button>
-  function changeFilter(k:'all'|Kind){goShared(undefined);menu(k);query('');const first=items.find(x=>k==='all'||x.kind===k);if(first)open(first);else {++seq.current;setItem(undefined)}}
+  function changeFilter(k:'all'|Kind){
+    goShared(undefined);menu(k);query('')
+    if(item&&(k==='all'||item.kind===k)&&!loading&&!error)return
+    const first=items.find(x=>k==='all'||x.kind===k)
+    if(first)void open(first)
+    else {++seq.current;setItem(undefined);busy(false);fail('')}
+  }
+  function openRelated(r:Ref){
+    const related=items.find(it=>key(it)===key(r))
+    if(filter!=='all')menu(related?.kind??'all')
+    query('');void open(r)
+  }
+  const createKinds=filter==='all'?options:[filter]
   const name=filter==='all'?'全部资源':kinds[filter]+'库'
-  return <div className="app">
-    <nav><div className="brand"><b><Workflow size={24}/></b>工作流平台</div>
+  return <div className={'app'+(collapsed?' collapsed':'')}>
+    {notice&&<div className="status-note" role="status">{notice}</div>}
+    {editor&&error&&<div className="status-note error" role="alert">{error}<button onClick={()=>window.dispatchEvent(new Event('workflow:refresh'))}>重试</button></div>}
+    <nav aria-label="工作区导航"><div className="brand"><b><Workflow size={20}/></b><span>工作流平台</span>
+      <button className="collapse-nav" aria-expanded={!collapsed} aria-label={collapsed?'展开导航':'折叠导航'} title={collapsed?'展开导航':'折叠导航'} onClick={()=>collapse(!collapsed)}>{collapsed?<PanelLeftOpen/>:<PanelLeftClose/>}</button></div>
       <small>本地工作区</small>
-      {(['all',...options] as const).map(k=>{const Glyph=icons[k];return <button disabled={running||leaving} className={shared===undefined&&filter===k?'active':''} key={k} onClick={()=>navigate(()=>changeFilter(k))}><Glyph/><span className="grow">{k==='all'?'全部资源':kinds[k]+'库'}</span><small>{items.filter(i=>k==='all'||i.kind===k).length}</small></button>})}
+      {(['all',...options] as const).map(k=>{const Glyph=icons[k];return <button disabled={running||leaving} title={k==='all'?'全部资源':kinds[k]+'库'} aria-current={shared===undefined&&filter===k?'page':undefined} className={shared===undefined&&filter===k?'active':''} key={k} onClick={()=>navigate(()=>changeFilter(k))}><Glyph/><span className="grow">{k==='all'?'全部资源':kinds[k]+'库'}</span><small>{items.filter(i=>k==='all'||i.kind===k).length}</small></button>})}
       <small>服务器</small>
-      <button disabled={running||leaving} className={shared!==undefined?'active':''} onClick={()=>navigate(()=>goShared(''))}><Cloud/>共享库</button>
-      {user.admin&&<button disabled={running||leaving||user.offline} onClick={()=>call('admin').catch(e=>window.alert(String(e)))}><Database/>管理后台</button>}
+      <button title="共享库" disabled={running||leaving} className={shared!==undefined?'active':''} onClick={()=>navigate(()=>goShared(''))}><Cloud/>共享库</button>
+      {user.admin&&<button title="管理后台" disabled={running||leaving||user.offline} onClick={()=>call('admin').catch(e=>window.alert(String(e)))}><Database/>管理后台</button>}
       <div className="grow"/>
       <AiSettingsButton disabled={running||leaving}/>
-      {user.admin&&<button title="在文件夹中显示配置文件，修改后重启生效" disabled={running||leaving||user.offline}
-        onClick={()=>call('config').catch(e=>window.alert(String(e)))}><Settings2/>本机配置</button>}
+      {user.admin&&<LocalSettingsButton disabled={running||leaving||user.offline||!!editor} onApplied={()=>notify('本机配置已保存并生效')}/>}
       <div className="local">{user.offline?<><CloudOff/>离线 · 本机工作区</>:shared!==undefined?<><Cloud/>已连接服务器</>:<><Database/>本机保存 · 手动上传</>}</div>
       <div className="account">
         <CircleUserRound size={19}/>
@@ -109,24 +152,27 @@ function Workspace(){
           <small>{user.admin?'管理员':'用户'} · {user.login}</small>
         </div>
         <button title="退出登录" aria-label="退出登录" disabled={running||leaving}
-          onClick={()=>navigate(logout)}><LogOut/></button>
+          onClick={async()=>{if(await confirmAction('退出当前账号？','将结束本机登录会话，重新访问需输入账号密码。','退出登录'))void navigate(logout)}}><LogOut/></button>
       </div>
     </nav>
-    {editor?<Editor beforeLeave={beforeLeave} kind={editor==='revision'?item!.kind:editor} base={editor==='revision'?item:undefined} library={items} done={async m=>{edit(undefined);menu('all');query('');await reload(m)}} cancel={()=>edit(undefined)}/>:shared!==undefined?
-      <SharedLibrary focusId={shared||undefined} onDownloaded={r=>{goShared(undefined);menu('all');query('');void reload(r)}}/>:<>
-      <aside><header><h2 className="grow">{name}</h2>{items.length>0&&demoButton}<button disabled={loading} title="刷新" onClick={()=>reload()}><RefreshCw/></button></header>
-        <div className="search"><Search size={15}/><input placeholder="搜索名称、分类、标签或描述" value={search} onChange={e=>query(e.target.value)}/></div>
-        <div className="create">{options.map(k=><button disabled={loading} key={k} onClick={()=>edit(k)}><Plus/>{kinds[k]}</button>)}</div>
+    {editor?<Editor beforeLeave={beforeLeave} kind={editor==='revision'?item!.kind:editor} base={editor==='revision'?item:undefined} library={items} done={async m=>{edit(undefined);query('');await reload(m)}} cancel={()=>edit(undefined)}/>:shared!==undefined?
+      <SharedLibrary focusId={shared||undefined} onDownloaded={r=>{goShared(undefined);menu('all');query('');void reload(r,'all')}}/>:<>
+      <aside><header><h2 className="grow">{name}</h2>{filter==='all'&&<button disabled={loading} onClick={()=>pickDemo(true)}><PackagePlus/>载入示例</button>}<button disabled={loading} title="刷新" onClick={()=>reload()}><RefreshCw/></button></header>
+        <div className="search"><Search size={15}/><input aria-label="搜索本地资源" placeholder="搜索名称、分类、标签或描述" value={search} onChange={e=>query(e.target.value)}/></div>
+        <div className="create">{createKinds.map(k=><button disabled={loading||running||leaving} key={k} className={filter==='all'?undefined:'primary'} aria-label={'新增'+kinds[k]} onClick={()=>edit(k)}><Plus/>{filter==='all'?kinds[k]:'新增'+kinds[k]}</button>)}</div>
         <div className="list" ref={listBox}>{visible.map(it=><button key={key(it)} disabled={loading} className={item&&key(item)===key(it)?'selected':''} onClick={()=>open(it)}>
-          <Icon kind={it.kind}/><span className="grow"><strong>{it.name}</strong><p>{kinds[it.kind]}　v{it.version}{!isLocal(it)&&'　导入只读'}</p></span></button>)}
-          {!visible.length&&<p>{loading?'读取中…':search?'没有匹配的资源':'此分类暂无资源'}</p>}</div>
+          <Icon kind={it.kind}/><span className="grow"><strong title={it.name}>{it.name}</strong><p>{kinds[it.kind]}　v{it.version}{!isLocal(it)&&'　导入只读'}</p></span></button>)}
+          {!visible.length&&!error&&(loading?<div role="status" className="skeleton">读取资源列表…</div>:<>
+            <p>{search?'没有匹配的资源':'此分类暂无资源'}</p>
+            {search&&<button onClick={()=>query('')}>清空搜索</button>}
+          </>)}</div>
       </aside>
-      <main>{error&&<div className="error" role="alert">{error}</div>}
-        {item?<Detail key={key(item)} goShared={goShared} spec={item} revise={()=>edit('revision')} library={items} open={r=>{menu('all');query('');open(r)}}/>:loading?<div className="empty" role="status">正在读取本地资源…</div>:
-          <div className="empty"><div className="tiles">{options.map(k=><Icon key={k} kind={k}/>)}</div>
-            <h1>从一个步骤开始</h1>
-            <p>用 Python 定义步骤，串联为流程，再组合成助手。</p>
-            <footer>{!items.length&&demoButton}<button disabled={loading} className="primary" onClick={()=>edit('step')}>新建步骤<ArrowRight/></button></footer></div>}
+      <main>{error&&<div className="error" role="alert">LOCAL_LIBRARY · {error} <button onClick={()=>reload()}>重新加载</button></div>}
+        {item?<Detail key={key(item)} goShared={goShared} spec={item} revise={()=>edit('revision')} library={items} open={openRelated}/>:loading?<div className="skeleton" role="status">正在读取本地资源…</div>:!error&&
+          <div className="empty">
+            <h2>{filter==='all'?'本地库暂无资源':name+'暂无资源'}</h2>
+            <p>{filter==='all'?'在左侧选择资源类型开始创建，或载入示例查看运行方式。':'点击左侧「新增'+kinds[filter]+'」开始创建。'}</p>
+          </div>}
       </main>
       {showDemos&&<DemoPicker close={()=>pickDemo(false)} loaded={(list,focus)=>{
         pickDemo(false);menu('all');query('');setItems(list);void open(focus)

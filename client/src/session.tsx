@@ -1,19 +1,22 @@
 import {createContext,useContext,useEffect,useRef,useState,type FormEvent,type ReactNode} from 'react'
 import {ArrowRight,Eye,EyeOff,RefreshCw,Workflow} from 'lucide-react'
 
+import {LocalSettingsButton} from './LocalSettings.tsx'
+import {confirmAction} from './confirm.ts'
 type User={setup?:boolean;offline?:boolean;id:string;uuid:string;login:string;display_name:string;employee_no:string|null;admin:boolean;is_active:boolean}
 type Reply<T>={ok:true;data:T}|{ok:false;error:string;code?:'AUTH_REQUIRED'|'UNAVAILABLE'|'BUSY'}
 declare global {
   interface Window {workflow?:{onProgress?:(callback:(event:RunEvent)=>void)=>()=>void;request<T>(req:object):Promise<Reply<T>>}}
 }
 export type RunEvent={name:string;node_path:string[];status:string;duration_ms?:number;script_line?:number;error_code?:string;attempt?:number;inputs?:unknown;outputs?:unknown;execution_id?:string;at?:string}
-type Action='chooseFile'|'config'|'llmTest'|'history'|'admin'|'llmPreview'|'llmGenerate'|'llmValidate'|'control'|'list'|'get'|'save'|'seed'|'run'|'inspect'|'draftPut'|'draftGet'|'draftDelete'
-  |'llmSettings'|'llmSettingsSave'|'llmSettingsReset'|'llmSettingsTest'
+type Action='browse'|'outputFile'|'llmSettingsOpenCode'|'chooseFile'|'config'|'llmTest'|'history'|'admin'|'llmPreview'|'llmGenerate'|'llmValidate'|'control'|'list'|'get'|'save'|'seed'|'run'|'inspect'|'draftPut'|'draftGet'|'draftDelete'
+  |'llmSettings'|'llmSettingsSave'|'llmSettingsReset'|'llmSettingsTest'|'llmCancel'
   |'preflight'|'upload'|'library'|'download'|'access'|'recipients'|'share'|'delegate'
 type Session={
   user:User
   call:<T>(action:Action,args?:object)=>Promise<T>
   logout:()=>void
+  refreshCatalog:()=>void
   running:boolean
   leaving:boolean
 }
@@ -33,36 +36,56 @@ async function request<T>(action:string,args:object={}):Promise<Reply<T>>{
 function Login({message,onLogin,setup}:{setup:boolean;message:string;onLogin:(user:User)=>void}){
   const [error,setError]=useState(message),[pending,setPending]=useState(false),[show,reveal]=useState(false)
   const password=useRef<HTMLInputElement>(null)
+  const [invalid,mark]=useState(''),[target,setTarget]=useState('')
+  const locked=useRef(false)
+  useEffect(()=>{
+    if(!setup)window.workflow?.request<{invalid:string[];values:{WF_URL:string};defaults:{WF_URL:string}}>({action:'localSettings'})
+      .then(r=>{if(r.ok)setTarget(r.data.invalid?.includes('WF_URL')?'服务地址无效，请先检查本机配置':r.data.values.WF_URL||r.data.defaults.WF_URL)}).catch(()=>{})
+  },[setup])
+  function validate(input:HTMLInputElement,msg:string){
+    if(!input.value.trim()){mark(input.name);setError(msg)}
+  }
   async function submit(e:FormEvent<HTMLFormElement>){
     e.preventDefault()
-    if(pending)return
+    if(locked.current||pending)return
     const login=(e.currentTarget.elements.namedItem('login') as HTMLInputElement).value.trim()
-    if(!login||!password.current?.value){setError('请输入账号和密码。');return}
-    if(setup&&new FormData(e.currentTarget).get('repeat')!==password.current.value){setError('两次密码输入不一致。');return}
+    function fail(name:string,msg:string){
+      mark(name);setError(msg)
+      const field=e.currentTarget.elements.namedItem(name) as HTMLInputElement
+      field.focus()
+    }
+    if(!login)return fail('login','请输入账号')
+    if(!password.current?.value)return fail('password','请输入密码')
+    if(setup&&(password.current.value.length<8||password.current.value.length>128))return fail('password','请设置 8 至 128 位管理员密码。')
+    if(setup&&new FormData(e.currentTarget).get('repeat')!==password.current.value)return fail('repeat','请再次输入相同的密码。')
+    if(setup&&!await confirmAction('初始化本机工作区？','将创建本机管理员账号并保存密码。','创建并登录'))return
+    locked.current=true
     setPending(true);setError('');reveal(false)
     const result=await request<User>(setup?'setup':'login',{login,password:password.current.value})
     if(result.ok){onLogin(result.data);return}
-    setPending(false);setError(result.error||'登录失败，请重试。')
+    locked.current=false;setPending(false);setError(result.error||'登录失败，请重试。')
     if(password.current){password.current.value='';password.current.focus()}
   }
   return <main className="signin">
-    <form onSubmit={submit} className="signin-panel" aria-labelledby="login-heading">
+    <form aria-busy={pending} noValidate onInput={()=>{mark('');setError('')}} onSubmit={submit} className="signin-panel" aria-labelledby="login-heading">
       <div className="brand"><b><Workflow size={24}/></b>工作流平台</div>
       <h1 id="login-heading">{setup?'初始化本机工作区':'登录工作区'}</h1>
       <p>{setup?'首次使用，请设置本机管理员密码。登录后可在管理后台创建用户。':'请使用管理员分配的账号和密码。'}</p>
-      <label>账号<input autoFocus required name="login" autoComplete="username" autoCapitalize="none" spellCheck={false}
+      {target&&<p className="login-target" title={target}>登录至 {target}</p>}
+      <label>账号 *<input autoFocus required onBlur={e=>{if(!(e.relatedTarget instanceof HTMLButtonElement))validate(e.target,'请输入账号')}} aria-invalid={invalid==='login'} aria-describedby={invalid==='login'?'signin-error':undefined} name="login" autoComplete="username" autoCapitalize="none" spellCheck={false}
         defaultValue={setup?'admin':''} readOnly={pending||setup} placeholder="输入账号" /></label>
-      <label htmlFor="password">密码</label>
+      <label htmlFor="password">密码 *</label>
       <div className="password-input">
-        <input id="password" name="password" type={show?'text':'password'} ref={password} readOnly={pending}
+        <input id="password" onBlur={e=>{if(!(e.relatedTarget instanceof HTMLButtonElement))validate(e.target,'请输入密码')}} aria-invalid={invalid==='password'} aria-describedby={invalid==='password'?'signin-error':undefined} name="password" type={show?'text':'password'} ref={password} readOnly={pending}
           required autoComplete={setup?'new-password':'current-password'} placeholder={setup?'设置 8–128 位密码':'输入密码'}/>
         <button type="button" disabled={pending} aria-label={show?'隐藏密码':'显示密码'} onClick={()=>reveal(!show)}>
           {show?<EyeOff/>:<Eye/>}
         </button>
       </div>
-      {setup&&<label>确认密码<input type="password" name="repeat" autoComplete="new-password" required readOnly={pending} placeholder="再次输入密码"/></label>}
-      {error&&<div className="error" role="alert">{error}</div>}
+      {setup&&<label>确认密码 *<input aria-invalid={invalid==='repeat'} type="password" name="repeat" autoComplete="new-password" required readOnly={pending} placeholder="再次输入密码"/></label>}
+      {error&&<div id="signin-error" className="error" role="alert">{error}</div>}
       <button className="primary" type="submit" disabled={pending}>{pending?'登录中…':setup?'创建并登录':'登录'}<ArrowRight/></button>
+    {!setup&&<LocalSettingsButton disabled={pending}/>}
     </form>
   </main>
 }
@@ -70,10 +93,17 @@ function Login({message,onLogin,setup}:{setup:boolean;message:string;onLogin:(us
 function Retry({error,retry,logout}:{error:string;retry:()=>void;logout?:()=>void}){
   const dialog=useRef<HTMLDialogElement>(null)
   useEffect(()=>{dialog.current?.showModal()},[])
-  return <dialog className="session-check" ref={dialog} onCancel={e=>e.preventDefault()}>
+  const [pending,setPending]=useState(false)
+  async function act(fn:()=>void,exiting=false){
+    if(pending)return
+    if(exiting&&!await confirmAction('退出当前账号？','本机登录会话将结束。重新登录需要连接服务器。','退出登录'))return
+    setPending(true)
+    try{await fn()}finally{setPending(false)}
+  }
+  return <dialog aria-busy={pending} className="session-check"  ref={dialog} onCancel={e=>e.preventDefault()}>
     <h2>无法验证登录状态</h2><p role="alert">{error}</p>
-    <footer>{logout&&<button onClick={logout}>退出登录</button>}
-      <button className="primary" onClick={retry}><RefreshCw/>重试</button></footer>
+    <footer>{logout&&<button disabled={pending} onClick={()=>act(logout,true)}>退出登录</button>}
+      <button disabled={pending} className="primary" onClick={()=>act(retry)}><RefreshCw/>{pending?"处理中…":"重试"}</button></footer>
   </dialog>
 }
 
@@ -112,6 +142,7 @@ export function SessionGate({children}:{children:ReactNode}){
     if(r.ok||r.code==='AUTH_REQUIRED')change(null)
     else {setLeaving(false);block(r.error)}
   }
+  function refreshCatalog(){window.dispatchEvent(new Event('workflow:refresh'))}
   const call:Session['call']=async <T,>(action:Action,args?:object)=>{
     if(epoch!==generation.current||!user||leaving||blocked)throw Error('请先验证登录状态。')
     if(action==='run')setRunning(true)
@@ -127,8 +158,8 @@ export function SessionGate({children}:{children:ReactNode}){
   }
   if(user===null)return <Login setup={setup} message={message} onLogin={u=>{setSetup(false);change(u)}}/>
   return <>
-    {user?<Context.Provider key={user.uuid} value={{user,call,running,leaving,logout}}>{children}</Context.Provider>
-      :<main className="signin" role="status">正在检查登录状态…</main>}
+    {user?<Context.Provider key={user.uuid} value={{user,call,running,leaving,logout,refreshCatalog}}>{children}</Context.Provider>
+      :<main className="signin" role="status"><div className="skeleton">正在检查登录状态…</div></main>}
     {blocked&&<Retry error={blocked} retry={verify} logout={user?logout:undefined}/>}
   </>
 }

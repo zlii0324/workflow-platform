@@ -1,12 +1,32 @@
-import {forwardRef,useEffect,useId,useImperativeHandle,useRef,useState,type PointerEvent} from 'react'
+import {forwardRef,useEffect,useId,useImperativeHandle,useLayoutEffect,useRef,useState,type PointerEvent} from 'react'
 import {ArrowRight,Boxes,Code2,GitBranch,GitMerge,Grid2X2,Minus,Plus,Search,Trash2,Workflow,X} from 'lucide-react'
 import {isLocal,key,ref,type Spec,type Ref,type Meta,type Binding} from './model.ts'
 import {fieldLabel,fileOptions} from './inputModel.ts'
 import {accepts,compileGraph,type Card} from './graph.ts'
+import type {Generated} from './generated.ts'
 import {useSession} from './session.tsx'
+import {confirmAction} from './confirm.ts'
 import './canvas.css'
 
 const W=184,H=90,GAP=74
+const boardWidth=(cards:Card[])=>Math.max(570,...cards.map(c=>c.x+W+142))
+function useInitialZoom(cards:Card[],preferred:number){
+  const root=useRef<HTMLDivElement>(null)
+  const [fit,resize]=useState(preferred),[manual,setZoom]=useState<number>()
+  const width=useRef(boardWidth(cards)).current
+  useLayoutEffect(()=>{
+    const area=root.current?.querySelector('.board-scroll')
+    if(!area||manual!==undefined)return
+    // Fit short chains at both desktop widths. Preserve legibility for longer
+    // chains and never reset the user's zoom while editing or resizing.
+    const measure=()=>resize(Math.min(preferred,Math.max(.75,Math.floor(100*area.clientWidth/width)/100)))
+    measure()
+    const observer=new ResizeObserver(measure)
+    observer.observe(area)
+    return ()=>observer.disconnect()
+  },[manual,preferred,width])
+  return {root,zoom:manual??fit,setZoom}
+}
 const find=(cards:Card[],id:string)=>cards.find(c=>c.id===id)
 const parents=(cards:Card[])=>new Set(cards.flatMap(n=>n.depends_on))
 const terminals=(cards:Card[])=>{
@@ -48,7 +68,7 @@ function Board({cards,library,zoom,selected,source,select,start,connect,disconne
   const board=useRef<HTMLDivElement>(null)
   const [drag,move]=useState<{id:string;dx:number;dy:number}>()
   const [cursor,track]=useState<Point>()
-  const w=Math.max(570,...cards.map(c=>c.x+W+142)),h=Math.max(210,...cards.map(c=>c.y+H+44))
+  const w=boardWidth(cards),h=Math.max(210,...cards.map(c=>c.y+H+44))
   const center=Math.round((Math.min(...cards.map(c=>c.y))+Math.max(...cards.map(c=>c.y))+H)/2)
   const current=source?find(cards,source):undefined
   function point(e:{clientX:number;clientY:number}){
@@ -88,7 +108,7 @@ function Board({cards,library,zoom,selected,source,select,start,connect,disconne
           <div className="bookend" style={{left:15,top:center-17}}>开始</div>
           <div className="bookend end" style={{left:w-95,top:center-17}}>结束</div>
           <svg width={w} height={h} className="board-links">
-            <defs><marker id={marker} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#7988bf"/></marker></defs>
+            <defs><marker id={marker} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#75849a"/></marker></defs>
             {lines.map(l=><g key={JSON.stringify([l.a,l.b])}>
               <path className={'wire '+(!l.a||!l.b?'implicit':'')} d={l.d} markerEnd={'url(#'+marker+')'}/>
               {disconnect&&l.a&&l.b&&<path className="cut-wire" d={l.d} onClick={()=>disconnect(l.a,l.b)}><title>点击断开 {l.a} → {l.b}</title></path>}
@@ -100,7 +120,7 @@ function Board({cards,library,zoom,selected,source,select,start,connect,disconne
           const m=library.find(x=>key(x)===key(c)),Glyph=m?.kind==='step'?Code2:Workflow
           return <div key={c.id} style={{left:c.x,top:c.y,width:W,height:H}} className={'flow-card '+(selected===c.id?'chosen ':'')+(source===c.id?'linking':'')}>
             <button className="card-drag" disabled={!m&&!change} onPointerDown={e=>begin(e,c)}
-              onClick={()=>select(c)} title={m?.description??'此依赖未单独授权'}>
+              onClick={()=>select(c)} title={m?m.name+' · '+m.description:'此依赖未单独授权'}>
               <span><Glyph/> {c.id}<small>v{c.version}</small></span>
               <strong>{m?.name??'受限依赖'}</strong>
               <small>{c.depends_on.length>1?'汇合 · 等待 '+c.depends_on.length+' 个分支':c.depends_on.length?'上游 '+c.depends_on[0]:'从输入开始'}</small>
@@ -125,30 +145,35 @@ function Zoom({zoom,set}:{zoom:number;set:(n:number)=>void}){
 }
 export function GraphPreview({spec,library,onOpen}:{spec:Spec;library:Meta[];onOpen:(r:Ref)=>void}){
   const cards=fromSpec(spec)
-  const [zoom,set]=useState(cards.length>1?.78:1)
-  return <div className="graph-shell preview">
-    <div className="board-tools"><b className="grow">{spec.kind==='assistant'?'助手编排':'步骤流程'} · {cards.length} 个节点</b><Zoom zoom={zoom} set={set}/></div>
+  const {root,zoom,setZoom}=useInitialZoom(cards,cards.length>1?.9:1)
+  return <div ref={root} className="graph-shell preview">
+    <div className="board-tools"><b className="grow">{spec.kind==='assistant'?'助手编排':'步骤流程'} · {cards.length} 个节点</b><Zoom zoom={zoom} set={setZoom}/></div>
     <Board cards={cards} library={library} zoom={zoom} select={c=>onOpen(c)}/>
   </div>
 }
 
-type Props={kind:'workflow'|'assistant';library:Meta[];base?:Spec;initialDraft?:unknown;onDraft:(cards:Card[])=>void}
-export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Canvas({kind,library,base,initialDraft,onDraft},handle){
+type Props=Generated & {kind:'workflow'|'assistant';library:Meta[];base?:Spec;initialDraft?:unknown;onDraft:(cards:Card[])=>void}
+export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Canvas({kind,library:saved,base,initialDraft,onDraft,generatedSteps=[],generatedWorkflows=[]},handle){
   const {call}=useSession()
   const assistant=kind==='assistant'
+  const generated=assistant?generatedWorkflows:generatedSteps
+  const proposals=new Map(generated.map(spec=>[key(spec),spec]))
+  const library:Meta[]=[...generated.map(spec=>({...spec,origin:'generated' as const})),...saved]
   const [cards,set]=useState<Card[]>(()=>Array.isArray(initialDraft)?initialDraft:fromSpec(base))
   const [selected,choose]=useState(''),[source,start]=useState(''),[search,query]=useState(''),[warning,warn]=useState('')
-  const [zoom,scale]=useState(.9),[parallel,mode]=useState(false)
+  const {root,zoom,setZoom}=useInitialZoom(cards,.9)
+  const [parallel,mode]=useState(false)
   const [loaded,store]=useState<Record<string,Spec>>({})
   const requests=useRef(new Map<string,Promise<Spec>>())
-  const root=useRef<HTMLDivElement>(null)
-  const allowed=library.filter(x=>isLocal(x)&&x.kind===(assistant?'workflow':'step'))
+  const allowed=library.filter(x=>isLocal(x)&&(!x.status||x.status==='ready')&&x.kind===(assistant?'workflow':'step'))
+  const filtered=allowed.filter(m=>[m.name,m.description,m.category,...m.tags??[]].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
   const selection=find(cards,selected)
   const current=selection&&loaded[key(selection)]
   function read(c:Ref){
     const k=key(c)
     if(!requests.current.has(k)){
-      requests.current.set(k,call<Spec>('get',ref(c)).then(spec=>{
+      const proposed=proposals.get(k)
+      requests.current.set(k,(proposed?Promise.resolve(proposed):call<Spec>('get',ref(c))).then(spec=>{
         store(old=>({...old,[k]:spec}))
         return spec
       }).catch(e=>{requests.current.delete(k);throw e}))
@@ -198,10 +223,15 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
     if(seen.has(id)){warn('这条连线会形成循环。');return}
     change(cards.map(c=>c===dest?{...c,depends_on:[...c.depends_on,source]}:c));choose(id)
   }
-  function disconnect(a:string,b:string){
+  async function disconnect(a:string,b:string){
+    if(!await confirmAction('断开连线 '+a+' → '+b+'？','依赖此连线的上游映射将被移除，保存前请核对输入。','断开连线'))return
     change(cards.map(c=>c.id===b?reconnect(c,c.depends_on.filter(d=>d!==a)):c));start('');choose(b)
   }
-  function remove(c:Card){
+  async function remove(c:Card){
+    const name=library.find(x=>key(x)===key(c))?.name??c.id
+    const last=proposals.has(key(c))&&!cards.some(other=>other!==c&&key(other)===key(c))
+    const note=last?'这是该草稿资源的最后一次引用。移除后，未被其他节点使用的新'+(assistant?'流程和步骤':'步骤')+'也会从草稿中删除。':''
+    if(!await confirmAction('移除「'+name+'」节点？','该节点及引用它的映射将从本机草稿移除，已入库的资源保持不变。'+note,'移除节点'))return
     change(cards.filter(x=>x!==c).map(x=>{
       if(!x.depends_on.includes(c.id))return x
       const next=x.depends_on.filter(n=>n!==c.id)
@@ -209,8 +239,8 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
     }))
     start('');choose('')
   }
-  function pattern(isParallel:boolean){
-    if(cards.length>1&&!window.confirm('按添加顺序重排所有连线，并移除失效的上游绑定？'))return
+  async function pattern(isParallel:boolean){
+    if(cards.length>1&&!await confirmAction('重新编排全部节点？','将按添加顺序重排所有连线，并移除失效的上游映射。','确认重排'))return
     change(arrange(cards.map((c,i)=>reconnect(c,isParallel||i===0?[]:[cards[i-1].id]))))
     mode(isParallel);start('')
   }
@@ -231,18 +261,19 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
       {assistant&&<><button title="重连所有节点" onClick={()=>pattern(false)}><ArrowRight/>全部串行</button>
         <button title="断开所有依赖并从入口并行运行" onClick={()=>pattern(true)}><GitBranch/>全部并行</button></>}
       <button onClick={()=>change(arrange(cards))}><Grid2X2/>自动布局</button>
-      <Zoom zoom={zoom} set={scale}/>
+      <Zoom zoom={zoom} set={setZoom}/>
     </div>
     <div className="board-body">
       <div className="palette">
         <h3>{assistant?'流程':'步骤'}库</h3>
-        <div className="search"><Search size={14}/><input value={search} onChange={e=>query(e.target.value)} placeholder="查找本机资源"/></div>
+        <div className="search"><Search size={16}/><input aria-label="搜索本机资源" value={search} onChange={e=>query(e.target.value)} placeholder="查找本机资源"/></div>
         {assistant&&<select aria-label="新增节点方式" value={parallel?'branch':'after'} onChange={e=>mode(e.target.value==='branch')}>
           <option value="after">接在末尾 / 汇合</option><option value="branch">新建并行分支</option></select>}
-        {allowed.filter(m=>m.name.toLowerCase().includes(search.trim().toLowerCase())).map(m=>
+        {filtered.map(m=>
           <button key={key(m)} draggable onDragStart={e=>e.dataTransfer.setData('text/plain',key(m))}
-            onClick={()=>add(m)} title={m.description}><span className="grow">{m.name}<small>v{m.version}</small></span><Plus/></button>)}
-        {!allowed.length&&<p>请先创建一个本地{assistant?'流程':'步骤'}。</p>}
+            onClick={e=>{if(e.detail<=1)add(m)}} title={m.name+' · '+m.description}><span className="grow">{m.name}<small>v{m.version}{proposals.has(key(m))?' · 待保存':''}</small></span><Plus/></button>)}
+        {!allowed.length&&<p>暂时没有本机{assistant?'流程':'步骤'}。可选择上方「{base?'AI 修订':'AI 编排'}」自动生成所需{assistant?'流程和步骤':'步骤'}。</p>}
+        {!!allowed.length&&!filtered.length&&<><p>没有匹配的资源。</p><button onClick={()=>query('')}>清空搜索</button></>}
       </div>
       <Board cards={cards} library={library} selected={selected} select={c=>choose(c.id)} zoom={zoom} change={change}
         start={start} source={source} connect={connect} disconnect={disconnect} drop={add}/>
@@ -251,9 +282,9 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
       {warning|| (source?'从 '+source+' 连线中。点击目标节点左侧圆点，或点击空白处取消。':'拖动卡片调整位置，从右侧圆点连至下游左侧圆点。点击连线可断开。')}
     </div>
     {selection&&<div className="inspector">
-      <header><b>{selected} · {current?.name??'读取中…'}</b><select className="node-version" aria-label="锁定版本" value={selection.version} onChange={e=>{
+      <header><b>{selected} · {current?.name??'读取中…'}</b><select className="node-version" aria-label="锁定版本" value={selection.version} onChange={async e=>{
           const version=e.target.value
-          if(window.confirm('切换此节点的版本并重新匹配输入？保存时会检查下游映射。'))
+          if(await confirmAction('切换至 v'+version+'？','将重新匹配当前节点输入，保存时会检查下游映射。','切换版本'))
             patch({version,bindings:{}})
         }}>{allowed.filter(m=>m.uuid===selection.uuid).map(m=><option key={key(m)} value={m.version}>v{m.version}</option>)}</select><div className="grow"/>
         <label><input type="checkbox" checked={!!selection.confirm_required} onChange={e=>patch({confirm_required:e.target.checked})}/>节点额外确认</label>

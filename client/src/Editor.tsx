@@ -1,8 +1,11 @@
 import {useEffect,useRef,useState,useImperativeHandle,type RefObject} from 'react'
 import {FileSpreadsheet,Play,Save,SquareTerminal,X} from 'lucide-react'
 import {ref,kinds,nextPatch,pretty,parseObject,type Spec,type Kind,type Meta} from './model.ts'
+import {generatedSummary,referencedGenerated,type Generated} from './generated.ts'
+import type {Card} from './graph.ts'
 import {useSession} from './session.tsx'
-import {Composer} from './Composer.tsx'
+import {Composer,GeneratedResources} from './Composer.tsx'
+import {confirmAction} from './confirm.ts'
 import {Run} from './Run.tsx'
 import {Canvas} from './Canvas.tsx'
 import {excelStep} from './excel.ts'
@@ -21,14 +24,21 @@ function initial(base?:Spec & Settings){
     deps:base?.dependencies?.map(d=>d.name+'=='+d.version).join('\n')??'',
     idempotent:base?.idempotent??false,retries:base?.max_retries??0,interval:base?.retry_interval_seconds??3}
 }
-type Draft=ReturnType<typeof initial> & {graph?:unknown;generated?:boolean}
+type Draft=ReturnType<typeof initial> & Generated & {graph?:Card[];generated?:boolean}
 type Stored={document:Draft;updated_at:string}
 function slot({kind,base}:Props){return {kind,base:base?ref(base):undefined}}
 export function Editor(props:Props){
   const {call}=useSession()
   const [stored,setStored]=useState<Stored|null>(),[error,fail]=useState('')
-  useEffect(()=>{call<Stored|null>('draftGet',slot(props)).then(setStored).catch(e=>fail(String(e)))},[])
-  if(stored===undefined)return <main><p>{error||'正在读取草稿…'}</p><button onClick={props.cancel}>返回</button></main>
+  function load(){
+    fail('')
+    call<Stored|null>('draftGet',slot(props)).then(setStored).catch(e=>fail(String(e)))
+  }
+  useEffect(load,[])
+  if(stored===undefined)return <main>
+    {error?<div role="alert" className="error">草稿读取失败 · DRAFT_READ · {error} <button onClick={load}>重试</button></div>:
+      <div className="draft-loading" role="status" aria-label="正在读取草稿"><div/><div/><div/></div>}
+    <button onClick={props.cancel}>返回</button></main>
   return <DocumentEditor key={stored?.updated_at??'new'} {...props} stored={stored} discard={()=>setStored(null)}/>
 }
 function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
@@ -39,30 +49,55 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
   const [error,fail]=useState(''),[busy,setBusy]=useState(false),[note,notify]=useState(stored?'已恢复本机草稿':'')
   const [revision,remount]=useState(0)
   const [test,setTest]=useState<Spec>()
+  const locked=useRef(false),root=useRef<HTMLElement>(null)
+  const [invalid,mark]=useState('')
+  const pending=referencedGenerated(kind,doc.graph,doc)
+  async function once(action:()=>Promise<void>){
+    if(busy||locked.current)return
+    locked.current=true
+    try{await action()}finally{locked.current=false}
+  }
+  function focusField(name:string,message:string){
+    const field=root.current?.querySelector<HTMLElement>('[name="'+name+'"]')
+    const settings=field?.closest('details')
+    if(settings)settings.open=true
+    mark(name)
+    fail(message)
+    requestAnimationFrame(()=>field?.focus())
+  }
+  function required(name:keyof Draft,title:string){
+    return {
+      name,required:true,'aria-invalid':invalid===name,'aria-describedby':invalid===name?'editor-error':undefined,
+      onBlur:()=>{if(note&&!String(doc[name]).trim()){mark(name);fail('请填写'+title+'。')}}
+    }
+  }
   const canvas=useRef<{compile:()=>Promise<object>}>(null)
   const latest=useRef(doc), queue=useRef(Promise.resolve()), timer=useRef<number|undefined>(undefined)
   function persist(){
     window.clearTimeout(timer.current)
     const document=latest.current
-    const task=queue.current.catch(()=>{}).then(()=>call<void>('draftPut',{...slot(props),document}))
+    const saved=document.generatedWorkflows||document.generatedSteps
+      ?{...document,...referencedGenerated(kind,document.graph,document)}:document
+    const task=queue.current.catch(()=>{}).then(()=>call<void>('draftPut',{...slot(props),document:saved}))
     queue.current=task
     task.then(()=>{if(document===latest.current)notify('草稿已保存到本机')},e=>notify('草稿保存失败 · '+String(e)))
     return task
   }
   function change(patch:Partial<Draft>){
+    if(invalid&&Object.hasOwn(patch,invalid)){mark('');fail('')}
     latest.current={...latest.current,...patch}
     update(latest.current);notify('正在编辑')
     window.clearTimeout(timer.current)
     timer.current=window.setTimeout(persist,1200)
   }
   useEffect(()=>()=>window.clearTimeout(timer.current),[])
-  function applyExcelTemplate(){
-    if(note&&!window.confirm('用 Excel 整理模板替换当前步骤草稿？已保存的版本不会改变。'))return
+  async function applyExcelTemplate(){
+    if(!await confirmAction('应用 Excel 整理模板？','当前步骤草稿将被完整替换，已保存的版本保持不变。','替换草稿'))return
     change({...initial({...excelStep,uuid:doc.uuid,version}),generated:false})
     fail('')
   }
   async function clear(){
-    if(!window.confirm('丢弃当前草稿？已保存版本会保留。'))return
+    if(!await confirmAction('丢弃当前草稿？','本机草稿和其中未保存的流程、步骤将被删除，已保存版本会保留。','丢弃草稿'))return
     setBusy(true);window.clearTimeout(timer.current)
     try{
       await queue.current.catch(()=>{})
@@ -72,23 +107,39 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
     }catch(e){fail(String(e));setBusy(false)}
   }
   useImperativeHandle(props.beforeLeave,()=>async()=>{
-    if(busy||test)return false
+    if(busy||test||locked.current)return false
     if(!note||note==='已恢复本机草稿'||note==='草稿已保存到本机')return true
-    if(!window.confirm('离开编辑器前将自动保存本机草稿，确认切换？'))return false
+    if(!await confirmAction('离开当前编辑器？','将先把修改保存到本机草稿，之后可继续编辑。','保存草稿并离开'))return false
     setBusy(true)
     try{await persist();return true}
     catch(e){fail('草稿保存失败，已留在编辑页。'+String(e));setBusy(false);return false}
   })
   async function exit(){
+    if(note==='正在编辑'&&!await confirmAction('离开当前编辑器？','将先保存本机草稿，之后可以继续编辑。','保存草稿并返回'))return
     setBusy(true)
     try{if(note)await persist();cancel()}
     catch(e){fail(String(e));setBusy(false)}
   }
   async function save(debug=false){
+    const checks:[keyof Draft,string][]=[['name','名称'],['description','功能描述'],['scenes','使用场景'],['category','分类']]
+    if(kind==='step')checks.push(['code','Python 脚本'],['input','输入 JSON Schema'],['output','输出 JSON Schema'])
+    for(const [field,title] of checks){
+      if(!String(doc[field]).trim())return focusField(field,'请填写'+title+'。')
+    }
+    if(doc.name.trim()===doc.description.trim())return focusField('description','请说明具体用途和处理结果，避免与名称完全相同。')
+    if(kind==='step'){
+      for(const field of ['input','output'] as const){
+        try{parseObject(doc[field])}
+        catch{return focusField(field,'请填写有效的'+(field==='input'?'输入':'输出')+' JSON 对象，检查括号和引号。')}
+      }
+      if(!Number.isInteger(doc.timeout)||doc.timeout<1||doc.timeout>3600)return focusField('timeout','请填写 1 至 3600 之间的整数秒数。')
+      if(doc.deps.split(/\r?\n/).some(s=>s.trim()&&!/^[A-Za-z0-9][A-Za-z0-9._-]*\s*==\s*\d[A-Za-z0-9._+!-]*$/.test(s.trim())))return focusField('deps','请逐行填写包名和精确版本，例如 openpyxl==3.1.5。')
+    }
+    const additions=generatedSummary(pending,true)
+    if(!debug&&!await confirmAction('保存'+kinds[kind]+'版本？','将写入本机「'+doc.name.trim()+'」v'+version+'，已保存的版本不可原位修改。'+
+      (additions?'同时保存 '+additions+'。请确认已核对编排、代码和权限。':''),'保存版本'))return
     setBusy(true);fail('')
     try{
-      if(!doc.name.trim()||!doc.description.trim()||!doc.scenes.trim())throw Error('请填写名称、功能描述与使用场景。')
-      if(!doc.category.trim())throw Error('请填写分类。')
       if(kind!=='step'&&!canvas.current)throw Error('画布尚未就绪。')
       if(kind==='step'&&!doc.platforms.length)throw Error('至少选择一个支持系统。')
       const content=kind==='step'?{
@@ -100,7 +151,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
           return {name:parts[0].trim(),version:parts[1].trim()}
         }),code:doc.code,input_schema:parseObject(doc.input),output_schema:parseObject(doc.output)
       }:await canvas.current!.compile()
-      const spec={...base,...content,uuid:doc.uuid,kind,version,name:doc.name.trim(),description:doc.description.trim(),
+      const spec={...base,...content,uuid:base?.uuid??doc.uuid,kind,version,name:doc.name.trim(),description:doc.description.trim(),
         category:doc.category.trim(),tags:Array.from(new Set(doc.tags.split(/[,，]/).map(t=>t.trim()).filter(Boolean))),
         changelog:doc.changelog.trim()||(base?'基于 '+base.version+' 修订':'初始版本'),
         scenarios:doc.scenes.split('\n').map(x=>x.trim()).filter(Boolean)}
@@ -110,7 +161,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
         if(note)await persist()
         setTest(spec as Spec);setBusy(false);return
       }
-      const saved=await call<Meta>('save',{spec,generated:doc.generated===true})
+      const saved=await call<Meta>('save',{spec,generated:doc.generated===true,...pending})
       try{await call('draftDelete',slot(props))}catch{window.alert('版本已保存，草稿清理失败。')}
       done(saved)
     }catch(e){fail(String(e));setBusy(false)}
@@ -119,53 +170,69 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void}){
     const list=doc[key]
     change({[key]:list.includes(item)?list.filter(x=>x!==item):[...list,item]})
   }
-  return <section className={'editor studio '+(kind==='step'?'script-editor':'graph-editor')}>
+  async function setConfirmation(enabled:boolean){
+    if(enabled||await confirmAction('关闭此步骤的执行确认？','在流程或助手中执行时，此步骤将不再单独要求确认。请先核对脚本、权限及写入范围。','关闭确认'))change({confirm:enabled})
+  }
+  async function setRetryable(enabled:boolean){
+    if(!enabled||await confirmAction('允许此步骤重试？','请先确认重复运行不会重复写入或提交业务数据。开启后可设置连接被拒绝时的重试次数。','允许重试'))change({idempotent:enabled})
+  }
+  return <section ref={root} aria-busy={busy} className={'editor studio '+(kind==='step'?'script-editor':'graph-editor')}>
     <header><h2>{base?'修订':'新建'}{kinds[kind]}</h2><code>v{version}</code>
       <small className="grow" role="status">{note}</small>
-      {!base&&kind==='step'&&<button disabled={busy} onClick={applyExcelTemplate} title="读取 .xlsx，整理首张表并另存为新文件"><FileSpreadsheet/>Excel 模板</button>}
-      {!base&&!busy&&<Composer kind={kind} onApply={patch=>{change({...patch,generated:true});remount(n=>n+1)}}/>}
-      <button disabled={busy} onClick={()=>save(true)}><Play/>调试</button>
-      {note&&<button disabled={busy} onClick={clear}>丢弃草稿</button>}
-      <button disabled={busy} onClick={exit}><X/>返回</button>
-      <button className="primary" disabled={busy} onClick={()=>save()}><Save/>{busy?'处理中…':'保存版本'}</button>
+      {!base&&kind==='step'&&<button disabled={busy} onClick={()=>once(applyExcelTemplate)} title="读取 .xlsx，整理首张表并另存为新文件"><FileSpreadsheet/>Excel 模板</button>}
+      {!busy&&<Composer kind={kind} base={base} version={version} draft={doc} onApply={patch=>{
+        if(base){
+          patch.changelog=doc.changelog.trim()||'基于 '+base.version+' 的 AI 辅助修订'
+        }
+        change({...patch,generated:true});remount(n=>n+1)
+        fail('');mark('')
+      }}/>}
+      <button disabled={busy} onClick={()=>once(()=>save(true))}><Play/>调试</button>
+      {note&&<button disabled={busy} onClick={()=>once(clear)}>丢弃草稿</button>}
+      <button disabled={busy} onClick={()=>once(exit)}><X/>返回</button>
+      <button className="primary" disabled={busy} onClick={()=>once(save)}><Save/>{busy?'处理中…':'保存版本'}</button>
     </header>
-    {error&&<div className="error" role="alert">{error}</div>}
+    {error&&<div className="error" role="alert" id="editor-error">{error}</div>}
     <div inert={busy}>
       <div className="meta-fields">
-        <label>名称<input autoFocus value={doc.name} placeholder={kinds[kind]+'名称'} onChange={e=>change({name:e.target.value})}/></label>
-        <label>功能描述<input value={doc.description} placeholder="说明用途和处理结果" onChange={e=>change({description:e.target.value})}/></label>
-        <label>使用场景<textarea rows={1} value={doc.scenes} placeholder="每行一个场景" onChange={e=>change({scenes:e.target.value})}/></label>
+        <label>名称 *<input autoFocus {...required('name','名称')} value={doc.name} placeholder={kinds[kind]+'名称'} onChange={e=>change({name:e.target.value})}/></label>
+        <label>功能描述 *<input {...required('description','功能描述')} value={doc.description} placeholder="说明用途和处理结果" onChange={e=>change({description:e.target.value})}/></label>
+        <label>使用场景 *<textarea {...required('scenes','使用场景')} rows={1} value={doc.scenes} placeholder="每行一个场景" onChange={e=>change({scenes:e.target.value})}/></label>
       </div>
       <details className="settings">
         <summary>分类、标签与版本说明{kind==='step'?' · 运行设置与依赖':''}</summary>
         <div className="meta-fields">
-          <label>分类<input value={doc.category} onChange={e=>change({category:e.target.value})}/></label>
+          <label>分类 *<input {...required('category','分类')} value={doc.category} onChange={e=>change({category:e.target.value})}/></label>
           <label>标签<input value={doc.tags} placeholder="逗号分隔" onChange={e=>change({tags:e.target.value})}/></label>
           <label>变更说明<input value={doc.changelog} onChange={e=>change({changelog:e.target.value})}/></label>
         </div>
         {kind==='step'&&<>
           <div className="options">{['windows','macos'].map(os=><label key={os}><input type="checkbox" checked={doc.platforms.includes(os)} onChange={()=>toggle('platforms',os)}/>{os==='windows'?'Windows':'macOS'}</label>)}
-          <label><input type="checkbox" checked={doc.confirm} onChange={e=>change({confirm:e.target.checked})}/>每次执行前确认</label>
-          <label><input type="checkbox" checked={doc.idempotent} onChange={e=>change({idempotent:e.target.checked})}/>可安全重复执行</label></div>
+          <label><input type="checkbox" checked={doc.confirm} onChange={e=>{const enabled=e.target.checked;void once(()=>setConfirmation(enabled))}}/>每次执行前确认</label>
+          <label><input type="checkbox" checked={doc.idempotent} onChange={e=>{const enabled=e.target.checked;void once(()=>setRetryable(enabled))}}/>可安全重复执行</label></div>
           <div className="meta-fields">
-            <label>超时（秒）<input type="number" min={1} max={3600} value={doc.timeout} onChange={e=>change({timeout:Number(e.target.value)})}/></label>
+            <label>超时（秒） *<input {...required('timeout','超时时间')} type="number" min={1} max={3600} value={doc.timeout} onChange={e=>change({timeout:Number(e.target.value)})}/></label>
             <label>连接被拒绝时重试次数<input type="number" disabled={!doc.idempotent} min={0} value={doc.idempotent?doc.retries:0} onChange={e=>change({retries:Number(e.target.value)})}/></label>
             <label>重试间隔（秒）<input type="number" min={0} disabled={!doc.idempotent} value={doc.interval} onChange={e=>change({interval:Number(e.target.value)})}/></label>
           </div>
           <div className="options">能力声明{Object.entries(abilities).map(([id,name])=><label key={id}><input type="checkbox" checked={doc.abilities.includes(id)} onChange={()=>toggle('abilities',id)}/>{name}</label>)}</div>
-          <label>依赖包（每行一个，包名==精确版本）<textarea rows={2} placeholder="openpyxl==3.1.5" value={doc.deps} onChange={e=>change({deps:e.target.value})}/></label>
+          <label>依赖包（每行一个，包名==精确版本）<textarea name="deps" aria-invalid={invalid==='deps'} rows={2} placeholder="openpyxl==3.1.5" value={doc.deps} onChange={e=>change({deps:e.target.value})}/></label>
           <p>首次运行时，客户端从获准的 Wheel 目录或内网源自动安装依赖。后续运行会复用匹配的虚拟环境。</p>
         </>}
       </details>
       {kind==='step'?<>
-        <div className="sheet"><h3><SquareTerminal/>Python 脚本</h3><textarea className="code dark" spellCheck={false} aria-label="代码" value={doc.code} onChange={e=>change({code:e.target.value})}/></div>
+        <div className="sheet"><h3><SquareTerminal/>Python 脚本 *</h3><textarea {...required('code','Python 脚本')} className="code dark" spellCheck={false} aria-label="代码" value={doc.code} onChange={e=>change({code:e.target.value})}/></div>
         <p className="file-hint">文件路径使用 string 类型。选择已有文件或返回生成的文件用 <code>"format": "file"</code>，选择另存位置用 <code>"format": "save-file"</code>。</p>
         <div className="columns">
-          <label className="sheet">输入 JSON Schema<textarea className="code" spellCheck={false} value={doc.input} onChange={e=>change({input:e.target.value})}/></label>
-          <label className="sheet">输出 JSON Schema<textarea className="code" spellCheck={false} value={doc.output} onChange={e=>change({output:e.target.value})}/></label>
+          <label className="sheet">输入 JSON Schema *<textarea {...required('input','输入结构')} className="code" spellCheck={false} value={doc.input} onChange={e=>change({input:e.target.value})}/></label>
+          <label className="sheet">输出 JSON Schema *<textarea {...required('output','输出结构')} className="code" spellCheck={false} value={doc.output} onChange={e=>change({output:e.target.value})}/></label>
         </div>
-      </>:<Canvas key={revision} ref={canvas} kind={kind} library={library} base={base} initialDraft={doc.graph} onDraft={(graph:unknown)=>change({graph})}/>}
+      </>:<>
+        <GeneratedResources target={kind} generated={pending} library={library}/>
+        <Canvas key={revision} ref={canvas} kind={kind} library={library} {...pending} base={base} initialDraft={doc.graph}
+          onDraft={graph=>change({graph,...referencedGenerated(kind,graph,doc)})}/>
+      </>}
     </div>
-    {test&&<Run draft spec={test} local close={()=>setTest(undefined)}/>}
+    {test&&<Run draft spec={test} local {...pending} close={()=>setTest(undefined)}/>}
   </section>
 }

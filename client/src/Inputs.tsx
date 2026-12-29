@@ -1,4 +1,4 @@
-import {useEffect,useId,useState} from 'react'
+import {useEffect,useId,useState,useRef} from 'react'
 import {Braces,FolderOpen,List,Plus,Save,X} from 'lucide-react'
 import {parseObject,pretty} from './model.ts'
 import {useSession} from './session.tsx'
@@ -107,7 +107,7 @@ function Field({name,rule:p,required,value,onChange}:FieldProps&{name:string;req
       min={p.minimum} max={p.maximum} step={p.type==='integer'?1:'any'}
       onChange={e=>onChange(numeric?(e.target.value===''?undefined:Number(e.target.value)):e.target.value)}/></label>
   }
-  return <div className="input-field">
+  return <div className="input-field" data-field={name}>
     <div className="input-heading">
       <label htmlFor={id}>{label} {required&&<span>必填</span>}</label>
       <small>{fieldLabel(p)}</small>
@@ -118,9 +118,13 @@ function Field({name,rule:p,required,value,onChange}:FieldProps&{name:string;req
   </div>
 }
 
-export function Inputs({schema,value,onChange,disabled=false,title='运行参数'}:{
-  schema:InputRule;value:string;onChange:(v:string)=>void;disabled?:boolean;title?:string
+export function Inputs({schema,value,onChange,onEdit,disabled=false,title='运行参数'}:{
+  schema:InputRule;value:string;onChange:(v:string)=>void;onEdit?:()=>void;disabled?:boolean;title?:string
 }){
+  const {call}=useSession()
+  const current=useRef(value)
+  current.current=value
+  const [fileError,report]=useState('')
   const [raw,setRaw]=useState(false)
   const allowRaw=!hasSecrets(schema)
   const editing=raw&&allowRaw
@@ -128,17 +132,37 @@ export function Inputs({schema,value,onChange,disabled=false,title='运行参数
   try{obj=parseObject(value)}catch{ /* Keep invalid edits available in the JSON editor. */ }
   useEffect(()=>{
     if(editing||!obj)return
-    const filled=defaults(schema,obj)
+    let cancelled=false
+    const filled=defaults(schema,obj) as Values
     if(!equal(obj,filled))onChange(pretty(filled))
+    const files=Object.entries(schema.properties??{}).filter(([name,rule])=>
+      schema.required?.includes(name)&&fileOptions(rule)?.save&&!Object.hasOwn(filled,name))
+    if(!files.length)return
+    // One merged update keeps multiple output fields and edits made while
+    // waiting for the native paths. Never replace user-supplied values.
+    Promise.all(files.map(async([name,rule])=>[name,await call<string>('outputFile',fileOptions(rule))] as const))
+      .then(pairs=>{
+        if(cancelled)return
+        const values=defaults(schema,parseObject(current.current)) as Values
+        for(const [k,path] of pairs)if(!Object.hasOwn(values,k))Object.defineProperty(values,k,{value:path,enumerable:true})
+        onChange(pretty(values))
+      }).catch(()=>{if(!cancelled)report('默认输出位置不可用，请选择其他保存位置。')})
+    return ()=>{cancelled=true}
   },[schema,editing])
+  // Suggested paths and defaults come from the form, never mark those as user edits.
+  function edit(text:string){
+    onEdit?.()
+    onChange(text)
+  }
   return <fieldset className="schema-inputs" disabled={disabled}>
     <div className="run-toolbar"><h3 className="grow">{title}</h3>
       {allowRaw&&<button type="button" disabled={editing&&!obj} onClick={()=>setRaw(!editing)}>
         {editing?<><List/>返回表单</>:<><Braces/>改用 JSON</>}
       </button>}
     </div>
-    {editing?<textarea aria-label={title+" JSON"} className="code" spellCheck={false} value={value} onChange={e=>onChange(e.target.value)}/>
-      :obj&&<Properties rule={schema} value={obj} onChange={v=>onChange(pretty(v))}/>}
+    {editing?<textarea aria-label={title+" JSON"} className="code" spellCheck={false} value={value} onChange={e=>edit(e.target.value)}/>
+      :obj&&<Properties rule={schema} value={obj} onChange={v=>edit(pretty(v))}/>}
+    {fileError&&<div role="alert" className="notice">{fileError}</div>}
     {!obj&&<div className="error" role="alert">请输入有效的 JSON 对象。</div>}
   </fieldset>
 }

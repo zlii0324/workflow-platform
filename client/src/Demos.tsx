@@ -2,6 +2,7 @@ import {useEffect,useRef,useState} from 'react'
 import {ArrowRight,FileSpreadsheet,GitFork,Lightbulb,PackagePlus,Type,X} from 'lucide-react'
 import type {Meta,Ref} from './model.ts'
 import {useSession} from './session.tsx'
+import {confirmAction} from './confirm.ts'
 import './demos.css'
 
 // Point to a fixed version, including when a local revision or a namesake exists.
@@ -32,6 +33,7 @@ export function DemoPicker({close,loaded}:{close:()=>void;loaded:(list:Meta[],fo
   useEffect(()=>{dialog.current?.showModal()},[])
   async function load(demo:typeof demos[number]){
     if(pending)return
+    if(!await confirmAction('载入「'+demo.title+'」？','将在当前本地库写入示例资源，复用相同版本。不会自动执行或上传。','确认载入'))return
     setPending(demo.id);fail('')
     try{
       const list=await call<Meta[]>('seed',{demo:demo.id})

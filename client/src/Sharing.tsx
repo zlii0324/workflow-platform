@@ -33,12 +33,21 @@ function toggled(list:string[],value:string){
   return list.includes(value)?list.filter(x=>x!==value):[...list,value]
 }
 
+// A newly drawn confirmation must not accept the initiating double-click.
+function useReviewDelay(value:unknown){
+  const [ready,enable]=useState<unknown>()
+  useEffect(()=>{
+    const timer=window.setTimeout(()=>enable(value),300)
+    return ()=>window.clearTimeout(timer)
+  },[value])
+  return !!value&&value===ready
+}
 function Dialog({title,busy,close,children}:{title:string;busy:boolean;close:()=>void;children:ReactNode}){
   const dialog=useRef<HTMLDialogElement>(null)
   useEffect(()=>{dialog.current?.showModal()},[])
   return <dialog className="sharing-dialog" aria-label={title} ref={dialog}
     onCancel={e=>{e.preventDefault();if(!busy)close()}}>
-    <header><h2 className="grow">{title}</h2><button disabled={busy} onClick={close} aria-label="关闭"><X/></button></header>
+    <header aria-busy={busy}><h2 className="grow">{title}</h2><button disabled={busy} onClick={close} aria-label="关闭"><X/></button></header>
     {children}
   </dialog>
 }
@@ -94,7 +103,7 @@ function UploadDialog({spec,close,onShared}:UploadProps & {close:()=>void}){
     {done?<div className="transfer-success" role="status">
       <CheckCircle2/>已上传 {done.uploaded} 个版本，复用 {done.reused} 个版本。新版本通过管理员审核后，可在共享库中授权。
     </div>:<>
-      {busy==='checking'&&<p role="status">正在检查所选版本及其引用…</p>}
+      {busy==='checking'&&<div className="skeleton" role="status">正在检查所选版本及其引用…</div>}
       {items.length>0&&<>
         <p>本次涉及 {items.length} 个版本，需上传 {required.length} 个。请逐项勾选缺少的依赖，已有版本直接复用。</p>
         <div className="transfer-items">
@@ -105,7 +114,7 @@ function UploadDialog({spec,close,onShared}:UploadProps & {close:()=>void}){
               <span className="grow">{x.root?'所选':''}{kinds[x.kind]} · {x.name}</span>
               <code>v{x.version}</code><span className={'transfer-badge '+x.status}>{badges[x.status]}</span>
             </label>
-            <p className="uuid">{x.uuid}</p><Preview item={x}/>
+            <Preview item={x}/>
           </div>)}
         </div>
         {blocked?<div className="error" role="alert">存在冲突或无权分发的版本，本次无法上传。请先创建新版本或联系所有者。</div>:
@@ -146,6 +155,7 @@ function AccessDialog({item,close}:{item:RemoteItem;close:()=>void}){
   }
   const [chosen,choose]=useState<string[]>([]),[paths,select]=useState<string[]>([])
   const [change,confirm]=useState<Change>()
+  const reviewed=useReviewDelay(change)
   const [tab,selectTab]=useState(item.owned?'people':'paths')
   const ready=available(item)
   function begin(){setBusy(true);fail('');inform('')}
@@ -182,7 +192,7 @@ function AccessDialog({item,close}:{item:RemoteItem;close:()=>void}){
     confirm({kind:'delegate',revoke,ids:selected.map(p=>p.path),labels:selected.map(p=>p.name+' · v'+p.version+' · '+p.path)})
   }
   async function apply(){
-    if(!change?.ids.length||busy)return
+    if(!reviewed||!change?.ids.length||busy)return
     begin()
     const {kind,revoke,ids}=change
     try{
@@ -202,7 +212,7 @@ function AccessDialog({item,close}:{item:RemoteItem;close:()=>void}){
   return <Dialog title={change?(change.revoke?'确认撤销授权':'确认授权'):'管理共享'} busy={busy} close={close}>
     <h3>{item.name} <code>v{item.version}</code></h3>
     {change?<>
-      <p>{change.kind==='share'?peopleNote:pathNote}</p>
+      <div className="notice">{change.revoke?'将撤销':'将新增'} {change.ids.length} 项授权。{change.kind==='share'?peopleNote:pathNote}</div>
       <div className="transfer-items">{change.labels.map((label,i)=>
         <div className="transfer-item" key={change.ids[i]}>{label}</div>)}</div>
     </>:access&&<>
@@ -279,7 +289,7 @@ function AccessDialog({item,close}:{item:RemoteItem;close:()=>void}){
     {error&&<div className="error" role="alert">{error}</div>}
     <footer>
       {change?<><button disabled={busy} onClick={()=>{confirm(undefined);fail('')}}>返回</button>
-        <button className={change.revoke?'transfer-danger':'primary'} disabled={busy} onClick={apply}>{change.revoke?'确认撤销':'确认授权'}</button>
+        <button className={change.revoke?'transfer-danger':'primary'} disabled={busy||!reviewed} onClick={apply}>{change.revoke?'确认撤销':'确认授权'}</button>
       </>:<>
         {error&&!access&&<button onClick={load}>重试</button>}
         <button disabled={busy} onClick={close}>关闭</button>
@@ -300,7 +310,9 @@ function Params({title,schema}:{title:string;schema?:Schema}){
 function DownloadDialog({item,close,done}:{item:RemoteItem;close:()=>void;done:()=>void}){
   const {call}=useSession()
   const [busy,setBusy]=useState(false),[error,fail]=useState('')
+  const reviewed=useReviewDelay(item)
   async function download(){
+    if(!reviewed||busy)return
     setBusy(true);fail('')
     try{
       await call('download',{id:item.id})
@@ -315,7 +327,7 @@ function DownloadDialog({item,close,done}:{item:RemoteItem;close:()=>void;done:(
     <div className="notice">脚本运行时可以访问本机数据。首次运行前请核对发布者、代码和所有依赖。</div>
     {error&&<div className="error" role="alert">{error}</div>}
     <footer><button disabled={busy} onClick={close}>取消</button>
-      <button className="primary" disabled={busy} onClick={download}><CloudDownload/>{busy?'正在校验并导入…':'确认下载'}</button>
+      <button className="primary" disabled={busy||!reviewed} onClick={download}><CloudDownload/>{busy?'正在校验并导入…':'确认下载'}</button>
     </footer>
   </Dialog>
 }
@@ -365,7 +377,7 @@ function SharedCard({item,focused,search,manage,download}:CardProps){
       {item.scenarios?.map((scene,i)=><p key={i}>{scene}</p>)}
       <Params title="输入参数" schema={item.input_schema}/>
       <Params title="输出参数" schema={item.output_schema}/>
-      <p className="uuid">UUID　{item.uuid}</p>
+
     </div>}
   </article>
 }
@@ -373,6 +385,7 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
   const {call,user}=useSession()
   const [list,setList]=useState<RemoteItem[]>([]),[busy,setBusy]=useState(true),[error,fail]=useState('')
   const [query,search]=useState(''),[kind,filter]=useState(''),[scope,setScope]=useState(''),[group,groupBy]=useState('')
+  const [page,goPage]=useState(1)
   const [access,manage]=useState<RemoteItem>(),[download,select]=useState<RemoteItem>()
   async function refresh(){
     setBusy(true);fail('')
@@ -384,6 +397,7 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
     finally{setBusy(false)}
   }
   useEffect(()=>{void refresh()},[])
+  useEffect(()=>goPage(1),[query,kind,scope,group])
   const terms=query.toLowerCase().trim().split(/\s+/)
   const visible=list.filter(item=>{
     if(kind&&kind!==item.kind||group&&group!==category(item))return false
@@ -392,6 +406,7 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
     return terms.every(term=>haystack.includes(term))
   })
   if(focusId)visible.sort((a,b)=>Number(b.id===focusId)-Number(a.id===focusId))
+  const pages=Math.max(1,Math.ceil(visible.length/20)),activePage=Math.min(page,pages)
   const groups=Array.from(new Set(list.map(category))).sort()
   return <main className="sharing-library"><section>
     <header>
@@ -416,12 +431,16 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
         <option value="">全部分类</option>{groups.map(name=><option key={name}>{name}</option>)}
       </select>
     </div>
-    {error?<div className="error" role="alert">{error}</div>:busy?<p role="status">正在读取共享库…</p>:
-      !visible.length?<div className="sheet"><p>{list.length?'没有匹配的版本，请调整筛选条件。':'暂无可见版本。可从本地资源详情选择上传，或请资源所有者向你共享。'}</p></div>:
+    {error?<div className="error" role="alert">{user.offline?'当前离线，请恢复网络后重试。':error.includes('403')?'没有访问权限，请联系资源所有者。':'LIBRARY · '+error}<button onClick={refresh}>重试</button></div>:busy?<div role="status" className="skeleton">正在读取共享库…</div>:
+      !visible.length?<div className="sheet"><p>{list.length?'没有匹配的版本，请调整筛选条件。':'暂无可见版本。可从本地资源详情选择上传，或请资源所有者向你共享。'}</p>{!!list.length&&<button onClick={()=>{filter('');setScope('');search('');groupBy('')}}>清空筛选</button>}</div>:
       <div className="transfer-grid">
-        {visible.map(item=><SharedCard key={item.id} item={item} focused={item.id===focusId}
+        {visible.slice((activePage-1)*20,activePage*20).map(item=><SharedCard key={item.id} item={item} focused={item.id===focusId}
           search={search} manage={manage} download={select}/>)}
       </div>}
+    {!busy&&!error&&pages>1&&<footer>第 {activePage} / {pages} 页
+      <button disabled={activePage===1} onClick={()=>goPage(activePage-1)}>上一页</button>
+      <button disabled={activePage===pages} onClick={()=>goPage(activePage+1)}>下一页</button>
+    </footer>}
     {access&&<AccessDialog item={access} close={()=>manage(undefined)}/>}
     {download&&<DownloadDialog item={download} close={()=>select(undefined)} done={()=>{select(undefined);onDownloaded(ref(download))}}/>}
   </section></main>
