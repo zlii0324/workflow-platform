@@ -30,7 +30,10 @@ from referencing import Registry
 from client.engine.debug import Control, open_journal, preview, trim_logs
 from client.engine.dependencies import DependencyError, prepare, venv_python
 from client.engine.processes import resident_tree, terminate
-from shared.protocol import check_files, group_dependencies, loop_units, script_alias, validate_loop
+from shared.protocol import (
+    check_files, group_dependencies, loop_scope, loop_units, script_alias,
+    validate_conditions, validate_loop, validate_round_ends,
+)
 
 _WORKER = Path(__file__).resolve().with_name("worker.py")
 _DESKTOP = threading.Lock()
@@ -91,6 +94,39 @@ def _pointer(data, path):
     except (KeyError, ValueError, TypeError, IndexError):
         raise RunnerError("INPUT_VALIDATION_ERROR", "未找到映射来源") from None
     return data
+
+
+_MISSING = object()
+
+
+def _read_field(output, path):
+    """A missing optional output is empty, but it cannot pass an inequality test."""
+    try:
+        return _pointer(output, path)
+    except RunnerError as exc:
+        if exc.code != "INPUT_VALIDATION_ERROR":
+            raise
+        return _MISSING
+
+
+def _has_data(value):
+    if isinstance(value, dict):
+        return any(_has_data(item) for item in value.values())
+    if isinstance(value, list):
+        return bool(value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value is not None and value is not _MISSING  # 0 and False are data.
+
+
+def _matches(rule, output):
+    op = rule["op"]
+    if op == "always":
+        return True
+    value = _read_field(output, rule.get("path", ""))
+    if op in ("empty", "not_empty"):
+        return _has_data(value) == (op == "not_empty")
+    return value is not _MISSING and (value == rule["value"]) == (op == "eq")
 
 
 def _map(bindings, inputs, completed, target):
@@ -155,21 +191,23 @@ class _WorkflowRounds:
         self.due = {}
         self.directories = {}
         self.scopes = {}
+        self.skipped = {}
+        self.end_sources = set()
+        self.ending = set()
+        self.regions = {}
         # Debug-from can omit some members, including the original leader.
         self.members = loop_units(nodes.values())
         for key, members in self.members.items():
-            count = nodes[key].get("loop", {}).get("count", 1)
-            if count == 1:
+            if "loop" not in nodes[key]:
                 continue
-            scope = set(members)
-            while downstream := {
-                k for k in nodes if k not in scope and dependencies[k] & scope
-            }:
-                scope.update(downstream)
+            count = nodes[key]["loop"]["count"]
+            scope = loop_scope(members, dependencies, nodes)
             # A draft or single-step run samples a continuous loop once.
             self.labels.update(dict.fromkeys(scope, 1))
-            if count or continuous:
-                self.scopes[key] = scope
+            if count != 1:
+                self.regions[key] = scope
+                if count or continuous:
+                    self.scopes[key] = scope
 
         # Independent loops keep their own clocks. Loops at the same nesting
         # level with a shared consumer must advance together at the join.
@@ -187,9 +225,44 @@ class _WorkflowRounds:
                     scope.update(*(self.scopes[k] for k in linked))
                 self.joins.append((group, scope))
 
-    def begin(self, key):
+    def finish(self, key, output):
+        rule = self.nodes[key].get("end_round")
+        if not rule or not _matches(rule, output):
+            return
+        self.end_sources.add(key)
+        # End only the innermost owning loop(s). A join may belong to two
+        # parallel clocks, whereas an unrelated loop must remain independent.
+        owners = {root for root, scope in self.regions.items() if key in scope}
+        self.ending.update(root for root in owners if not (owners - {root}) & self.regions[root])
+
+    def ending_early(self, key):
+        return any(key in self.regions[root] for root in self.ending)
+
+    def skip_reason(self, node, parents, completed):
+        if self.ending_early(node["id"]) or self.end_sources & parents:
+            return "round_ended"
+        # Only real edges carry data. Group barriers control timing, not routing.
+        for parent in sorted(parents):
+            if parent in self.skipped:
+                return self.skipped[parent]
+            output = completed[parent]
+            rule = node.get("conditions", {}).get(parent)
+            if rule is not None:
+                if not _matches(rule, output):
+                    return "condition_unmet"
+            elif parent in self.labels:
+                # Count, timestamp and other unrelated metadata must not wake a
+                # consumer bound only to an empty list of messages.
+                paths = [b.get("path", "") for b in node.get("bindings", {}).values()
+                         if b["source"] == "node" and b["node"] == parent]
+                if not any(_has_data(_read_field(output, path)) for path in paths or [""]):
+                    return "no_output"
+
+    def begin(self, key, reason):
         self.due.pop(key, None)
-        if any(key in scope for scope in self.scopes.values()):
+        if reason:
+            self.skipped[key] = reason
+        elif any(key in scope for scope in self.scopes.values()):
             # Final outputs survive assistant schema validation. The enclosing
             # run directory owns final rounds and cleanup on failure or stop.
             self.directories[key] = tempfile.mkdtemp(dir=self.workspace, prefix="round-")
@@ -204,6 +277,12 @@ class _WorkflowRounds:
                 continue
             repeat = set()
             for key in roots:
+                if key not in self.ending and self.ending_early(key):
+                    continue
+                # An inactive inner branch did not start a loop. Only its
+                # parent can provide new input and make it eligible again.
+                if all(member in self.skipped for member in self.members[key]):
+                    continue
                 count = self.nodes[key]["loop"]["count"]
                 if count == 0 or self.labels[key] < count:
                     repeat.add(key)
@@ -221,15 +300,33 @@ class _WorkflowRounds:
                 self.labels.update(dict.fromkeys(self.scopes[key], 1))
             now = time.monotonic()
             for key in self.nodes:
+                if key in repeat:
+                    # Do not label the whole round empty when only one parallel
+                    # consumer had nothing to process.
+                    active = self.scopes[key] - self.skipped.keys()
+                    empty = (not any(_has_data(completed[n]) for n in active)
+                             or (len(active) == 1 and any(
+                                 self.skipped.get(n) == "no_output" for n in self.scopes[key]
+                             )))
+                    flags = {}
+                    if empty:
+                        flags["no_output"] = True
+                    if key in self.ending:
+                        flags["round_ended"] = True
+                    waiting.append((key, flags))
+                    deadline = now + self.nodes[key]["loop"]["interval_seconds"]
+                    self.due.update(dict.fromkeys(self.members[key], deadline))
+            self.ending.difference_update(affected)
+            self.end_sources.difference_update(affected)
+            for key in self.nodes:
                 if key not in affected:
                     continue
                 del completed[key]
-                shutil.rmtree(self.directories.pop(key))
+                self.skipped.pop(key, None)
+                directory = self.directories.pop(key, None)
+                if directory:
+                    shutil.rmtree(directory)
                 todo[key] = self.nodes[key]
-                if key in repeat:
-                    deadline = now + self.nodes[key]["loop"]["interval_seconds"]
-                    self.due.update(dict.fromkeys(self.members[key], deadline))
-                    waiting.append(key)
         return waiting
 
 
@@ -470,8 +567,10 @@ class Runner:
         child_kind = {"workflow": "step", "assistant": "workflow"}.get(kind)
         if not child_kind:
             raise RunnerError("STEP_FORMAT_ERROR", "未知资源类型")
-        _predecessors(spec)
+        _, dependencies = _predecessors(spec)
+        outputs = {}
         for node in spec["nodes"]:
+            validate_conditions(kind, node, outputs)
             key = node["uuid"], node["version"]
             if key not in self._specs:
                 child = copy.deepcopy(self.resolve(*key))
@@ -483,6 +582,8 @@ class Runner:
                 self._freeze(child)
             elif self._specs[key]["kind"] != child_kind:
                 raise RunnerError("STEP_FORMAT_ERROR", "资源层级不匹配")
+            outputs[node["id"]] = self._specs[key]["output_schema"]
+        validate_round_ends(kind, spec["nodes"], outputs, dependencies)
 
     def run(self, root: dict, inputs: dict) -> dict:
         if not self._busy.acquire(blocking=False):
@@ -503,6 +604,7 @@ class Runner:
             self._assistant = spec["uuid"] if spec["kind"] == "assistant" else None
             workflows = spec["nodes"] if self._assistant else ()
             self._has_loops = any("loop" in n for n in workflows)
+            self._no_output = False
             for name in ("logs", "temp"):
                 directory = self.workspace / name
                 if directory.is_symlink():
@@ -578,6 +680,7 @@ class Runner:
                     "success",
                     spec,
                     [],
+                    **({"no_output": True} if self._no_output else {}),
                     duration_ms=round((time.monotonic() - started) * 1000),
                 )
                 return result
@@ -627,7 +730,7 @@ class Runner:
             try:
                 request_confirmation()
                 self._record("running", spec, path, inputs=inputs)
-                result = _validate(spec, "output", self._graph(spec, inputs, path, directory))
+                result = self._graph(spec, inputs, path, directory)
             except RunnerError as error:
                 if path:
                     self._failure(spec, path, error, duration_ms=round((time.monotonic() - start) * 1000))
@@ -709,6 +812,11 @@ class Runner:
                 for b in group.values()
                 if b["source"] == "node"
             } - active
+            needed.update(
+                parent for k in active if k != start
+                for parent, rule in todo[k].get("conditions", {}).items()
+                if rule["op"] != "always" and parent not in active
+            )
             for key in list(todo):
                 node = todo[key]
                 child = self._specs[node["uuid"], node["version"]]
@@ -740,7 +848,7 @@ class Runner:
                     now = time.monotonic()
                     ready = [
                         key for key in todo
-                        if (not rounds or rounds.due.get(key, 0) <= now)
+                        if (not rounds or rounds.due.get(key, 0) <= now or rounds.ending_early(key))
                         and dependencies[key] <= completed.keys()
                     ]
                     for key in ready:
@@ -750,11 +858,18 @@ class Runner:
                         node = todo.pop(key)
                         child = self._specs[node["uuid"], node["version"]]
                         if rounds:
-                            iteration, work = rounds.begin(key)
+                            reason = None if key == start else rounds.skip_reason(node, edges[key], completed)
+                            iteration, work = rounds.begin(key, reason)
                             if iteration:
                                 # This path cannot be scheduled again until its
                                 # workflow and all descendants have returned.
                                 self._iterations[key] = iteration
+                            if reason:
+                                # A skipped node satisfies the round barrier but
+                                # never supplies a value to a child or a join.
+                                completed[key] = None
+                                self._record("skipped", child, [key], **{reason: True})
+                                continue
                         try:
                             bound = (
                                 self.debug.get("inputs", {})
@@ -784,22 +899,43 @@ class Runner:
                     if running:
                         finished, _ = wait(running, timeout=0.2, return_when=FIRST_COMPLETED)
                         for future in finished:
-                            completed[running.pop(future)] = future.result()
+                            key = running.pop(future)
+                            completed[key] = future.result()
+                            rounds.finish(key, completed[key])
+                    elif not ready and rounds and rounds.due:
+                        self._cancel.wait(max(0, min(rounds.due.values()) - time.monotonic()))
+                        continue
+                    # A round can also finish entirely with skipped consumers.
+                    if rounds:
                         self._gate()
-                        for key in rounds.advance(todo, completed):
+                        for key, flags in rounds.advance(todo, completed):
                             self._gate()
                             node = todo[key]
                             child = self._specs[node["uuid"], node["version"]]
-                            self._record("loop_wait", child, [key])
-                    elif not ready and rounds and rounds.due:
-                        self._cancel.wait(max(0, min(rounds.due.values()) - time.monotonic()))
+                            self._record("loop_wait", child, [key], **flags)
             except BaseException:
                 # Release paused siblings before the executor waits for their exit.
                 if pool:
                     self.cancel()
                 raise
         self._gate()
-        return _map(spec.get("outputs", {}), inputs, completed, spec["output_schema"])
+        bindings = spec.get("outputs", {})
+        schema = spec["output_schema"]
+        if rounds:
+            # Omit only inactive branches. The remaining output contract stays
+            # strict, including required fields produced by an active branch.
+            inactive = rounds.skipped.keys() | rounds.end_sources
+            omitted = {name for name, binding in bindings.items()
+                       if binding["source"] == "node" and binding["node"] in inactive}
+            if omitted:
+                bindings = {k: v for k, v in bindings.items() if k not in omitted}
+                schema = dict(schema, required=[k for k in schema.get("required", []) if k not in omitted])
+        result = _map(bindings, inputs, completed, schema)
+        if rounds and not _has_data(result) and (inactive or any(
+            not _has_data(completed[k]) for k in rounds.labels
+        )):
+            self._no_output = True
+        return _validate(dict(spec, output_schema=schema), "output", result)
 
     def _worker(self, spec, inputs, path, workflow, attempt, directory=None):
         # An operator can leave a confirmation dialog open for a long time.

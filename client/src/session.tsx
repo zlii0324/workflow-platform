@@ -18,17 +18,18 @@ declare global {
     request<T>(req:object):Promise<Reply<T>>
   }}
 }
+export type ProgressStatus={status:string;no_output?:boolean;condition_unmet?:boolean;round_ended?:boolean}
 export type ResidentJob={
   uuid:string;version:string;name:string
   step?:{name:string;uuid:string;version:string}
   loops?:{name:string;interval_seconds:number;group?:string;count?:number}[]
   status:'starting'|'running'|'waiting'|'stopping'|'stopped'|'completed'|'failed'
   startedAt:number;updatedAt:number;endedAt?:number;error?:string
-  events:{at:number;status:string;name:string;error?:string;iteration?:number;group?:string;downstream?:boolean}[]
+  events:(ProgressStatus & {at:number;name:string;error?:string;iteration?:number;group?:string;downstream?:boolean})[]
 }
 export type McpReview={id:string;action:'save'|'run'|'output';title:string;detail:string;content:string}
 export type ModelProgress={phase:'plan'|'implement'|'validate'|'assemble';calls:number;completed:number;total:number}
-export type RunEvent={name:string;iteration?:number;node_path:string[];status:string;duration_ms?:number;script_line?:number;error_code?:string;attempt?:number;inputs?:unknown;outputs?:unknown;execution_id?:string;at?:string}
+export type RunEvent=ProgressStatus & {name:string;iteration?:number;node_path:string[];duration_ms?:number;script_line?:number;error_code?:string;attempt?:number;inputs?:unknown;outputs?:unknown;execution_id?:string;at?:string}
 type Action='browse'|'outputFile'|'llmSettingsOpenCode'|'chooseFile'|'config'|'llmTest'|'history'|'admin'|'llmPreview'|'llmGenerate'|'llmValidate'|'control'|'list'|'get'|'save'|'run'|'inspect'|'draftPut'|'draftGet'|'draftDelete'
   |'llmSettings'|'llmSettingsSave'|'llmSettingsReset'|'llmSettingsTest'|'llmCancel'
   |'residentList'|'residentStart'|'residentStop'

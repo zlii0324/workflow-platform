@@ -60,6 +60,28 @@ class WorkflowLoopTests(unittest.TestCase):
         finally:
             timeout.cancel()
 
+    def test_empty_workflow_restarts_at_its_first_step_after_interval(self):
+        self.node["loop"]["count"] = 2
+        self.request.pop("loop")
+        self.append("analyze", "normalize")
+        self.bot["outputs"]["result"]["node"] = "analyze"
+        self.first["code"] = '''def execute(inputs, context):
+    return {"result": str(context["iteration"]) + ":" + inputs["text"].strip()}
+'''
+        self.second["code"] = '''def execute(inputs, context):
+    if context["iteration"] == 1:
+        return {"result": "  "}
+    return {"result": inputs["text"]}
+'''
+        self.save()
+        self.assertEqual(self.run_bot(), {"result": "2:2:" + INPUTS["text"].strip()})
+        self.assertEqual([(e["node_path"], e["iteration"]) for e in self.events
+                          if e["status"] == "step_success"], [
+            (["normalize", "trim"], 1), (["normalize", "upper"], 1),
+            (["normalize", "trim"], 2), (["normalize", "upper"], 2),
+            (["analyze", "trim"], 2), (["analyze", "upper"], 2),
+        ])
+
     def test_each_output_reaches_successor_and_last_result_is_returned(self):
         self.node["loop"]["count"] = 2
         self.node["confirm_required"] = True

@@ -108,7 +108,9 @@ for(const kind of ['workflow','assistant']){
       {id:'old_a',...ref(first),x:150,y:90,confirm_required:true,depends_on:[],
         bindings:{private_input:{source:'input',path:'/internal_alias'}}},
       {id:'old_b',...ref(second),x:500,y:90,confirm_required:false,depends_on:['old_a'],
-        ...(kind==='assistant'?{loop:{count:0,interval_seconds:10}}:{}),
+        ...(kind==='assistant'?{loop:{count:0,interval_seconds:10},
+          end_round:{op:'eq',path:'/private_output',value:'私有终止值'},
+          conditions:{old_a:{op:'eq',path:'/private_output',value:'私有分支值'}}}:{}),
         bindings:{private_input:{source:'node',node:'old_a',path:'/private_output'},
           private_fixed:{source:'constant',value:'禁止外发常量'}}}
     ]}
@@ -126,10 +128,17 @@ for(const kind of ['workflow','assistant']){
     state.answer={...metadata,nodes}
     const {value}=await send(p)
     assert.deepEqual(value.nodes,original.nodes)
-    assert.doesNotMatch(JSON.stringify(calls),/old_a|private_input|private_fixed|internal_alias|禁止外发常量|隐私默认值/)
+    assert.doesNotMatch(JSON.stringify(calls),/old_a|private_input|private_fixed|internal_alias|禁止外发常量|隐私默认值|私有分支值|私有终止值/)
     const full={...value,...compileGraph(kind,value.nodes,[first,second])}
     await validate(p,full)
     assert.deepEqual(checked[0].nodes,original.nodes)
+    if(kind==='assistant'){
+      const changed=structuredClone(full)
+      changed.nodes[1].conditions.old_a.value='替换'
+      await assert.rejects(validate(p,changed),/分支条件/)
+      delete changed.nodes[1].conditions
+      await assert.rejects(validate(p,changed),/分支条件/)
+    }
     for(const change of [
       n=>{n.bindings.private_fixed.value='篡改'},
       n=>{n.id='冒用节点'},

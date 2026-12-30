@@ -17,9 +17,9 @@ const step=obj({...meta,input_schema:io,output_schema:io,code:string('完整 Pyt
   capabilities:list({type:'string',enum:abilities}),platforms:{...list({type:'string',enum:['windows','macos']}),minItems:1},
   timeout_seconds:{type:'integer',minimum:1,maximum:3600}},
   [...common,'input_schema','output_schema','code','dependencies','capabilities','platforms','timeout_seconds'])
-const loop={description:'按需求重复此流程及其下游。执行一次时省略，空对象将启用持续循环。',...obj({
+const loop={description:'重复此流程，自动跳过依赖本轮空结果的下游。执行一次时省略，空对象将启用持续循环。',...obj({
   group:{...string('多个流程一起循环时共用的标识，例如 g1。同组至少两个流程，次数和间隔必须一致。独立循环省略。'),maxLength:32,pattern:'^[a-zA-Z][a-zA-Z0-9_-]{0,31}$'},
-  count:{type:'integer',minimum:0,maximum:10000,default:0,description:'总轮数，0 表示持续循环。'},
+  count:{type:'integer',minimum:0,maximum:10000,default:0,description:'总轮数，空轮也计数。0 表示持续循环。'},
   interval_seconds:{type:'integer',minimum:1,maximum:86400,default:10,description:'每轮全部完成后的等待秒数。'}
 })}
 function graph(child,inline,maxItems){
@@ -42,7 +42,7 @@ const tools=[
     kind:{type:'string',enum:Object.keys(schemas)},query:{type:'string'},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:50}
   }),true),
   tool('describe_resource','查询指定版本的输入输出、必填项和声明的能力。运行或编排前请核对参数。不会返回脚本或默认值。',obj({resource:reference},['resource']),true),
-  tool('run_assistant','普通运行已保存的助手。持续循环或脚本监听须由用户在桌面端「助手库」中启动。先核对输入并由用户在工作流平台确认执行和返回结果。拒绝、超时或结果未共享时不要自动重跑。',obj({
+  tool('run_assistant','普通运行已保存的助手。按次数循环的最后一轮无产出时，成功结果可为空对象。持续循环或脚本监听须由用户在桌面端「助手库」中启动。先核对输入并由用户在工作流平台确认执行和返回结果。拒绝、超时或结果未共享时不要自动重跑。',obj({
     resource:reference,inputs:{type:'object',description:'按助手的 input_schema 填写 JSON 对象。无参数填 {}。'},request_id
   },['resource','inputs'])),
   ...Object.entries(schemas).map(([kind,schema])=>tool('create_'+kind,
@@ -127,7 +127,7 @@ function loopNotice(loops){
   return loops.map(({group,nodes,node,count,interval_seconds})=>{
     const label=group?'循环组 '+group+'（流程 '+nodes.join('、')+'）':'流程 '+node
     return label+' '+(count?'循环 '+count+' 次':'持续循环')+'，间隔 '+interval_seconds+' 秒。'
-  }).join('')+'每轮完成后触发相连的下游流程，等下游结束后再计时。'
+  }).join('')+'默认在本轮无产出时自动跳过依赖该结果的下游流程。设有连线条件时按条件执行。空轮也计数。若还有下一轮，即使命中本轮结束条件，也会等待指定间隔后从循环起点重新执行。'
 }
 function reviewDefinition(payload,reused){
   const scripts=[payload.spec,...payload.generatedSteps??[]].filter(item=>item.kind==='step')

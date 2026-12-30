@@ -1,6 +1,6 @@
 // Model requests stay in the main process. Existing step source is included
 // only on explicit opt-in for a verified local revision. No executable tools.
-const {loadRevision,selectRows,revisionData,restoreNodes,originalConstant,revisionRule}=require('./ai-revision.cjs')
+const {loadRevision,selectRows,revisionData,restoreNodes,originalConstant,originalConditions,revisionRule}=require('./ai-revision.cjs')
 const {createHash,randomUUID}=require('node:crypto')
 const {llmTimeoutSeconds}=require('./local-settings.cjs')
 const {describeStructures,resolveInput,fileFormat}=require('./candidate-shapes.cjs')
@@ -294,10 +294,11 @@ function checkGraph(kind,value,available,original){
   const {nodes,outputs,input_schema,output_schema}=value
   requireThat(Array.isArray(nodes)&&nodes.every(n=>available.some(v=>v.uuid===n.uuid&&v.version===n.version)),'候选版本已不可用，请重新检索。')
   for(const node of nodes){
-    strict(node,['id','uuid','version','depends_on','bindings','x','y','confirm_required',...(kind==='assistant'?['loop']:[])])
+    strict(node,['id','uuid','version','depends_on','bindings','x','y','confirm_required',...(kind==='assistant'?['loop','conditions','end_round']:[])])
     requireThat(Object.entries(node.bindings).every(([k,b])=>['input','node'].includes(b.source)||originalConstant(original,node,k,b)),'模型编排不能设置固定业务值。')
+    requireThat(originalConditions(original,node),'请在助手画布上编辑分支条件。')
   }
-  if(nodes.some(n=>n.loop!==undefined))compiled(kind,{value},available)
+  if(nodes.some(n=>n.loop!==undefined||n.conditions!==undefined||n.end_round!==undefined))compiled(kind,{value},available)
   requireThat(object(outputs)&&Object.values(outputs).every(b=>b.source==='node'),'输出只能引用编排节点。')
   return {...metadata(value),nodes,outputs,input_schema,output_schema}
 }
@@ -418,7 +419,9 @@ const guide=[
   '你是工作流平台的共用 AI。只返回 JSON 对象，字段为 reply（简明中文答复）、action（一个操作）、query（可选，用户原话中的助手名称）。',
   '收到的是用户按顺序提出的需求，结合补充说明，以最新需求为准。遇到使用问题直接回答，缺少关键信息时最多提一个明确问题。',
   'action 取值：reply 普通答复，run 运行已有助手，assistant 创建助手，workflow 创建流程，step 创建步骤，resident 管理长期运行助手，opencode 通过 OpenCode CLI 操作电脑或其他应用。',
-  '助手由流程编排，流程包含步骤，创建时平台可逐步补齐缺失的依赖。创建循环或监听助手用 assistant。助手画布中，单个流程点「添加循环」，多个流程一起重复时点「组合循环」，选中流程卡片后点「应用循环」。默认持续循环，间隔 10 秒，可调整间隔或指定次数。组内流程每轮按依赖执行一次，全组完成后再触发组外下游。定时查邮件并分析时，只给检查流程添加循环，分析流程每轮自动接收新结果。启动已有循环助手用 run。脚本自行持续监听时提示用户从助手库点击「启动监听」。查看或停止已启动的后台任务用 resident。',
+  '助手由流程编排，流程包含步骤，创建时平台可逐步补齐缺失的依赖。创建循环或监听助手用 assistant。助手画布中，单个流程点「添加循环」，多个流程一起重复时点「组合循环」，选中流程卡片后点「应用循环」。默认持续循环，间隔 10 秒，可调整间隔或指定次数。组内按依赖执行，全组完成后再触发组外下游。启动已有循环助手用 run。脚本自行持续监听时提示用户从助手库点击「启动监听」。查看或停止已启动的后台任务用 resident。',
+  '循环中，若某个前驱本轮供下游读取的字段全为空，默认跳过依赖它的流程，独立分支照常执行。空轮也计数，若有下一轮，按设定间隔继续。定时查邮件时只给检查流程添加循环，分析流程只映射邮件列表，无新邮件时让检查流程在输出中提供空列表。数字 0 和布尔值 false 都是有效数据。异常仍会报错。',
+  '需要条件分支时，提示用户在助手画布点击两个流程间的连线，选择「执行条件」，再点「应用条件」。可选始终执行、为空、不为空、等于、不等于。自定义条件覆盖该连线的默认判断。多条分支可以同时命中，汇合需要全部满足。AI 编排和 OpenCode 工具不直接创建连线条件。',
   '你看不到本机资源或运行结果。只建议下一步，所有操作都需用户确认。不得声称已执行，不输出命令或代码，不索要凭据。'
 ].join('\n')
 async function assist(req,env,isCurrent,signal){

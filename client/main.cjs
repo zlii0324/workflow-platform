@@ -119,13 +119,15 @@ async function localSettings(req,admin,dir,authorize){
   }
   return {reconnect}
 }
-const {createResidents,reviewLoops}=require('./residents.cjs')
-function loopNotice(loops,background){
+const {createResidents,reviewLoops,progressFlags}=require('./residents.cjs')
+function loopNotice({loops,hasRoundEnd},background){
   if(!loops.length)return ''
   const schedule=loops.map(row=>row.name+' · '+(row.count?row.count+' 轮':background?'持续循环':'调试 1 轮')+
     ' · 间隔 '+row.interval_seconds+' 秒')
-  if(loops.some(row=>row.group))schedule.push('组内流程按依赖各执行一次，全组完成后再执行组外下游。')
-  schedule.push('每轮都会执行相连的下游流程，包括写文件、发送消息等操作。请检查去重规则。')
+  if(loops.some(row=>row.group))schedule.push('组内按依赖执行，整组结束后再处理组外下游。')
+  if(hasRoundEnd)schedule.push('命中「本轮结束」只结束当前轮次。还有下一轮时，按原间隔从循环起点重新执行。')
+  schedule.push('默认跳过本轮无产出的相关下游。设置了分支条件的连线按条件执行。'+(loops.some(row=>row.count)?'空轮也计入次数。':'')+
+    '写文件、发送消息等操作可能重复执行，请检查去重规则。')
   return schedule.join('\n')+'\n'
 }
 const residents=createResidents({
@@ -134,13 +136,13 @@ const residents=createResidents({
   }),
   publish:jobs=>{if(win&&!win.isDestroyed())win.webContents.send('wf:residents',jobs)},
   confirmStep,
-  async confirmStart({name,loops,step,items}){
+  async confirmStart({name,loops,hasRoundEnd,step,items}){
     const schedule=step?'仅「'+step.name+'」可持续执行，其他步骤保留超时限制。':
-      '所有步骤均保留超时限制。下游处理完后再等待下一轮。'
+      '所有步骤均保留超时限制。请在「长期运行助手」手动停止持续循环。'
     const capabilities=[...new Set(items.flatMap(i=>i.capabilities||[]))]
     const answer=await dialog.showMessageBox(win,{type:'warning',title:'启动长期运行助手',
       message:'允许「'+name+'」在后台运行？',
-      detail:schedule+'\n'+loopNotice(loops,true)+'本次授权覆盖整个助手及所有循环轮次。\n声明的能力：'+(capabilities.join('、')||'无')+
+      detail:schedule+'\n'+loopNotice({loops,hasRoundEnd},true)+'本次授权覆盖整个助手及所有循环轮次。\n声明的能力：'+(capabilities.join('、')||'无')+
         '\n脚本拥有本机用户权限。请先核对代码和资源占用。客户端打开期间会自动续期。手动停止、退出账号或关闭窗口时任务结束，不会自动重启。',
       buttons:['取消','确认启动'],defaultId:0,cancelId:0,noLink:true})
     return answer.response===1
@@ -274,7 +276,7 @@ async function confirmRun(req,dir) {
     const {items}=result.data
     const root=items.find(i=>i.root)
     name=root.name
-    if(root.loops?.length&&req.debug?.mode!=='only'){
+    if(root.kind==='assistant'&&req.debug?.mode!=='only'&&(root.loops?.length||req.debug?.mode==='from')){
       const saved=await dispatchEngine({action:'get',uuid:req.uuid,version:req.version},dir)
       if(!saved.ok)throw Error(saved.error)
       spec=saved.data
@@ -292,8 +294,11 @@ async function confirmRun(req,dir) {
     if(!catalog.ok)throw Error(catalog.error)
     resources=[...catalog.data,...(req.generatedWorkflows??[])]
   }
-  if(req.debug?.mode==='from')detail+='仅执行起点和下游。\n'
-  if(spec)detail+=loopNotice(reviewLoops(spec,resources,req.debug).loops,false)
+  if(req.debug?.mode==='from'){
+    const conditional=spec?.nodes?.some(n=>n.id===req.debug.node&&n.conditions)
+    detail+='仅执行起点和下游。'+(conditional?'起点忽略自身分支条件。':'')+'\n'
+  }
+  if(spec)detail+=loopNotice(reviewLoops(spec,resources,req.debug),false)
   if(scope)detail+='「信任并运行」仅授权本次运行，包含所有步骤和循环轮次。\n'
   const {response}=await dialog.showMessageBox(win,{
     type:'warning',title:'本机执行确认',message:'确认运行「'+String(name||'当前资源')+'」？',
@@ -311,6 +316,14 @@ async function confirmStep(event) {
     buttons:['拒绝','执行此步骤'],cancelId:0,defaultId:0,noLink:true
   })
   return response===1
+}
+
+function foregroundProgress(event){
+  const {status,execution_id,node_path,uuid,version,name,iteration,at,duration_ms}=event
+  if(status!=='skipped'&&status!=='loop_wait'&&!event.no_output&&!event.round_ended&&!event.condition_unmet)return event
+  // Skip and interval notifications carry metadata only, never the values
+  // used by a branch condition or a previous round's output.
+  return {status,execution_id,node_path,uuid,version,name,iteration,at,duration_ms,...progressFlags(event)}
 }
 
 function send(req,dir) {
@@ -341,7 +354,7 @@ function send(req,dir) {
             return resolve(msg)
           }
           if(req.interactive && msg?.event==='progress'){
-            if(!win.isDestroyed()) win.webContents.send('wf:progress',msg.data)
+            if(!win.isDestroyed()) win.webContents.send('wf:progress',foregroundProgress(msg.data))
             continue
           }
           if(!req.interactive || msg?.event!=='confirm' ||

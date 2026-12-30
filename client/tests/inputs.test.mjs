@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {defaults,emptyValue,fileOptions,hasSecrets,outputFiles,validateInputs} from '../src/inputModel.ts'
-import {debugScope,loopSchedules,loopScheduleName} from '../src/debug.ts'
+import {debugScope,loopSchedules,loopScheduleName,roundEventText,updateTrace} from '../src/debug.ts'
 
 const rule={type:'object',required:['name'],properties:{
   name:{type:'string',minLength:1},limit:{type:'integer',minimum:0,maximum:5,default:0},
@@ -53,6 +53,56 @@ test('流程按顺序执行，助手按依赖图执行',()=>{
   const spec={kind:'workflow',nodes,outputs:{out:source('e')}}
   assert.deepEqual(debugScope(spec,'c').previous.map(n=>n.id),['b'])
   assert.deepEqual(debugScope(spec,'a').previous,[])
+})
+
+test('从起点继续时忽略起点条件，只补齐下游判断与绑定实际读取的上游输出',()=>{
+  const spec={kind:'assistant',nodes:[
+    {id:'a'},{id:'b'},{id:'c'},{id:'d'},
+    {id:'start',depends_on:['a'],conditions:{a:{op:'eq',path:'/ok',value:false}}},
+    {id:'next',depends_on:['start','b','c','d'],bindings:{x:source('d')},
+      conditions:{b:{op:'empty',path:'/emails'},c:{op:'always'},d:{op:'always'}}}
+  ]}
+  const scope=debugScope(spec,'start')
+  assert.deepEqual([...scope.active],['start','next'])
+  assert.deepEqual(scope.previous.map(n=>n.id),['b','d'])
+  assert.deepEqual(debugScope(spec,'next').previous,[])
+})
+
+test('空轮等待、分支未命中、普通调试跳过和最终无产出显示不同原因',()=>{
+  const empty={status:'loop_wait',no_output:true}
+  assert.equal(roundEventText(empty,true),'本轮无产出，等待下一轮')
+  assert.equal(roundEventText(empty),'本轮无产出')
+  assert.equal(roundEventText({status:'skipped',no_output:true}),'已跳过（上游无产出）')
+  assert.equal(roundEventText({status:'skipped',condition_unmet:true}),'条件未满足，已跳过')
+  assert.equal(roundEventText({status:'success',no_output:true}),'完成（本轮无产出）')
+  for(const status of ['skipped','loop_wait','success']){
+    assert.equal(roundEventText({status}),undefined)
+    assert.equal(roundEventText({status,no_output:'private-input'}),undefined)
+  }
+})
+
+test('连到本轮结束时说明跳过原因，历史不把已停止任务显示为仍在等待',()=>{
+  const end={status:'loop_wait',round_ended:true}
+  assert.equal(roundEventText(end,true),'命中结束条件，等待下一轮')
+  assert.equal(roundEventText({...end,no_output:true},true),'命中结束条件，本轮无产出，等待下一轮')
+  assert.equal(roundEventText({...end,no_output:true}),'命中结束条件，本轮无产出')
+  assert.equal(roundEventText({...end,status:'skipped',no_output:true}),'已跳过（本轮已结束）')
+  assert.equal(roundEventText({...end,status:'success',no_output:true}),'完成（本轮无产出）')
+  assert.equal(roundEventText({...end,round_ended:'private-data'},true),undefined)
+})
+
+test('被跳过的流程及步骤不会显示上一轮预览，独立分支仍可查看',()=>{
+  let trace={}
+  for(const node_path of [['parse'],['parse','step'],['parse-other','step']]){
+    trace=updateTrace(trace,{node_path,status:'success',iteration:1,outputs:{result:'previous'}})
+  }
+  for(const reason of [{no_output:true},{condition_unmet:true},{round_ended:true}]){
+    const skipped={node_path:['parse'],status:'skipped',iteration:2,...reason}
+    const current=updateTrace(trace,skipped)
+    assert.deepEqual(Object.values(current),[skipped,trace['["parse-other","step"]']])
+    const next=updateTrace(current,{node_path:['parse'],status:'running',iteration:3})
+    assert.equal(roundEventText(next['["parse"]']),undefined)
+  }
 })
 
 test('组内流程共用一条计划，指定起点只保留可达成员和必要的上游输出',()=>{

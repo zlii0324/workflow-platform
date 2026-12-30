@@ -4,6 +4,8 @@ import {instruction,planningInstruction,implementationInstruction,examples} from
 import {tools} from '../mcp-tools.cjs'
 
 function checkListenerCode(text){
+  assert.match(text,/查不到新数据时仍返回符合 output_schema 的字典/)
+  assert.match(text,/禁止用报错或返回 None 表示无数据，真实异常须正常报错/)
   assert.ok(text.includes('context.get("long_running")'))
   assert.ok(text.includes('context["stop_requested"]()'))
   assert.match(text,/流式读取设置短超时/)
@@ -39,15 +41,27 @@ test('助手生成与 OpenCode 说明周期检查绑定下游和脚本监听的�
     assert.match(text,/每组至少两个流程/)
     assert.match(text,/全组完成后才触发组外下游/)
     assert.match(text,/整组只等待一次/)
-    assert.match(text,/每轮输出按绑定传给所有下游/)
+    assert.match(text,/从某个前驱读取的本轮字段全为空，平台自动跳过/)
+    assert.match(text,/空对象、空数组、空白文本和 null 视为空，0 和 false 有效/)
+    assert.match(text,/并行汇合不沿用上轮结果，独立分支照常执行/)
+    assert.match(text,/空轮也计数/)
+    assert.match(text,/草稿中的持续循环只试一轮/)
+    assert.ok(text.includes('{"emails": []}'))
+    assert.match(text,/只绑定邮件列表，不绑定 count/)
+    assert.match(text,/将全部流程放入同一循环组/)
+    assert.match(text,/从循环起点的第一步重新执行/)
+    assert.match(text,/助手画布设置，不要在方案中输出 conditions、end_round/)
+    assert.match(text,/「本轮结束」不停止持续循环/)
     assert.match(text,/定时查邮件/)
     assert.match(text,/普通节点省略 loop/)
     assert.doesNotMatch(text,/恰好三个字段/)
   }
   const {loop,workflow}=create.inputSchema.properties.nodes.items.properties
+  assert.deepEqual(Object.keys(loop.properties).sort(),['count','group','interval_seconds'])
   assert.equal(loop.properties.count.default,0)
   assert.equal(loop.properties.interval_seconds.default,10)
   assert.equal(loop.properties.group.pattern,'^[a-zA-Z][a-zA-Z0-9_-]{0,31}$')
+  for(const field of ['conditions','end_round'])assert(!Object.hasOwn(create.inputSchema.properties.nodes.items.properties,field))
   assert(!Object.hasOwn(workflow.properties.nodes.items.properties,'loop'))
   assert.match(implementationInstruction(''),/定时轮询由平台调度/)
 })
@@ -65,6 +79,7 @@ test('OpenCode 各层内联步骤都有停止约定，未开放长期运行参�
   }
   const run=lookup('run_assistant')
   assert.match(run.description,/桌面端「助手库」中启动/)
+  assert.match(run.description,/成功结果可为空对象/)
   assert.deepEqual(Object.keys(run.inputSchema.properties).sort(),['inputs','request_id','resource'])
   assert.ok(!tools.some(t=>/resident/.test(t.name)))
 })

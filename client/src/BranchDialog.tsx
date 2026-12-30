@@ -1,0 +1,133 @@
+import {useEffect,useId,useRef,useState} from 'react'
+import {ArrowRight,GitBranch,Unlink,X} from 'lucide-react'
+import type {BranchCondition,Schema} from './model.ts'
+import {fileOptions,secret,type InputRule} from './inputModel.ts'
+import {RequiredMark} from './RequiredMark.tsx'
+
+const operators={default:'默认',always:'始终执行',empty:'为空',not_empty:'不为空',eq:'等于',ne:'不等于'}
+const types:Record<string,string>={object:'对象',array:'数组',string:'文本',boolean:'布尔',integer:'整数',number:'数字',null:'空值'}
+type Operator=keyof typeof operators
+const compares=(op:Operator)=>op==='eq'||op==='ne'
+const fieldName=(path:string)=>path.slice(1).replaceAll('/','.')
+
+export function conditionLabel(rule?:BranchCondition,endRound=false){
+  if(!rule)return operators.default
+  if(rule.op==='always')return endRound?'始终结束本轮':operators.always
+  const name=rule.path?fieldName(rule.path):'全部输出'
+  return name+' '+operators[rule.op]+(compares(rule.op)?' '+JSON.stringify(rule.value):'')
+}
+
+type Choice={path:string;rule:InputRule;label:string;comparable:boolean}
+function fields(schema:InputRule,prefix='',sensitive=false):Choice[]{
+  return Object.entries(schema.properties??{}).flatMap(([key,rule])=>{
+    const path=prefix+'/'+key
+    const hidden=sensitive||secret(schema)||secret(rule)
+    const file=fileOptions(rule)
+    const comparable=!hidden&&!file&&['string','number','integer','boolean'].includes(rule.type)
+    const label=fieldName(path)+' · '+(hidden?'敏感字段':file?'文件':types[rule.type]??rule.type)
+    const item={path,rule,label,comparable}
+    return rule.type==='object'?[item,...fields(rule,path,hidden)]:[item]
+  })
+}
+
+type Props={
+  from:string;to:string;schema?:Schema;initial?:BranchCondition;join:boolean;loadError?:string
+  round?:{continuous:boolean;id:string;options:{id:string;name:string}[];select:(id:string)=>void}
+  apply:(rule?:BranchCondition)=>void;close:()=>void;disconnect:()=>void
+}
+export function BranchDialog({from,to,schema,initial,join,round,loadError,apply,close,disconnect}:Props){
+  const dialog=useRef<HTMLDialogElement>(null)
+  const suggestions=useId()
+  const [op,setOp]=useState<Operator>(initial?.op??(round?'empty':'default'))
+  const [path,setPath]=useState(initial?.path??'')
+  const [raw,setRaw]=useState(String(initial?.value??''))
+  useEffect(()=>{dialog.current?.showModal()},[])
+
+  const compare=compares(op)
+  const needsField=op!=='always'&&op!=='default'
+  const options=schema?fields(schema):[]
+  const canCompare=options.some(item=>item.comparable)
+  const choices=options.filter(item=>!compare||item.comparable)
+  const field=choices.find(item=>item.path===path)?.rule
+  const numeric=field?.type==='number'||field?.type==='integer'
+  const value=numeric?Number(raw):field?.type==='boolean'?raw==='true':raw
+  let issue=''
+  if(needsField&&!schema)issue=loadError||'正在读取上游输出字段…'
+  else if(compare&&!canCompare)issue='没有可比较的输出字段，请选择其他条件。'
+  else if(needsField&&path&&!field)issue='该字段不可用，请重新选择判断对象。'
+  else if(compare&&!field)issue='请选择用于比较的输出字段。'
+  else if(compare&&numeric&&(!raw||!Number.isFinite(value)))issue='请填写有效的数字。'
+  else if(compare&&numeric&&(field?.type==='integer'||Number.isInteger(value))&&!Number.isSafeInteger(value))issue='请填写安全范围内的整数。'
+  else if(compare&&field?.type==='string'&&Array.from(raw).length>1024)issue='比较值不能超过 1024 个字符。'
+
+  function choosePath(next:string){
+    setPath(next)
+    setRaw(options.find(item=>item.path===next)?.rule.type==='boolean'?'false':'')
+  }
+  function submit(){
+    if(issue)return
+    if(op==='default')apply()
+    else if(op==='always')apply({op})
+    else if(compare)apply({op,path,value})
+    else apply(path?{op,path}:{op})
+  }
+  const title=round?'本轮结束条件':'连线条件'
+  return <dialog className="branch-dialog" ref={dialog} aria-label={title} onCancel={close}>
+    <header><h3 className="grow"><GitBranch/>{title}</h3>
+      <button type="button" aria-label={'关闭'+title} onClick={close}><X/></button>
+    </header>
+    <div className={'branch-route'+(round?' round-route':'')}>
+      {round&&round.options.length>1?<select aria-label="判断流程" value={round.id} onChange={e=>round.select(e.target.value)}>
+        {round.options.map(({id,name})=><option key={id} value={id}>{id} · {name}</option>)}
+      </select>:<b>{from}</b>}<ArrowRight/><b>{to}</b>
+    </div>
+    <form onSubmit={e=>{e.preventDefault();submit()}}>
+      <label>执行条件<RequiredMark/>
+        <select required value={op} onChange={e=>{
+          const next=e.target.value as Operator
+          setOp(next)
+          if(compares(next)&&!options.some(item=>item.path===path&&item.comparable))choosePath('')
+        }}>
+          {Object.entries(operators).filter(([key])=>!round||key!=='default').map(([key,name])=>
+            <option key={key} value={key} disabled={!!schema&&!canCompare&&compares(key as Operator)}>
+              {round&&key==='always'?'始终结束本轮':name}
+            </option>)}
+        </select>
+      </label>
+      {needsField&&<label>判断对象{compare&&<RequiredMark/>}
+        <select required={compare} value={path} disabled={!schema} onChange={e=>choosePath(e.target.value)}>
+          <option value="" disabled={compare}>{compare?'选择上游输出字段':'全部输出'}</option>
+          {path&&!field&&<option disabled value={path}>{fieldName(path)} · 不可用</option>}
+          {choices.map(item=><option key={item.path} value={item.path}>{item.label}</option>)}
+        </select>
+      </label>}
+      {compare&&field&&<label>比较值{field.type!=='string'&&<RequiredMark/>}
+        {field.type==='boolean'?<select required value={String(value)} onChange={e=>setRaw(e.target.value)}>
+          <option value="true">是（true）</option><option value="false">否（false）</option>
+        </select>:<>
+          <input type={numeric?'number':'text'} required={numeric} step={numeric?'any':undefined}
+            placeholder={numeric?'填写'+types[field.type]:'留空表示空字符串'}
+            value={raw} onChange={e=>setRaw(e.target.value)} list={field.enum?suggestions:undefined}/>
+          {field.enum&&<datalist id={suggestions}>
+            {field.enum.map((item,i)=><option key={i} value={String(item)}/>)}
+          </datalist>}
+        </>}
+      </label>}
+      {round&&<p>条件满足时，跳过本轮尚未开始的任务。已开始的任务完成后，按设定间隔从头开始下一轮。
+        {round.continuous?'结束本轮不会停止助手。如需停止，请前往「长期运行助手」手动操作。':'达到设定次数后自然完成。'}
+      </p>}
+      {(!round||op!=='always')&&<p>{op==='default'?'上游成功后继续。循环时，若传给下游的字段都为空，则跳过该分支。没有字段映射时检查全部输出。':
+        op==='always'?'上游成功后，即使输出为空也继续。下游仍需满足输入要求。':
+        compare?'比较值按所选字段的类型保存。敏感字段和文件只能判断是否为空。':
+        (round?'':'仅当判断对象满足条件时才执行下游。')+'空数组、空文本和空对象都算空，0 和 false 算有值。'}
+        {join&&'汇合时，所有上游连线的条件都要满足。'}</p>}
+      {issue&&<p role="status">{issue}</p>}
+      <footer>
+        {(!round||initial)&&<button className="disconnect" type="button" onClick={disconnect}>
+          <Unlink/>{round?'移除本轮结束条件':'断开连线'}</button>}
+        <button type="button" onClick={close}>取消</button>
+        <button type="submit" className="primary" disabled={!!issue}>应用条件</button>
+      </footer>
+    </form>
+  </dialog>
+}

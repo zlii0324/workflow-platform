@@ -16,6 +16,45 @@ class ContractTests(unittest.TestCase):
         self.addCleanup(self.local.db.engine.dispose)
         self.a, self.b, self.w, self.root = examples()
 
+    def test_conditions_require_direct_assistant_edges_and_typed_public_fields(self):
+        source = self.root["nodes"][0]
+        child = dict(source, id="analysis", depends_on=["normalize"])
+        self.root["nodes"].append(child)
+        field = dict(type="object", description="状态", properties={
+            "code": dict(type="string", description="状态码"),
+            "secret": dict(type="string", description="密钥", writeOnly=True),
+        })
+        self.w["output_schema"]["properties"]["state"] = field
+        resolve = lambda u, v: self.w
+        rule = dict(op="eq", path="/state/code", value="ready")
+        child["conditions"] = {"normalize": rule}
+        validate(self.root, resolve)
+        for bad in [
+            {"analysis": rule}, {"missing": rule}, [], None,
+            {"normalize": dict(rule, value=False)}, {"normalize": dict(rule, path="/missing")},
+            {"normalize": dict(rule, path="/state/secret")}, {"normalize": dict(op="unknown")},
+            {"normalize": dict(rule, op="empty")}, {"normalize": dict(rule, eval="")},
+            {"normalize": dict(op="always", path="/state")}, {"normalize": dict(op="ne")},
+        ]:
+            child["conditions"] = bad
+            with self.subTest(conditions=bad), self.assertRaises(ValueError):
+                validate(self.root, resolve)
+        self.w["nodes"][1]["conditions"] = {"trim": dict(op="empty")}
+        with self.assertRaisesRegex(ValueError, "助手"):
+            validate(self.w, lambda u, v: self.a)
+
+    def test_only_repeating_workflows_and_their_followers_can_end_a_round(self):
+        poll = self.root["nodes"][0]
+        follow = dict(poll, id="follow", depends_on=["normalize"], end_round=dict(op="empty"))
+        self.root["nodes"].append(follow)
+        with self.assertRaisesRegex(ValueError, "助手循环"):
+            validate(self.root, lambda u, v: self.w)
+        poll["loop"] = dict(count=0, interval_seconds=10)
+        validate(self.root, lambda u, v: self.w)
+        follow["end_round"] = dict(op="eq", path="/missing", value=1)
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            validate(self.root, lambda u, v: self.w)
+
     def test_bad_inputs(self):
         for mutation in [
             dict(name=self.a["description"]),

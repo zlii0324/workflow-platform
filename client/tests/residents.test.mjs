@@ -409,6 +409,83 @@ test('长期任务按组授权，组员和下游按流程实例区分，每轮�
   child.close()
 })
 
+test('常驻任务只转发空轮与条件未命中标记，等待后可继续，且不泄露比较值',async()=>{
+  const {manager,children,start,assistant,flow,items,publications}=setup()
+  await manager.attach(alice,until())
+  const poll=resource('workflow','poll','检查邮件')
+  items.push(poll)
+  assistant.nodes=[
+    {...ref(poll),id:'private-check',loop:{count:0,interval_seconds:10}},
+    {...ref(flow),id:'private-parse',depends_on:['private-check']}
+  ]
+  const job=await start({loop:true,step:undefined})
+  const [child]=children
+  const values={inputs:'private-in',outputs:'private-out',condition:'private-value',name:'private-name'}
+  const source={...values,...ref(poll),iteration:1,node_path:['private-check']}
+  const target={...values,...ref(flow),iteration:1,node_path:['private-parse']}
+  child.progress('running',source)
+  child.progress('skipped',{...target,no_output:'private-value',condition_unmet:1})
+  child.progress('skipped',{...source,node_path:target.node_path,no_output:true})
+  child.progress('skipped',{...target,no_output:true})
+  child.progress('loop_wait',{...source,no_output:true})
+  child.progress('heartbeat')
+  const [waiting]=manager.list(alice)
+  assert.equal(waiting.status,'running')
+  assert.equal(waiting.events.filter(e=>e.status==='skipped').length,1)
+  assert.deepEqual(waiting.events.slice(0,2).map(e=>[e.name,e.status,e.no_output,e.downstream]),[
+    [poll.name,'loop_wait',true,undefined],[flow.name,'skipped',true,true]
+  ])
+  child.progress('running',{...source,iteration:2})
+  child.progress('skipped',{...target,iteration:2,condition_unmet:true})
+  child.progress('loop_wait',{...source,iteration:2,no_output:'private-value'})
+  const [again]=manager.list(alice)
+  assert.deepEqual(again.events.slice(0,3).map(e=>[e.status,e.no_output,e.condition_unmet,e.iteration]),[
+    ['loop_wait',undefined,undefined,2],['skipped',undefined,true,2],['running',undefined,undefined,2]
+  ])
+  assert.doesNotMatch(JSON.stringify(publications),/private-|sha-/)
+  manager.stop(alice,job)
+  child.close()
+})
+
+test('本轮结束与无产出可同时标记，等待后仍从循环起点运行，直到手动停止',async()=>{
+  const {manager,children,start,assistant,flow,items,publications,reviews}=setup()
+  await manager.attach(alice,until())
+  const poll=resource('workflow','poll','检查邮件')
+  items.push(poll)
+  const end_round={op:'eq',path:'/private-field',value:'private-value'}
+  assistant.nodes=[
+    {...ref(poll),id:'private-check',loop:{count:0,interval_seconds:10},end_round},
+    {...ref(flow),id:'private-parse',depends_on:['private-check']}
+  ]
+  const job=await start({loop:true,step:undefined})
+  assert.equal(reviews[0].hasRoundEnd,true)
+  assert.equal(reviewLoops(assistant,items,{mode:'from',node:'private-parse'}).hasRoundEnd,false)
+  const [child]=children
+  for(const iteration of [1,2]){
+    const source={...ref(poll),iteration,node_path:['private-check']}
+    const target={...ref(flow),iteration,node_path:['private-parse']}
+    const flags={round_ended:true,no_output:iteration===2,end_round,outputs:'private-result'}
+    child.progress('running',source)
+    child.progress('skipped',{...target,round_ended:'private-value'})
+    child.progress('skipped',{...target,...flags})
+    child.progress('loop_wait',{...source,...flags})
+    const [current]=manager.list(alice)
+    assert.equal(current.status,'running')
+    assert.equal(current.endedAt,undefined)
+    assert.deepEqual(current.events.slice(0,3).map(e=>[e.status,e.round_ended,e.no_output,e.iteration]),[
+      ['loop_wait',true,iteration===2||undefined,iteration],
+      ['skipped',true,iteration===2||undefined,iteration],
+      ['running',undefined,undefined,iteration]
+    ])
+  }
+  assert.doesNotMatch(JSON.stringify(publications),/private-|sha-/)
+  assert.equal(manager.count(),1)
+  manager.stop(alice,job)
+  assert.deepEqual(child.writes.at(-1),{control:'cancel'})
+  child.close()
+  assert.equal(manager.count(),0)
+})
+
 test('前台确认合并同组次数和间隔，跳过同组上游和不相关的循环',()=>{
   const {assistant,flow,items}=setup()
   const loop={group:'mail',count:4,interval_seconds:8}

@@ -11,8 +11,21 @@ const codes=new Set(['CONNECTION_REFUSED','DEPENDENCY_MISSING','EXECUTION_ERROR'
   'PERMISSION_DENIED','PLATFORM_UNSUPPORTED','RESULT_TOO_LARGE','RUNNER_BUSY','SERIALIZATION_ERROR',
   'STEP_FORMAT_ERROR','TIMEOUT','USER_CANCELLED'])
 const safeCode=value=>codes.has(value)?value:undefined
-const phases=new Set(['preparing','running','waiting','loop_wait','step_success','step_failed','success','failed','timeout','cancelled','heartbeat'])
+const phases=new Set(['preparing','running','waiting','loop_wait','skipped','step_success','step_failed','success','failed','timeout','cancelled','heartbeat'])
 const allowed=r=>r.status==='ready'&&['local','generated'].includes(r.origin)
+
+// A round may finish early with no output. Keep both flags without passing
+// condition values or any other payload supplied alongside them.
+function progressFlags(event){
+  const flags={}
+  if(event.status==='skipped'||event.status==='loop_wait'){
+    if(event.round_ended===true)flags.round_ended=true
+    else if(event.status==='skipped'&&event.condition_unmet===true)flags.condition_unmet=true
+  }
+  if(!flags.condition_unmet&&event.no_output===true&&['loop_wait','skipped','success'].includes(event.status))
+    flags.no_output=true
+  return flags
+}
 
 // Use the same grouping and reachability rules for consent and the run dialog.
 // Only the display schedule leaves the main process. Paths and bindings stay local.
@@ -24,7 +37,7 @@ function reviewLoops(spec,items,debug){
   if(error)throw Error(error)
   const active=debug?.mode==='from'?debugScope(spec,debug.node).active:undefined
   const names=Object.fromEntries(items.filter(item=>item.kind==='workflow').map(item=>[key(item),item.name]))
-  for(const node of nodes)loopNodes.set(node.id,{repeated:false})
+  for(const node of nodes)loopNodes.set(node.id,{repeated:false,workflow:key(node)})
   for(const schedule of loopSchedules(spec,active)){
     const {count,interval_seconds,group,nodes:members}=schedule
     if(!Number.isInteger(count)||count<0||count>10000||!Number.isInteger(interval_seconds)||interval_seconds<1||interval_seconds>86400)
@@ -37,7 +50,8 @@ function reviewLoops(spec,items,debug){
       repeated:count!==1,group,leader:node===members[0],workflow:key(node)
     })
   }
-  return {loops,loopNodes}
+  const hasRoundEnd=nodes.some(n=>n.end_round&&(!active||active.has(n.id)))
+  return {loops,loopNodes,hasRoundEnd}
 }
 
 function createResidents({launch,confirmStart,confirmStep,publish}){
@@ -58,7 +72,7 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
         // Keep recent activity, then favour round boundaries and grouped or downstream
         // workflow completions over individual step updates on large graphs.
         const discard=job.loops?job.events.findLastIndex((e,i)=>
-          i>=8&&e.status!=='loop_wait'&&!((e.group||e.downstream)&&e.status==='success')):-1
+          i>=8&&e.status!=='loop_wait'&&e.status!=='skipped'&&!((e.group||e.downstream)&&e.status==='success')):-1
         job.events.splice(discard,1)
       }
     }
@@ -131,15 +145,20 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
     const status=event.status
     const iteration=Number.isSafeInteger(event.iteration)&&event.iteration>0?event.iteration:undefined
     const loopNode=Array.isArray(event.node_path)&&event.node_path.length?entry.loopNodes?.get(event.node_path[0]):undefined
-    if(status==='loop_wait'&&(!iteration||!loopNode?.repeated||!loopNode.leader||
-        event.node_path.length!==1||loopNode.workflow!==key(item)||item.kind!=='workflow'))return
+    const flags=progressFlags(event)
+    if(status==='loop_wait'||status==='skipped'){
+      if(!Array.isArray(event.node_path)||event.node_path.length!==1||item.kind!=='workflow')return
+      if(entry.loopNodes&&loopNode?.workflow!==key(item))return
+      if(status==='loop_wait'&&(!iteration||!loopNode?.repeated||!loopNode.leader))return
+      if(status==='skipped'&&!flags.no_output&&!flags.condition_unmet&&!flags.round_ended)return
+    }
     if(!entry.confirming&&['running','waiting','loop_wait','heartbeat'].includes(status))
       job.status=status==='waiting'?'waiting':'running'
     const error=safeCode(event.error_code)
     if(error&&event.node_path?.length===0)entry.error=error
     const group=loopNode?.group
     const downstream=iteration&&loopNode&&!group&&!loopNode.repeated?true:undefined
-    update(entry,heartbeat?null:{status,name:item.name,error,iteration,group,downstream})
+    update(entry,heartbeat?null:{status,name:item.name,error,iteration,group,downstream,...flags})
   }
   async function confirm(entry,message){
     const {job,child,dir}=entry
@@ -213,7 +232,7 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
       if(!item)throw Error('仅可启动本机已保存且可用的助手。')
       const {items}=await read({action:'inspect',uuid,version})
       const known=new Map(items.map(r=>[key(r),r]))
-      let mode,loopNodes,loops=[]
+      let mode,loopNodes,loops=[],hasRoundEnd=false
       if(loop||items.some(r=>r.loops?.length)){
         // Never trust renderer-supplied schedules or names for launch consent.
         const spec=await read({action:'get',uuid,version})
@@ -223,6 +242,7 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
         const review=reviewLoops(spec,items)
         loops=review.loops
         loopNodes=review.loopNodes
+        hasRoundEnd=review.hasRoundEnd
       }
       const continuous=loops.some(row=>!row.count)
       if(loop){
@@ -244,11 +264,11 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
       if(items.some(r=>r.capabilities?.some(c=>['desktop_control','clipboard'].includes(c))))
         throw Error('长期运行不支持桌面控制或剪贴板，请改用普通运行。')
       if(!valid())throw Error('登录状态已变化，未启动助手。')
-      if(!await confirmStart({name:item.name,loops,...mode,items}))throw Error('已取消启动，未运行助手。')
+      if(!await confirmStart({name:item.name,loops,hasRoundEnd,...mode,items}))throw Error('已取消启动，未运行助手。')
       if(!valid()||!await authorize()||!valid())throw Error('无法核实当前登录，请重新登录后启动。')
       return execute(dir,item,mode,known,inputs,loopNodes)
     }finally{starting.delete(uuid)}
   }
   return {start,stop,list,attach,renew,detach,shutdown,halt,count:()=>active().length}
 }
-module.exports={createResidents,reviewLoops}
+module.exports={createResidents,reviewLoops,progressFlags}

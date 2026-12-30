@@ -25,7 +25,7 @@ function setup(){
       if(req.action==='get')return ok(state.rows.find(r=>r.uuid===req.uuid&&r.version===req.version))
       if(req.action==='inspect')return ok({items:state.rows})
       if(req.action==='session')return ok({})
-      if(req.action==='run'){state.runs.push(req);return ok({result:'approved-output'})}
+      if(req.action==='run'){state.runs.push(req);return ok(state.outputs??{result:'approved-output'})}
       if(req.action==='llmCandidates')return ok(state.rows.filter(r=>r.origin!=='imported'&&r.kind!=='assistant'))
       if(req.action==='validate')return state.invalid?{ok:false,error:'校验未通过'}:ok({valid:true})
       if(req.action==='save'){
@@ -192,7 +192,7 @@ test('MCP 创建、仅校验和描述均展示实际循环参数，普通下游�
   assert.deepEqual(nodes[0].loop,{count:0,interval_seconds:10})
   assert(!Object.hasOwn(nodes[1],'loop'))
   assert.deepEqual(nodes[1].bindings.text,{source:'node',node:'n1',path:'/result'})
-  assert.match(state.reviews.at(-1).detail,/持续循环.*10 秒.*下游流程/)
+  assert.match(state.reviews.at(-1).detail,/持续循环.*10 秒.*无产出时自动跳过依赖该结果的下游流程/)
   assert.equal(state.runs.length,0)
   for(const loop of [null,true,{count:10001},{count:1.5},{interval_seconds:0},{extra:true}])
     await assert.rejects(send('create_assistant',{...assistant,nodes:[{workflow:flow,...first,loop}]}))
@@ -244,14 +244,21 @@ test('MCP 在保存审批前拦截非法组名、单成员组、冲突设置和�
   assert.equal(state.writes.length,0)
 })
 
-test('持续循环只能在桌面端启动，有限循环须在运行审批中展示',async()=>{
+test('持续循环只能在桌面端启动，有限循环需展示运行范围并保留空结果',async()=>{
   const {state,send}=setup()
   const {ref:resource}=await send('create_assistant',{...assistant,nodes:[{...first,workflow:flow,loop:{interval_seconds:10}}]})
   assert.equal((await send('describe_resource',{resource})).can_run,false)
   await assert.rejects(send('run_assistant',{resource,inputs:{text:'text'}}),{code:'REQUIRES_DESKTOP'})
   assert.equal(state.runs.length,0)
   assert.deepEqual(state.reviews.map(r=>r.action),['save'])
-  const finite=await send('create_assistant',{...assistant,nodes:[{...first,workflow:flow,loop:{count:3}}]})
-  await send('run_assistant',{resource:finite.ref,inputs:{text:'text'}})
+  const finite=await send('create_assistant',{...assistant,nodes:[{...first,workflow:flow,loop:{count:3}},{...second,workflow:flow}]})
+  state.outputs={}
+  const result=await send('run_assistant',{resource:finite.ref,inputs:{text:'text'}})
+  assert.deepEqual(result.outputs,{})
+  assert.equal(state.runs.length,1)
+  assert.equal(state.reviews.at(-1).action,'output')
   assert.match(state.reviews[2].detail,/循环 3 次，间隔 10 秒/)
+  assert.match(state.reviews[2].detail,/空轮也计数/)
+  assert.match(state.reviews[2].detail,/设有连线条件时按条件执行/)
+  assert.match(state.reviews[2].detail,/本轮结束条件.*等待指定间隔后从循环起点重新执行/)
 })

@@ -729,11 +729,10 @@ async function checkResident(){
     import time
     from pathlib import Path
     done = Path(context["workspace_dir"]) / "last_analysis"
-    current = 1
-    if done.exists():
-        last, finished = done.read_text().split()
-        assert time.monotonic() - float(finished) >= 10
-        current = int(last) + 1
+    current = context["iteration"]
+    if current == 2:
+        assert time.monotonic() - float(done.read_text()) >= 10
+        return {"text": ""}
     return {"text": inputs["text"] + "-" + str(current)}
 `)
   const topic=mailFlow('分析主题',`def execute(inputs, context):
@@ -748,11 +747,11 @@ async function checkResident(){
     import time
     from pathlib import Path
     done = Path(context["workspace_dir"]) / "last_analysis"
-    expected = int(done.read_text().split()[0]) + 1 if done.exists() else 1
+    expected = 3 if done.exists() else 1
     mail = "${text}-" + str(expected)
     assert context["iteration"] == expected
     assert inputs == {"topic": "topic:" + mail, "priority": "priority:" + mail}
-    done.write_text(str(expected) + " " + str(time.monotonic()))
+    done.write_text(str(time.monotonic()))
     return {"text": mail}
 `,['topic','priority'])
   const background=graph('assistant','邮件分析助手',poll)
@@ -851,6 +850,28 @@ async function checkResident(){
     // separate summary must receive every round, after both members return.
     const board=page.locator('.editor .graph-shell')
     const tools=board.locator('.board-tools')
+    // The two branches exercise both the configured and default empty checks.
+    const edge=board.getByRole('button',{name:'设置连线条件 n1 → topic',exact:true})
+    await edge.click()
+    const branch=page.getByRole('dialog',{name:'连线条件',exact:true})
+    await branch.getByLabel('执行条件').selectOption('eq')
+    await branch.getByLabel('判断对象').selectOption('/text')
+    await branch.getByLabel('比较值').fill('urgent')
+    await btn('应用条件',branch).click()
+    await edge.click()
+    assert.equal(await branch.getByLabel('比较值').inputValue(),'urgent')
+    await branch.getByLabel('执行条件').selectOption('not_empty')
+    await shot('branch-condition')
+    await btn('应用条件',branch).click()
+    await btn('n1 输出口',board).click()
+    await btn('本轮结束',board).click()
+    const endRound=page.getByRole('dialog',{name:'本轮结束条件',exact:true})
+    assert.equal(await endRound.getByLabel('执行条件').inputValue(),'empty')
+    await endRound.getByLabel('判断对象').selectOption('/text')
+    await shot('round-end-condition')
+    await btn('应用条件',endRound).click()
+    await board.locator('.wire.end-round').waitFor()
+    await shot('round-end-editor')
     const pick=name=>board.locator('.card-drag').filter({hasText:name}).click()
     await btn('收起节点详情',board).click()
     await btn('组合循环',tools).click()
@@ -900,10 +921,15 @@ async function checkResident(){
     await btn('保存',header).click()
     await confirm()
     await page.locator('.preview .loop-groups').getByText(/3 个流程.*持续循环/).waitFor()
+    await page.locator('.preview .branch-summary').getByText(/text 不为空/).waitFor()
+    await page.locator('.preview .branch-summary').getByText('n1 → 本轮结束').waitFor()
+    await page.locator('.preview .wire.end-round').waitFor()
     const active=(await readLocal({action:'list'})).find(r=>r.uuid===background.uuid)
     const saved=await readLocal({action:'get',uuid:active.uuid,version:active.version})
     for(const n of saved.nodes){
       assert.deepEqual(n.loop,n.id==='merge'?undefined:{group:'g1',count:0,interval_seconds:10})
+      assert.deepEqual(n.conditions,n.id==='topic'?{n1:{op:'not_empty',path:'/text'}}:undefined)
+      assert.deepEqual(n.end_round,n.id==='n1'?{op:'empty',path:'/text'}:undefined)
     }
     background.version=active.version
     await shot('loop-group')
@@ -919,18 +945,30 @@ async function checkResident(){
     const rounds=detail.locator('li[data-status=loop_wait]')
     await rounds.filter({hasText:'第 1 轮'}).first().waitFor({timeout:15000})
     await rounds.filter({hasText:'第 2 轮'}).first().waitFor({timeout:25000})
-    await detail.locator('li[data-downstream=true]').filter({hasText:'汇总本轮分析'}).filter({hasText:'第 2 轮'}).first().waitFor()
-    assert.equal(await rounds.count(),2)
-    assert.equal(await rounds.filter({hasText:'循环组 1'}).count(),2)
-    await detail.locator('li[data-group=g1]').filter({hasText:/组内.*判断优先级.*第 2 轮/}).first().waitFor()
+    await rounds.filter({hasText:'本轮无产出，等待下一轮'}).first().waitFor()
+    for(const name of ['分析主题','判断优先级','汇总本轮分析']){
+      await detail.locator('li[data-status=skipped][data-round-ended=true]').filter({hasText:name}).first().waitFor()
+    }
+    await task.getByText('运行中',{exact:true}).waitFor()
+    await shot('no-mail-wait')
+    await rounds.filter({hasText:'第 3 轮'}).first().waitFor({timeout:25000})
+    await detail.locator('li[data-downstream=true]').filter({hasText:'汇总本轮分析'}).filter({hasText:'第 3 轮'}).first().waitFor()
+    assert.equal(await rounds.count(),3)
+    assert.equal(await rounds.filter({hasText:'循环组 1'}).count(),3)
+    await detail.locator('li[data-group=g1]').filter({hasText:/组内.*判断优先级.*第 3 轮/}).first().waitFor()
     const job=(await readLocal({action:'residentList'})).find(j=>j.uuid===background.uuid)
     for(const child of [poll,topic,priority,analysis]){
       const completed=job.events.filter(e=>e.status==='success'&&e.name===child.name)
-      assert.deepEqual(completed.map(e=>e.iteration),[2,1])
+      assert.deepEqual(completed.map(e=>e.iteration),child===poll?[3,2,1]:[3,1])
     }
     const finish=job.events.find(e=>e.name===analysis.name&&e.status==='success'&&e.iteration===1)
     const restart=job.events.find(e=>e.name===poll.name&&e.status==='running'&&e.iteration===2)
     assert(restart.at-finish.at>=9900)
+    const empty=job.events.find(e=>e.status==='loop_wait'&&e.iteration===2)
+    assert.equal(empty.round_ended,true)
+    assert.equal(job.status,'running')
+    const retry=job.events.find(e=>e.name===poll.name&&e.status==='running'&&e.iteration===3)
+    assert(retry.at-empty.at>=9900)
     assert(!JSON.stringify(job).includes(text))
     assert.deepEqual(agreements.slice(before),['启动长期运行助手'])
     assert(!(await detail.innerText()).includes(text))
@@ -941,7 +979,7 @@ async function checkResident(){
     await stopped(background)
     await task.waitFor({state:'detached'})
     const [record]=await readLocal({action:'history',uuid:background.uuid,version:background.version})
-    assert.equal(record.events.find(e=>e.node_path.join('/')==='merge').iteration,2)
+    assert.equal(record.events.find(e=>e.node_path.join('/')==='merge').iteration,3)
     assert(!JSON.stringify(record).includes(text))
     await page.getByText('暂无正在运行的循环助手').waitFor()
 
@@ -957,12 +995,12 @@ async function checkResident(){
     await page.locator('aside .list').getByText(background.name,{exact:true}).click()
     await btn('启动循环',page.locator('main .detail')).click()
     await run.locator('.run-history > summary').click()
-    const savedRun=run.locator('.run-history details').filter({hasText:'merge · 下游 · 第 2 轮'})
+    const savedRun=run.locator('.run-history details').filter({hasText:'merge · 下游 · 第 3 轮'})
     await savedRun.locator('summary').click()
-    await savedRun.locator('p[data-downstream=true]').filter({hasText:'merge · 下游 · 第 2 轮'}).first().waitFor()
+    await savedRun.locator('p[data-downstream=true]').filter({hasText:'merge · 下游 · 第 3 轮'}).first().waitFor()
     await btn('关闭',run.locator('footer')).click()
     assert.equal(modelCalls,count)
-    console.log('Listener, foreground loop, two 10s mail group rounds, parallel analysis, same-round join, history and stop passed')
+    console.log('Listener, foreground loop, 10s mail group with empty middle round, branch conditions, join, history and stop passed')
   }finally{
     const remaining=await readLocal({action:'residentList'})
     for(const resource of [assistant,background])if(remaining.some(j=>j.uuid===resource.uuid&&!j.endedAt)){

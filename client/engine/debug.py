@@ -155,6 +155,9 @@ def history(directory, version):
         "duration_ms",
         "attempt",
         "iteration",
+        "no_output",
+        "condition_unmet",
+        "round_ended",
         "error_code",
         "script_line",
         "input_count",
@@ -174,13 +177,17 @@ def history(directory, version):
                     # duration, script line or error for the same graph path.
                     if (
                         event.get("snapshot")
-                        or event["status"] in ("running", "paused", "waiting")
+                        or event["status"] in ("running", "paused", "waiting", "skipped")
                         or latest.get(path, {}).get("iteration") != event.get("iteration")
                     ):
                         latest[path] = {}
                     latest.setdefault(path, {}).update(
                         {k: event[k] for k in fields if k in event}
                     )
+                # A skipped workflow has no child events in this round. Hide
+                # any stale step snapshots, even after journal compaction.
+                latest = {p: e for p, e in latest.items() if len(p) < 2
+                          or latest.get(p[:1], {}).get("status") != "skipped"}
                 result.append(
                     {
                         "id": file.stem,

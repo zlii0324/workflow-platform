@@ -14,6 +14,42 @@ const node=(node,path)=>({source:'node',node,path})
 const input=path=>({source:'input',path})
 const constant=value=>({source:'constant',value})
 
+test('助手连线保留条件和映射，拒绝无效来源、错误类型及敏感比较值',()=>{
+  const poll=card('poll'),child=card('process',['poll'])
+  const props={text,private:field('string',{writeOnly:true}),count:integer,
+    state:field('object',{properties:{ready:field('boolean')}})}
+  const parts=[flow(undefined,props),flow()]
+  const compile=conditions=>compileGraph('assistant',[poll,{...child,conditions}],parts)
+  for(const rule of [{op:'always'},{op:'empty'},{op:'not_empty',path:'/text'},
+    {op:'eq',path:'/state/ready',value:false},{op:'ne',path:'/count',value:0}]){
+    const spec=compile({poll:rule})
+    assert.deepEqual(spec.nodes[1].conditions,{poll:rule})
+    assert.deepEqual(spec.nodes[1].bindings.text,node('poll','/text'))
+    assert.deepEqual(compileGraph('assistant',spec.nodes,parts),spec)
+  }
+  assert.throws(()=>compile({missing:{op:'empty'}}),/连线/)
+  for(const rule of [{op:'empty',path:'/missing'},{op:'eq',path:'/private',value:'x'},
+    {op:'eq',path:'/count',value:'0'},{op:'ne',path:'/state/ready',value:0},
+    {op:'eq',path:'/text'},{op:'unknown'},{op:'always',path:'/text'}]){
+    assert.throws(()=>compile({poll:rule}))
+  }
+  assert.throws(()=>compileGraph('workflow',[poll,{...child,conditions:{poll:{op:'empty'}}}],[part(),part()]),/助手/)
+})
+
+test('循环流程、组内流程和跟随者均可指向本轮结束，脱离循环后拒绝无效条件',()=>{
+  const loop={group:'g1',count:0,interval_seconds:10}
+  const poll={...card('poll'),loop,end_round:{op:'empty',path:'/text'}}
+  const other={...card('other'),loop}
+  const check={...card('check',['other']),end_round:{op:'eq',path:'/text',value:'stop'}}
+  const parts=[flow(),flow(),flow()]
+  const graph=compileGraph('assistant',[poll,other,check],parts)
+  assert.deepEqual(graph.nodes.map(n=>n.end_round),[poll.end_round,undefined,check.end_round])
+  assert.deepEqual(compileGraph('assistant',graph.nodes,parts),graph)
+  assert.throws(()=>compileGraph('assistant',[poll,other,{...check,depends_on:[]}],parts),/循环范围/)
+  assert.throws(()=>compileGraph('assistant',[{...poll,loop:undefined}],[flow()]),/循环范围/)
+  assert.throws(()=>compileGraph('assistant',[{...poll,end_round:{op:'eq',path:'/missing',value:'x'}},other,check],parts),/不存在/)
+})
+
 test('画布只标识随上游重复的节点，分支汇合读取本轮两个输出，断开连线后重新计算',()=>{
   const poll={...card('poll'),loop:{count:0,interval_seconds:10}}
   const join=card('join',['topic','priority','config'],{

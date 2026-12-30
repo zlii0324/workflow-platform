@@ -5,7 +5,7 @@ import {generatedSummary,referencedGenerated,type Generated} from './generated.t
 import {useSession,type RunEvent} from './session.tsx'
 import {Inputs,validateInputs} from './Inputs.tsx'
 import {outputFiles,type OutputFile} from './inputModel.ts'
-import {debugScope,loopScheduleName,loopSchedules} from './debug.ts'
+import {debugScope,loopScheduleName,loopSchedules,roundEventText,updateTrace} from './debug.ts'
 import {confirmAction} from './confirm.ts'
 import './run.css'
 
@@ -41,16 +41,17 @@ function ResultFile({file}:{file:OutputFile}){
   </div>
 }
 
-function progressLabel(spec:Spec,event:Pick<RunEvent,'iteration'|'node_path'|'status'>&{name?:string},busy?:boolean){
+function progressLabel(spec:Spec,event:Omit<RunEvent,'name'>&{name?:string},busy?:boolean){
   const node=spec.nodes?.find(n=>n.id===event.node_path[0])
-  const group=event.status==='skipped'?undefined:node?.loop?.group
+  const reason=roundEventText(event,busy)
+  const group=event.status==='skipped'&&!reason?undefined:node?.loop?.group
   const downstream=event.iteration&&node&&!group&&(node.loop?.count??1)===1?true:undefined
   const waiting=group&&event.status==='loop_wait'
   const label=[event.node_path.join(' / ')||'任务',group&&loopGroupLabel(group),
     group&&!waiting&&'组内',downstream&&'下游',!waiting&&event.name,
     event.iteration&&'第 '+event.iteration+' 轮'].filter(Boolean).join(' · ')
-  const status=busy&&event.status==='loop_wait'?'等待下一轮':
-    busy===false&&['running','paused','waiting'].includes(event.status)?'已中止':state[event.status]??event.status
+  const status=reason??(busy&&event.status==='loop_wait'?'等待下一轮':
+    busy===false&&['running','paused','waiting'].includes(event.status)?'已中止':state[event.status]??event.status)
   return {label,group,downstream,status}
 }
 
@@ -61,7 +62,8 @@ function Events({spec,events,busy}:{spec:Spec;events:RunEvent[];busy:boolean}){
     <div aria-live="polite">
       {events.map(e=>{
         const {label,group,downstream,status}=progressLabel(spec,e,busy)
-        return <details key={JSON.stringify(e.node_path)} data-status={e.status} data-group={group} data-downstream={downstream}>
+        return <details key={JSON.stringify(e.node_path)} data-status={e.status} data-group={group} data-downstream={downstream}
+          data-no-output={e.no_output} data-condition-unmet={e.condition_unmet} data-round-ended={e.round_ended}>
           <summary><span>{label}</span>
             {e.duration_ms!==undefined&&<small>{e.duration_ms} ms</small>}
             <b>{status}</b>
@@ -92,10 +94,11 @@ function History({spec}:{spec:Spec}){
     {runs?.map(run=>{
       const root=run.events.find(e=>!e.node_path.length)
       return <details key={run.id}>
-        <summary>{new Date(run.at).toLocaleString()} · {root?state[root.status]??root.status:'已中断'} {root?.duration_ms!==undefined&&' · '+root.duration_ms+' ms'}</summary>
+        <summary>{new Date(run.at).toLocaleString()} · {root?roundEventText(root)??state[root.status]??root.status:'已中断'} {root?.duration_ms!==undefined&&' · '+root.duration_ms+' ms'}</summary>
         {run.events.map(e=>{
           const {label,group,downstream,status}=progressLabel(spec,e)
-          return <p key={JSON.stringify(e.node_path)} title={e.uuid} data-status={e.status} data-group={group} data-downstream={downstream}>
+          return <p key={JSON.stringify(e.node_path)} title={e.uuid} data-status={e.status} data-group={group} data-downstream={downstream}
+            data-no-output={e.no_output} data-condition-unmet={e.condition_unmet} data-round-ended={e.round_ended}>
             {label} · {status}
             {e.duration_ms!==undefined&&' · '+e.duration_ms+' ms'} {e.error_code&&' · '+(reasons[e.error_code]??e.error_code)}
             {e.script_line&&' · 第 '+e.script_line+' 行'} {e.input_count!==undefined&&' · 输入 '+e.input_count+' 项'} {e.output_count!==undefined&&' · 输出 '+e.output_count+' 项'}
@@ -135,8 +138,10 @@ export function Run({spec,local,close,draft=false,onResidentStarted,...proposed}
   const selected=children?.[start]
   const history=Object.values(events)
   const preparing=history.length===1&&history[0].status==='preparing'
-  const betweenRounds=history.some(e=>e.status==='loop_wait')&&
-    !history.some(e=>e.node_path.length&&['running','waiting','paused'].includes(e.status))
+  const noResult=history.some(e=>!e.node_path.length&&e.status==='success'&&e.no_output===true)
+  const waits=history.filter(e=>e.status==='loop_wait').map(e=>roundEventText(e,true)??'等待下一轮…')
+  const betweenRounds=waits.length&&!history.some(e=>e.node_path.length&&['running','waiting','paused'].includes(e.status))
+    ?(waits.every(text=>text===waits[0])?waits[0]:'等待下一轮…'):undefined
   useEffect(()=>{
     if(!error)return
     const field=Array.from(dialog.current?.querySelectorAll<HTMLElement>('.input-field')??[]).find(el=>{
@@ -152,13 +157,7 @@ export function Run({spec,local,close,draft=false,onResidentStarted,...proposed}
       inspect(data.items)
       setNames(Object.fromEntries(data.items.map(m=>[key(m),m.name])))
     }).catch(e=>fail(String(e)))
-    return window.workflow?.onProgress?.(e=>{
-      const k=JSON.stringify(e.node_path)
-      setEvents(old=>{
-        const fresh=['running','waiting','paused'].includes(e.status)||old[k]?.iteration!==e.iteration
-        return {...old,[k]:fresh?e:{...old[k],...e,error_code:e.error_code}}
-      })
-    })
+    return window.workflow?.onProgress?.(e=>setEvents(old=>updateTrace(old,e)))
   },[])
   useEffect(()=>{
     if(local&&(loops.length||mode!=='all')&&!Object.keys(names).length){
@@ -254,9 +253,10 @@ export function Run({spec,local,close,draft=false,onResidentStarted,...proposed}
       {loops.map(loop=><p key={loop.nodes[0].id} data-group={loop.group}>
         {loopScheduleName(loop,names)} · {loop.count?loop.count+' 轮':background?'持续循环':'调试 1 轮'} · 间隔 {loop.interval_seconds} 秒
       </p>)}
-      {loops.some(loop=>loop.group)&&<p>组内流程按依赖各执行一次，全组完成后再执行组外下游。</p>}
-      <p>每轮都会执行相连的下游流程，包括写文件、发送消息等操作。请检查去重规则。</p>
-      {background&&<p>{local?'循环间隔从下游处理完毕时算起。可在「长期运行助手」查看和停止。':'持续循环仅支持在本机创建的助手。'}</p>}
+      {loops.some(loop=>loop.group)&&<p>组内按依赖执行，整组结束后再处理组外下游。</p>}
+      {spec.nodes?.some(n=>n.end_round&&(!scope||scope.active.has(n.id)))&&<p>命中「本轮结束」只结束当前轮次。还有下一轮时，按原间隔从循环起点重新执行。</p>}
+      <p>默认跳过本轮无产出的相关下游。设置了分支条件的连线按条件执行。{loops.some(loop=>loop.count>0)&&'空轮也计入次数。'}写文件、发送消息等操作可能重复执行，请检查去重规则。</p>
+      {background&&<p>{local?'请在「长期运行助手」查看并手动停止持续循环。':'持续循环仅支持在本机创建的助手。'}</p>}
     </div>}
     {nodes.length>0&&<div className="debug-mode">
       <label>执行范围<select value={mode} disabled={busy} onChange={e=>choose(e.target.value as Mode,start)}>
@@ -266,7 +266,7 @@ export function Run({spec,local,close,draft=false,onResidentStarted,...proposed}
         {nodes.map(n=><option key={n.id} value={n.id}>{n.id} · {names[key(n)]??children?.[n.id]?.name??'读取名称中…'}</option>)}
       </select></label>}
     </div>}
-    {mode==='from'&&<p className="debug-help">只执行起点及其下游。{target?.loop?.group&&'同组上游也会跳过。'}请填写整套入参、起点的实际输入，以及后续仍需引用的已跳过节点输出。</p>}
+    {mode==='from'&&<p className="debug-help">只执行起点及其下游。{target?.loop?.group&&'同组上游也会跳过。'}{target?.conditions&&'起点忽略自身分支条件。'}请填写整套入参、起点的实际输入，以及后续仍需引用的已跳过节点输出。</p>}
     {mode!=='only'&&<Inputs schema={spec.input_schema} value={raw} onEdit={()=>{taskEdited.current=true}} onChange={setRaw} disabled={busy}/>}
     {mode!=='all'&&(selected&&children?<div className="debug-fields">
       <Inputs key={start} title={start+' · '+selected.name+' 输入'} schema={selected.input_schema} value={childRaw} onEdit={markNode} onChange={setChildRaw} disabled={busy}/>
@@ -275,14 +275,16 @@ export function Run({spec,local,close,draft=false,onResidentStarted,...proposed}
     </div>:!error&&<p role="status">正在读取节点参数…</p>)}
     {!busy&&<label className="single-step"><input type="checkbox" checked={single} onChange={e=>setSingle(e.target.checked)}/>单步调试<small>开始时暂停，每次放行一个步骤</small></label>}
     {result&&<><h3><CircleCheck/>运行结果</h3>
-      {result.files.map(file=><ResultFile key={file.field} file={file}/>)}
-      <pre>{result.text}</pre></>}
+      {noResult?<p role="status">本轮无产出</p>:<>
+        {result.files.map(file=><ResultFile key={file.field} file={file}/>)}
+        <pre>{result.text}</pre>
+      </>}</>}
     <Events spec={spec} events={history} busy={busy}/>
     {error&&<div ref={errorBox} className="error" role="alert">{error}</div>}
     {attempted&&!background&&!busy&&<p className="retry-warning">已完成的操作不会回滚。再次运行前，请检查是否会重复写入数据。</p>}
     {!busy&&<History spec={spec}/>}
     <footer>
-      {busy&&background?<span role="status">正在启动循环…</span>:busy?<><span role="status" className="grow">{cancelling?'正在取消…':!history.length?'等待确认…':preparing?'正在检查并准备运行环境…':paused?'已暂停新步骤':betweenRounds?'等待下一轮…':'正在执行…'}</span>
+      {busy&&background?<span role="status">正在启动循环…</span>:busy?<><span role="status" className="grow">{cancelling?'正在取消…':!history.length?'等待确认…':preparing?'正在检查并准备运行环境…':paused?'已暂停新步骤':betweenRounds??'正在执行…'}</span>
         <button disabled={sending||cancelling||!history.length} onClick={()=>control('cancel')}><Square/>取消运行</button>
         <button disabled={sending||cancelling||!history.length} onClick={()=>control(paused?'resume':'pause')}>{paused?<><Play/>继续</>:<><Pause/>暂停</>}</button>
         {paused&&<button className="primary" disabled={sending||cancelling||!history.some(e=>e.status==='paused')} onClick={()=>control('step')}><SkipForward/>下一步</button>}

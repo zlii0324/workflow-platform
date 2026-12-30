@@ -30,6 +30,7 @@ dialog.resident-dialog{width:min(680px,92vw);min-width:0;padding:20px 24px 0;scr
 .resident-dialog footer{position:sticky;bottom:0;background:white;margin-top:12px;padding:12px 0;border-top:1px solid var(--line)}
 .resident-events{list-style:none;margin:8px 0;max-height:min(38vh,320px);overflow:auto;padding:8px 12px;border-radius:var(--radius);background:var(--page);line-height:1.8}
 .resident-events li[data-status=loop_wait],.resident-grid td[data-status=loop_wait]{color:var(--accent);font-weight:600}
+.resident-grid td:is([data-no-output=true],[data-condition-unmet=true],[data-round-ended=true]){white-space:normal;font-size:12px}
 @media(max-height:760px){
   nav:has(.resident-link){gap:4px;padding-block:12px}
   nav:has(.resident-link)>small{padding-top:12px}

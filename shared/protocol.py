@@ -3,6 +3,7 @@
 import ast
 import hashlib
 import json
+import math
 import re
 from uuid import UUID
 
@@ -204,6 +205,52 @@ def validate_loop(kind, node):
         )
 
 
+def validate_conditions(kind, node, outputs):
+    """One typed predicate per incoming assistant edge. Never evaluate script text."""
+    if "conditions" not in node:
+        return
+    rules = node["conditions"]
+    ensure(kind == "assistant" and isinstance(rules, dict), "只能在助手的流程连线上设置条件")
+    for parent, rule in rules.items():
+        ensure(parent in node.get("depends_on", []) and parent in outputs, "条件缺少对应的前驱连线")
+        _validate_rule(rule, outputs[parent])
+
+
+def _validate_rule(rule, field):
+    ensure(isinstance(rule, dict) and not set(rule) - {"op", "path", "value"}, "分支条件无效")
+    op = rule.get("op")
+    ensure(op in ("always", "empty", "not_empty", "eq", "ne"), "分支判断方式无效")
+    compare = op in ("eq", "ne")
+    ensure(compare == ("value" in rule) and (op != "always" or "path" not in rule),
+           "分支条件参数无效")
+    if "path" not in rule and not compare:
+        return
+    path = rule.get("path")
+    ensure(isinstance(path, str) and path.startswith("/"), "请选择要判断的输出字段")
+    sensitive = _secret(field)
+    for name in path[1:].split("/"):
+        field = field.get("properties", {}).get(name)
+        ensure(field is not None, "条件引用了不存在的输出字段")
+        sensitive = sensitive or _secret(field)
+    if compare:
+        ensure(not sensitive, "敏感字段只能判空")
+        value, ty = rule["value"], field["type"]
+        valid = (
+            (ty == "string" and isinstance(value, str) and len(value) <= 1024)
+            or (ty == "boolean" and type(value) is bool)
+            or (ty == "integer" and type(value) is int and abs(value) < 2**53)
+            or (ty == "number" and (type(value) is float and math.isfinite(value)
+                                    or type(value) is int and abs(value) < 2**53))
+        )
+        ensure(valid and not file_format(field), "分支比较值与字段类型不符")
+
+
+def _secret(field):
+    ui = field.get("x-ui")
+    return (field.get("x-sensitive") or field.get("writeOnly") or field.get("x-data-type") == "secret"
+            or isinstance(ui, dict) and ui.get("widget") in ("password", "credential"))
+
+
 def loop_units(nodes):
     """Index each unit by its first member in graph order, including singletons."""
     units, leaders = {}, {}
@@ -243,6 +290,25 @@ def group_dependencies(nodes, dependencies):
         ensure(ready, "循环组与组外节点形成环路，请调整分组或连线")
         done.update(ready)
     return expanded
+
+
+def loop_scope(members, dependencies, active):
+    """Include the downstream graph, observing expanded group barriers."""
+    scope = set(members)
+    while downstream := {k for k in active if k not in scope and dependencies[k] & scope}:
+        scope.update(downstream)
+    return scope
+
+
+def validate_round_ends(kind, nodes, outputs, dependencies):
+    targets = [node for node in nodes if "end_round" in node]
+    if not targets:
+        return
+    roots = [n["id"] for n in nodes if n.get("loop", {}).get("count", 1) != 1]
+    repeated = loop_scope(roots, dependencies, outputs)
+    for node in targets:
+        ensure(kind == "assistant" and node["id"] in repeated, "只能在助手循环内连到本轮结束")
+        _validate_rule(node["end_round"], outputs[node["id"]])
 
 
 def validate(spec, resolve):
@@ -365,6 +431,7 @@ def validate(spec, resolve):
         "节点数量不合法",
     )
     prior = {}
+    outputs = {}
 
     def binding(b, goal, can_use):
         src = b["source"]
@@ -428,14 +495,16 @@ def validate(spec, resolve):
             and set(deps) <= prior.keys(),
             "依赖必须按拓扑序定义",
         )
+        validate_conditions(kind, node, outputs)
         connect(
             node.get("bindings", {}),
             child["input_schema"],
             prior if kind == "workflow" else set(deps),
         )
         prior[nid] = child
-    if kind == "assistant":
-        group_dependencies(nodes, {n["id"]: set(n.get("depends_on", [])) for n in nodes})
+        outputs[nid] = child["output_schema"]
+    dependencies = group_dependencies(nodes, {n["id"]: set(n.get("depends_on", [])) for n in nodes})
+    validate_round_ends(kind, nodes, outputs, dependencies)
     connect(spec.get("outputs", {}), spec["output_schema"], prior)
 
 

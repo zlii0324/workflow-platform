@@ -1,12 +1,14 @@
-import {loopGroupError} from './loopGroups.ts'
-import {fileOptions} from './inputModel.ts'
-import type {Binding,Property,Ref,Schema,Spec,WorkflowLoop} from './model.ts'
+import {loopGroupError,loopScope} from './loopGroups.ts'
+import {fileOptions,secret} from './inputModel.ts'
+import type {Binding,BranchCondition,Property,Ref,Schema,Spec,WorkflowLoop} from './model.ts'
 
 export {loopScope,loopGroupError} from './loopGroups.ts'
 export {debugScope,loopSchedules,loopScheduleName} from './debug.ts'
 
 export type Card=Ref & {
   id:string;x:number;y:number;depends_on:string[];bindings:Record<string,Binding>;confirm_required?:boolean;loop?:WorkflowLoop
+  conditions?:Record<string,BranchCondition>
+  end_round?:BranchCondition
 }
 type Field=Property & {
   title?:string
@@ -19,6 +21,42 @@ type Layer='workflow'|'assistant'
 const fieldName=/^[a-z_][a-z0-9_]*$/
 const properties=(s:Schema)=>s.properties??{}
 const sensitive=(p:Field)=>!!p['x-sensitive']||p['x-data-type']==='secret'
+
+function checkConditions(c:Card,kind:Layer,index:Map<string,Spec>){
+  if(c.conditions===undefined)return
+  if(kind!=='assistant'||!c.conditions||typeof c.conditions!=='object'||Array.isArray(c.conditions))
+    throw Error('只能在助手流程之间设置分支条件。')
+  for(const [id,rule] of Object.entries(c.conditions)){
+    const label=id+' → '+c.id
+    if(!c.depends_on.includes(id))throw Error(label+' 的条件缺少对应连线。')
+    checkRule(rule,index.get(id)!.output_schema,label)
+  }
+}
+
+function checkRule(rule:BranchCondition,schema:Schema,label:string){
+  if(!rule||!['always','empty','not_empty','eq','ne'].includes(rule.op)||
+    Object.keys(rule).some(k=>!['op','path','value'].includes(k)))throw Error(label+' 的分支条件无效。')
+  const compare=rule.op==='eq'||rule.op==='ne'
+  if(compare!==Object.hasOwn(rule,'value')||rule.op==='always'&&Object.hasOwn(rule,'path'))
+    throw Error(label+' 的条件参数无效。')
+  if(!Object.hasOwn(rule,'path')&&!compare)return
+  const path=rule.path
+  if(typeof path!=='string'||!path.startsWith('/'))throw Error(label+' 请选择要判断的字段。')
+  let field:Field={...schema,description:'输出'}
+  if(compare&&secret(field))throw Error(label+' 的敏感字段只支持判空。')
+  for(const part of path.slice(1).split('/')){
+    if(!fieldName.test(part)||!Object.hasOwn(field.properties??{},part))
+      throw Error(label+' 的条件字段不存在，请重新选择。')
+    field=field.properties![part]
+    if(compare&&secret(field))throw Error(label+' 的敏感字段只支持判空。')
+  }
+  if(!compare)return
+  const v=rule.value
+  const valid=field.type==='boolean'?typeof v==='boolean':field.type==='string'?typeof v==='string'&&[...v].length<=1024:
+    field.type==='integer'?Number.isSafeInteger(v):field.type==='number'&&Number.isFinite(v)&&
+      (!Number.isInteger(v)||Number.isSafeInteger(v))
+  if(fileOptions(field)||!valid)throw Error(label+' 的比较值与字段类型不符。')
+}
 
 function ordered(kind:Layer,cards:Card[],parts:Spec[]){
   if(!cards.length)throw Error('请至少添加一个节点。')
@@ -49,6 +87,7 @@ function ordered(kind:Layer,cards:Card[],parts:Spec[]){
       if(!index.has(id))throw Error(c.id+' 引用了不存在的前驱 '+id+'。')
       used.add(id)
     }
+    checkConditions(c,kind,index)
   }
   // Stable topological order keeps independent branches in their canvas insertion order.
   const sorted:Card[]=[],done=new Set<string>()
@@ -62,6 +101,11 @@ function ordered(kind:Layer,cards:Card[],parts:Spec[]){
     throw Error('流程须连成一条单链，不能并行、分叉或存在孤立节点。')
   const issue=loopGroupError(cards)
   if(issue)throw Error(issue)
+  const {repeated}=loopScope(cards)
+  for(const c of cards)if(c.end_round!==undefined){
+    if(kind!=='assistant'||!repeated.has(c.id))throw Error(c.id+' 只有在循环范围内才可连到本轮结束。')
+    checkRule(c.end_round,index.get(c.id)!.output_schema,c.id+' → 本轮结束')
+  }
   return {index,sorted,ends:sorted.filter(c=>!used.has(c.id))}
 }
 
@@ -222,7 +266,9 @@ export function compileGraph(kind:Layer,cards:Card[],parts:Spec[]):Pick<Spec,'no
     }
     const bindings=Object.fromEntries(Object.entries(properties(spec)).map(([name,p])=>[name,bind(name,p)]))
     return {id:c.id,uuid:c.uuid,version:c.version,x:c.x,y:c.y,depends_on:[...c.depends_on],bindings,
-      confirm_required:!!c.confirm_required,...(c.loop?{loop:{...c.loop}}:{})}
+      confirm_required:!!c.confirm_required,...(c.loop?{loop:{...c.loop}}:{}),
+      ...(c.end_round?{end_round:{...c.end_round}}:{}),
+      ...(c.conditions&&Object.keys(c.conditions).length?{conditions:structuredClone(c.conditions)}:{})}
   })
   const counts=new Map<string,number>()
   for(const {id} of ends)for(const name of Object.keys(properties(index.get(id)!.output_schema)))

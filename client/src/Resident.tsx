@@ -3,6 +3,7 @@ import {Activity,RefreshCw,Radio,X} from 'lucide-react'
 import {RequiredMark} from './RequiredMark.tsx'
 import {Inputs,validateInputs} from './Inputs.tsx'
 import {key,kinds,ref,loopGroupLabel,type Spec} from './model.ts'
+import {roundEventText} from './debug.ts'
 import {useSession,type ResidentJob as Job} from './session.tsx'
 import {confirmAction} from './confirm.ts'
 import './resident.css'
@@ -27,10 +28,11 @@ function schedule(job:Job){
 }
 function eventText(event:Job['events'][number]){
   const group=event.group&&loopGroupLabel(event.group)
-  if(event.status==='loop_wait')return '等待下一轮 · 第 '+event.iteration+' 轮完成 · '+(group||event.name)
+  const status=roundEventText(event,true)
+  if(event.status==='loop_wait')return (status??'等待下一轮')+' · 第 '+event.iteration+' 轮完成 · '+(group||event.name)
   const role=group?group+' · 组内 · ':event.downstream?'下游 · ':''
   return role+event.name+(event.iteration?' · 第 '+event.iteration+' 轮':'')+
-    ' · '+(events[event.status]??event.status)+(event.error?' · '+event.error:'')
+    ' · '+(status??events[event.status]??event.status)+(event.error?' · '+event.error:'')
 }
 
 // A delayed list reply must not roll back a newer event, even after navigating away.
@@ -110,13 +112,16 @@ export function Residents({jobs,openLibrary}:BoardProps){
           <thead><tr>{['助手名称','状态','循环流程或监听步骤','已运行时长','最近状态','操作'].map(name=><th key={name}>{name}</th>)}</tr></thead>
           <tbody>{jobs.active.map(job=>{
             const id=key(job),label=schedule(job)
-            const last=job.events.length?eventText(job.events[0]):'—'
+            const current=job.events[0],last=current?eventText(current):'—'
             return <tr key={id}>
               <th scope="row" title={job.name}>{job.name}</th>
               <td><Badge job={job}/></td>
               <td title={label}>{label}</td>
               <td>{duration(job,now)}</td>
-              <td title={last} data-status={job.events[0]?.status} data-group={job.events[0]?.group} data-downstream={job.events[0]?.downstream}>{last}</td>
+              <td title={last} data-status={current?.status} data-group={current?.group} data-downstream={current?.downstream}
+                data-no-output={current?.no_output} data-condition-unmet={current?.condition_unmet} data-round-ended={current?.round_ended}>
+                {current?roundEventText(current,true)??last:last}
+              </td>
               <td><div className="resident-actions">
                 <button onClick={()=>show(id)}>详情</button>
                 <button disabled={!!pending||job.status==='stopping'} className="resident-stop" onClick={()=>stop(job)}>{pending===id?'停止中…':'停止'}</button>
@@ -226,12 +231,14 @@ function Detail({job,now,close}:{job:Job;now:number;close:()=>void}){
     <h3>{job.name} <Badge job={job}/></h3>
     {job.step?<p>{schedule(job)}</p>:<div className="resident-schedule">
       {job.loops?.map((flow,i)=><p key={i} data-group={flow.group}>{loopText(flow)}</p>)}
+      {job.events.some(e=>e.round_ended)&&<p>「本轮结束」后会按原间隔从循环起点重新执行。要结束持续循环，请在列表点击「停止」。</p>}
     </div>}
     <p>已运行 {duration(job,now)}　启动时间 {date(job.startedAt)}</p>
     <p>最近更新 {date(job.updatedAt)}</p>
     <h4>本次任务事件</h4>
     {job.events.length?<ol className="resident-events">{job.events.map((event,i)=>
-      <li key={i} data-status={event.status} data-group={event.group} data-downstream={event.downstream}>{date(event.at)} · {eventText(event)}</li>
+      <li key={i} data-status={event.status} data-group={event.group} data-downstream={event.downstream}
+        data-no-output={event.no_output} data-condition-unmet={event.condition_unmet} data-round-ended={event.round_ended}>{date(event.at)} · {eventText(event)}</li>
     )}</ol>:<p>当前没有任务事件。</p>}
     <footer><button onClick={close}>关闭详情</button></footer>
   </dialog>
