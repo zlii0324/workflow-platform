@@ -139,6 +139,7 @@ function restoreNodes(nodes,original){
     const i=remaining.findIndex(c=>ref(c)===ref(n))
     if(i>=0)return remaining.splice(i,1)[0]
   })
+  if(remaining.some(n=>n.exit_loop))invalid('修订将移除退出循环条件，请先在助手画布核对。')
   const ids=new Map(nodes.map((n,i)=>{
     let id=matches[i]?.id
     if(!id){
@@ -155,6 +156,7 @@ function restoreNodes(nodes,original){
       // The model never sees branch values. Do not silently turn a guarded
       // workflow into an unconditional one when accepting a revised graph.
       if(prev.end_round)n.end_round={...prev.end_round}
+      if(prev.exit_loop)n.exit_loop={...prev.exit_loop}
       if(prev.conditions){
         if(Object.keys(prev.conditions).some(id=>!depends_on.includes(id)))
           invalid('修订将断开原有条件连线，请在画布上确认并调整分支。')
@@ -193,6 +195,7 @@ function originalConstant(original,node,field,binding){
 function originalConditions(original,node){
   const previous=original?.nodes?.find(n=>n.id===node.id&&ref(n)===ref(node))
   return isDeepStrictEqual(previous?.conditions,node.conditions)&&isDeepStrictEqual(previous?.end_round,node.end_round)
+    &&isDeepStrictEqual(previous?.exit_loop,node.exit_loop)
 }
 
 function revisionRule(kind,source){
@@ -200,6 +203,6 @@ function revisionRule(kind,source){
     (kind!=='step'?'original.nodes 为已有编排。依照原有顺序、连接、候选编号和参数映射，只调整明确要求的部分。':
       source?'original.code 是经用户核对的原始代码。除非明确要求，保持现有字段名、类型及业务逻辑。':
       'original 只列出原版输入输出的类型与必填性，未提供原始源码。按用户描述实现，若缺少关键业务逻辑可在允许提问的首轮询问。')+
-    (kind==='assistant'?'未要求改变循环时，复用节点省略 loop，平台沿用原设置和分组。修改时只填写指定字段，同组次数和间隔同步更新。加入已有循环组沿用 original 中的 group，新组使用未占用的编号。仅在明确要求关闭循环或移出组时对相应节点返回 loop:null。关闭整组时所有成员都填 loop:null。':'')
+    (kind==='assistant'?'未要求改变循环时，复用节点省略 loop，平台沿用原间隔和分组。修改时只填写指定字段，同组间隔同步更新。加入已有循环组沿用 original 中的 group，新组使用未占用的编号。仅在明确要求关闭循环或移出组时对相应节点返回 loop:null。关闭整组时所有成员都填 loop:null。':'')
 }
 module.exports={loadRevision,selectRows,revisionData,restoreNodes,originalConstant,originalConditions,revisionRule}

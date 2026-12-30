@@ -120,12 +120,14 @@ async function localSettings(req,admin,dir,authorize){
   return {reconnect}
 }
 const {createResidents,reviewLoops,progressFlags}=require('./residents.cjs')
-function loopNotice({loops,hasRoundEnd},background){
-  if(!loops.length)return ''
+function loopNotice({loops,hasRoundEnd,hasLoopExit},background){
+  if(!loops.length&&!hasLoopExit)return ''
   const schedule=loops.map(row=>row.name+' · '+(row.count?row.count+' 轮':background?'持续循环':'调试 1 轮')+
     ' · 间隔 '+row.interval_seconds+' 秒')
   if(loops.some(row=>row.group))schedule.push('组内按依赖执行，整组结束后再处理组外下游。')
-  if(hasRoundEnd)schedule.push('命中「本轮结束」只结束当前轮次。还有下一轮时，按原间隔从循环起点重新执行。')
+  if(hasLoopExit)schedule.push('任一退出条件满足时，跳过尚未开始的流程。已启动的并行流程结束后，整个助手退出循环。')
+  else if(background&&loops.some(row=>!row.count))schedule.push('未设置退出条件，助手将持续循环，直到手动停止。')
+  if(hasRoundEnd)schedule.push('「本轮结束」只跳过本轮剩余流程，不会退出循环。')
   schedule.push('默认跳过本轮无产出的相关下游。设置了分支条件的连线按条件执行。'+(loops.some(row=>row.count)?'空轮也计入次数。':'')+
     '写文件、发送消息等操作可能重复执行，请检查去重规则。')
   return schedule.join('\n')+'\n'
@@ -136,13 +138,13 @@ const residents=createResidents({
   }),
   publish:jobs=>{if(win&&!win.isDestroyed())win.webContents.send('wf:residents',jobs)},
   confirmStep,
-  async confirmStart({name,loops,hasRoundEnd,step,items}){
+  async confirmStart({name,loops,hasRoundEnd,hasLoopExit,step,items}){
     const schedule=step?'仅「'+step.name+'」可持续执行，其他步骤保留超时限制。':
-      '所有步骤均保留超时限制。请在「长期运行助手」手动停止持续循环。'
+      '所有步骤均保留超时限制。可在「长期运行助手」中手动停止。'
     const capabilities=[...new Set(items.flatMap(i=>i.capabilities||[]))]
     const answer=await dialog.showMessageBox(win,{type:'warning',title:'启动长期运行助手',
       message:'允许「'+name+'」在后台运行？',
-      detail:schedule+'\n'+loopNotice({loops,hasRoundEnd},true)+'本次授权覆盖整个助手及所有循环轮次。\n声明的能力：'+(capabilities.join('、')||'无')+
+      detail:schedule+'\n'+loopNotice({loops,hasRoundEnd,hasLoopExit},true)+'本次授权覆盖整个助手及所有循环轮次。\n声明的能力：'+(capabilities.join('、')||'无')+
         '\n脚本拥有本机用户权限。请先核对代码和资源占用。客户端打开期间会自动续期。手动停止、退出账号或关闭窗口时任务结束，不会自动重启。',
       buttons:['取消','确认启动'],defaultId:0,cancelId:0,noLink:true})
     return answer.response===1
@@ -320,7 +322,8 @@ async function confirmStep(event) {
 
 function foregroundProgress(event){
   const {status,execution_id,node_path,uuid,version,name,iteration,at,duration_ms}=event
-  if(status!=='skipped'&&status!=='loop_wait'&&!event.no_output&&!event.round_ended&&!event.condition_unmet)return event
+  if(status!=='skipped'&&status!=='loop_wait'&&status!=='loop_exit'&&!event.loop_exited&&
+    !event.no_output&&!event.round_ended&&!event.condition_unmet)return event
   // Skip and interval notifications carry metadata only, never the values
   // used by a branch condition or a previous round's output.
   return {status,execution_id,node_path,uuid,version,name,iteration,at,duration_ms,...progressFlags(event)}

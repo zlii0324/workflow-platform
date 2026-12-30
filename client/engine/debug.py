@@ -158,6 +158,7 @@ def history(directory, version):
         "no_output",
         "condition_unmet",
         "round_ended",
+        "loop_exited",
         "error_code",
         "script_line",
         "input_count",

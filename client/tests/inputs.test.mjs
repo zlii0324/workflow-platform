@@ -83,12 +83,22 @@ test('空轮等待、分支未命中、普通调试跳过和最终无产出显�
 
 test('连到本轮结束时说明跳过原因，历史不把已停止任务显示为仍在等待',()=>{
   const end={status:'loop_wait',round_ended:true}
-  assert.equal(roundEventText(end,true),'命中结束条件，等待下一轮')
-  assert.equal(roundEventText({...end,no_output:true},true),'命中结束条件，本轮无产出，等待下一轮')
-  assert.equal(roundEventText({...end,no_output:true}),'命中结束条件，本轮无产出')
+  assert.equal(roundEventText(end,true),'命中本轮结束条件，等待下一轮')
+  assert.equal(roundEventText({...end,no_output:true},true),'命中本轮结束条件，本轮无产出，等待下一轮')
+  assert.equal(roundEventText({...end,no_output:true}),'命中本轮结束条件，本轮无产出')
   assert.equal(roundEventText({...end,status:'skipped',no_output:true}),'已跳过（本轮已结束）')
   assert.equal(roundEventText({...end,status:'success',no_output:true}),'完成（本轮无产出）')
   assert.equal(roundEventText({...end,round_ended:'private-data'},true),undefined)
+})
+
+test('退出条件区分触发流程、已跳过流程和最终状态，且不继承预览值',()=>{
+  const event={status:'loop_exit',loop_exited:true,node_path:['check'],iteration:2}
+  assert.equal(roundEventText(event,true),'命中退出条件')
+  assert.equal(roundEventText({...event,status:'skipped',round_ended:true}),'已跳过（退出循环）')
+  assert.equal(roundEventText({...event,status:'success',no_output:true}),'已按条件退出循环')
+  assert.equal(roundEventText({status:'success',loop_exited:'private-value'}),undefined)
+  const trace=updateTrace({},{...event,status:'success',loop_exited:undefined,outputs:'private-value'})
+  assert.deepEqual(Object.values(updateTrace(trace,event)),[event])
 })
 
 test('被跳过的流程及步骤不会显示上一轮预览，独立分支仍可查看',()=>{
@@ -96,7 +106,7 @@ test('被跳过的流程及步骤不会显示上一轮预览，独立分支仍�
   for(const node_path of [['parse'],['parse','step'],['parse-other','step']]){
     trace=updateTrace(trace,{node_path,status:'success',iteration:1,outputs:{result:'previous'}})
   }
-  for(const reason of [{no_output:true},{condition_unmet:true},{round_ended:true}]){
+  for(const reason of [{no_output:true},{condition_unmet:true},{round_ended:true},{loop_exited:true}]){
     const skipped={node_path:['parse'],status:'skipped',iteration:2,...reason}
     const current=updateTrace(trace,skipped)
     assert.deepEqual(Object.values(current),[skipped,trace['["parse-other","step"]']])

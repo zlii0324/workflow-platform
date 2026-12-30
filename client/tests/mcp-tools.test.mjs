@@ -194,7 +194,7 @@ test('MCP 创建、仅校验和描述均展示实际循环参数，普通下游�
   assert.deepEqual(nodes[1].bindings.text,{source:'node',node:'n1',path:'/result'})
   assert.match(state.reviews.at(-1).detail,/持续循环.*10 秒.*无产出时自动跳过依赖该结果的下游流程/)
   assert.equal(state.runs.length,0)
-  for(const loop of [null,true,{count:10001},{count:1.5},{interval_seconds:0},{extra:true}])
+  for(const loop of [null,true,{count:1},{count:10001},{count:1.5},{interval_seconds:0},{extra:true}])
     await assert.rejects(send('create_assistant',{...assistant,nodes:[{workflow:flow,...first,loop}]}))
   await assert.rejects(send('create_workflow',{...flow,nodes:[{step,...first,loop:{}}]}))
   assert.equal(state.writes.length,2)
@@ -202,11 +202,11 @@ test('MCP 创建、仅校验和描述均展示实际循环参数，普通下游�
 
 test('MCP 每个循环组只列出一次，独立循环仍用单个序号，审批展示所有组员',async()=>{
   const {state,send}=setup()
-  const loop={group:'g1',count:3,interval_seconds:15}
+  const loop={group:'g1',count:0,interval_seconds:15}
   const args={...assistant,nodes:[
-    {workflow:flow,...first,loop},{workflow:flow,...first,loop:{count:2}},{workflow:flow,...second,loop}
+    {workflow:flow,...first,loop},{workflow:flow,...first,loop:{count:0}},{workflow:flow,...second,loop}
   ]}
-  const expected=[{...loop,nodes:[1,3]},{node:2,count:2,interval_seconds:10}]
+  const expected=[{...loop,nodes:[1,3]},{node:2,count:0,interval_seconds:10}]
   const check=await send('create_assistant',{...args,validate_only:true})
   assert.deepEqual(check.loops,expected)
   assert.equal(state.writes.length,0)
@@ -214,13 +214,12 @@ test('MCP 每个循环组只列出一次，独立循环仍用单个序号，审�
   assert.deepEqual(saved.loops,expected)
   const detail=await send('describe_resource',{resource:saved.ref})
   assert.deepEqual(detail.loops,expected)
-  assert.equal(detail.can_run,true)
-  await send('run_assistant',{resource:saved.ref,inputs:{text:'text'}})
-  for(const review of state.reviews.slice(0,2)){
-    assert.equal(review.detail.match(/循环组/g).length,1)
-    assert.match(review.detail,/循环组 g1（流程 1、3） 循环 3 次，间隔 15 秒/)
-    assert.match(review.detail,/流程 2 循环 2 次，间隔 10 秒/)
-  }
+  assert.equal(detail.can_run,false)
+  const [review]=state.reviews
+  assert.equal(review.detail.match(/循环组/g).length,1)
+  assert.match(review.detail,/循环组 g1（流程 1、3） 持续循环，间隔 15 秒/)
+  assert.match(review.detail,/流程 2 持续循环，间隔 10 秒/)
+  assert.match(review.detail,/手动停止或满足退出条件/)
   const group={group:'g2'}
   const continuous=await send('create_assistant',{...assistant,nodes:[
     {workflow:flow,...first,loop:group},{workflow:flow,...second,loop:group}
@@ -238,7 +237,7 @@ test('MCP 在保存审批前拦截非法组名、单成员组、冲突设置和�
     await assert.rejects(create(node({group}),node({group})),{code:'INVALID_ARGUMENT'})
   const loop={group:'g1'}
   await assert.rejects(create(node(loop)),/循环组/)
-  await assert.rejects(create(node(loop),node({...loop,count:4})),/循环组/)
+  await assert.rejects(create(node(loop),node({...loop,interval_seconds:4})),/循环组/)
   await assert.rejects(create(node(loop),{workflow:flow,...second},node(loop,[2])),/相互依赖/)
   assert.equal(state.reviews.length,0)
   assert.equal(state.writes.length,0)
@@ -251,7 +250,9 @@ test('持续循环只能在桌面端启动，有限循环需展示运行范围�
   await assert.rejects(send('run_assistant',{resource,inputs:{text:'text'}}),{code:'REQUIRES_DESKTOP'})
   assert.equal(state.runs.length,0)
   assert.deepEqual(state.reviews.map(r=>r.action),['save'])
-  const finite=await send('create_assistant',{...assistant,nodes:[{...first,workflow:flow,loop:{count:3}},{...second,workflow:flow}]})
+  // Simulate loading a saved assistant created before counted loops were retired.
+  const finite=await send('create_assistant',{...assistant,nodes:[{...first,workflow:flow},{...second,workflow:flow}]})
+  state.rows.at(-1).nodes[0].loop={count:3,interval_seconds:10}
   state.outputs={}
   const result=await send('run_assistant',{resource:finite.ref,inputs:{text:'text'}})
   assert.deepEqual(result.outputs,{})

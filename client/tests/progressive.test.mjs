@@ -114,7 +114,7 @@ test('渐进式生成只在助手层保留循环组，组配置冲突时不请�
   const flow={...source,kind:'workflow',input_schema:schema({report:text}),output_schema:schema({result:text})}
   const {state,send}=await setup(t,'assistant',[source,flow])
   const pipeline=structuredClone(plan)
-  const loop={group:'daily_batch',count:2,interval_seconds:15}
+  const loop={group:'daily_batch',count:0,interval_seconds:15}
   pipeline.nodes[0].loop=loop
   pipeline.nodes.push({resource:'r1',...after(1),loop:{...loop,count:3}})
   await assert.rejects(send([pipeline]),/规划.*循环组/)

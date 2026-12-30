@@ -9,9 +9,9 @@ import {confirmAction} from './confirm.ts'
 import './resident.css'
 
 type Member=Pick<Spec,'uuid'|'version'|'kind'|'name'|'capabilities'|'dependencies'>
-const statuses={starting:'启动中',running:'运行中',waiting:'等待确认',stopping:'停止中',stopped:'已停止',completed:'已完成',failed:'失败'}
+const statuses={starting:'启动中',running:'运行中',waiting:'等待确认',exiting:'退出循环中',stopping:'停止中',stopped:'已停止',completed:'已完成',failed:'失败'}
 const events:Record<string,string>={...statuses,preparing:'准备环境',step_success:'步骤完成',step_failed:'步骤失败',success:'已完成',timeout:'已超时',cancelled:'已取消',skipped:'已跳过',paused:'已暂停'}
-const isActive=(job:Job)=>!job.endedAt&&(!!job.loops?.length||!!job.step)&&['starting','running','waiting','stopping'].includes(job.status)
+const isActive=(job:Job)=>!job.endedAt&&(!!job.loops?.length||!!job.step)&&['starting','running','waiting','exiting','stopping'].includes(job.status)
 const errorText=(e:unknown)=>e instanceof Error?e.message:'请求失败，请重试。'
 const date=(at:number)=>new Date(at).toLocaleString('zh-CN',{hour12:false})
 const scope='请保持客户端开启，最小化时也会自动续期。断网时已授权的任务可能继续运行。退出账号或关闭窗口会停止任务，下次登录不会自动重启。'
@@ -36,15 +36,18 @@ function eventText(event:Job['events'][number]){
 }
 
 // A delayed list reply must not roll back a newer event, even after navigating away.
-export function useResidents(){
+export function useResidents(notify?:(message:string)=>void){
   const {call}=useSession()
   const [active,set]=useState<Job[]>([]),[loading,busy]=useState(true),[error,fail]=useState('')
   const [failure,report]=useState('')
   const seq=useRef(0),previous=useRef<Job[]>([])
   function receive(list:Job[]){
-    const failed=list.find(item=>item.status==='failed'&&previous.current.some(job=>
+    const ended=list.filter(item=>item.endedAt&&previous.current.some(job=>
       key(item)===key(job)&&item.startedAt===job.startedAt))
+    const failed=ended.find(item=>item.status==='failed')
     if(failed)report('「'+failed.name+'」运行失败 · '+(failed.error||'执行异常')+'。请在助手库查看本机调试记录。')
+    const exited=ended.find(item=>item.status==='completed'&&item.loop_exited)
+    if(exited)notify?.('「'+exited.name+'」已满足退出条件，循环已结束。')
     previous.current=list.filter(isActive)
     set(previous.current)
   }
@@ -119,7 +122,8 @@ export function Residents({jobs,openLibrary}:BoardProps){
               <td title={label}>{label}</td>
               <td>{duration(job,now)}</td>
               <td title={last} data-status={current?.status} data-group={current?.group} data-downstream={current?.downstream}
-                data-no-output={current?.no_output} data-condition-unmet={current?.condition_unmet} data-round-ended={current?.round_ended}>
+                data-no-output={current?.no_output} data-condition-unmet={current?.condition_unmet}
+                data-round-ended={current?.round_ended} data-loop-exited={current?.loop_exited}>
                 {current?roundEventText(current,true)??last:last}
               </td>
               <td><div className="resident-actions">
@@ -231,14 +235,18 @@ function Detail({job,now,close}:{job:Job;now:number;close:()=>void}){
     <h3>{job.name} <Badge job={job}/></h3>
     {job.step?<p>{schedule(job)}</p>:<div className="resident-schedule">
       {job.loops?.map((flow,i)=><p key={i} data-group={flow.group}>{loopText(flow)}</p>)}
-      {job.events.some(e=>e.round_ended)&&<p>「本轮结束」后会按原间隔从循环起点重新执行。要结束持续循环，请在列表点击「停止」。</p>}
+      <p>{job.status==='exiting'?'已命中退出条件。等待已启动的流程结束，不再进入下一轮。':
+        job.hasLoopExit?'任一退出条件满足时，整个助手退出循环。也可在列表中点击「停止」。':
+        '未设置退出条件，助手将持续循环。可在列表中点击「停止」。'}</p>
+      {job.events.some(e=>e.round_ended)&&<p>「本轮结束」只跳过本轮剩余流程，不会退出循环。</p>}
     </div>}
     <p>已运行 {duration(job,now)}　启动时间 {date(job.startedAt)}</p>
     <p>最近更新 {date(job.updatedAt)}</p>
     <h4>本次任务事件</h4>
     {job.events.length?<ol className="resident-events">{job.events.map((event,i)=>
       <li key={i} data-status={event.status} data-group={event.group} data-downstream={event.downstream}
-        data-no-output={event.no_output} data-condition-unmet={event.condition_unmet} data-round-ended={event.round_ended}>{date(event.at)} · {eventText(event)}</li>
+        data-no-output={event.no_output} data-condition-unmet={event.condition_unmet}
+        data-round-ended={event.round_ended} data-loop-exited={event.loop_exited}>{date(event.at)} · {eventText(event)}</li>
     )}</ol>:<p>当前没有任务事件。</p>}
     <footer><button onClick={close}>关闭详情</button></footer>
   </dialog>

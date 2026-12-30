@@ -110,6 +110,7 @@ for(const kind of ['workflow','assistant']){
       {id:'old_b',...ref(second),x:500,y:90,confirm_required:false,depends_on:['old_a'],
         ...(kind==='assistant'?{loop:{count:0,interval_seconds:10},
           end_round:{op:'eq',path:'/private_output',value:'私有终止值'},
+          exit_loop:{op:'eq',path:'/private_output',value:'私有退出值'},
           conditions:{old_a:{op:'eq',path:'/private_output',value:'私有分支值'}}}:{}),
         bindings:{private_input:{source:'node',node:'old_a',path:'/private_output'},
           private_fixed:{source:'constant',value:'禁止外发常量'}}}
@@ -128,11 +129,16 @@ for(const kind of ['workflow','assistant']){
     state.answer={...metadata,nodes}
     const {value}=await send(p)
     assert.deepEqual(value.nodes,original.nodes)
-    assert.doesNotMatch(JSON.stringify(calls),/old_a|private_input|private_fixed|internal_alias|禁止外发常量|隐私默认值|私有分支值|私有终止值/)
+    assert.doesNotMatch(JSON.stringify(calls),/old_a|private_input|private_fixed|internal_alias|禁止外发常量|隐私默认值|私有分支值|私有终止值|私有退出值/)
     const full={...value,...compileGraph(kind,value.nodes,[first,second])}
     await validate(p,full)
     assert.deepEqual(checked[0].nodes,original.nodes)
     if(kind==='assistant'){
+      const unguarded=structuredClone(full)
+      delete unguarded.nodes[1].exit_loop
+      await assert.rejects(validate(p,unguarded),/分支条件/)
+      unguarded.nodes.pop()
+      await assert.rejects(validate(p,unguarded),/退出循环条件/)
       const changed=structuredClone(full)
       changed.nodes[1].conditions.old_a.value='替换'
       await assert.rejects(validate(p,changed),/分支条件/)
@@ -157,22 +163,22 @@ for(const kind of ['workflow','assistant']){
   })
 }
 
-test('助手修订按节点保留未指定的循环设置，支持局部修改和明确取消',async t=>{
+test('修订旧版助手时将有限循环转为持续循环，保留原间隔，支持局部修改和明确取消',async t=>{
   const flow=item('workflow')
   const original={...item('assistant'),nodes:[{id:'private_id',...ref(flow),depends_on:[],bindings:{},
     loop:{count:5,interval_seconds:42}}]}
   const {preview,send,state}=setup(t,original,[flow])
   const p=await preview()
-  assert.deepEqual(wire(p).original.nodes[0].loop,{count:5,interval_seconds:42})
+  assert.deepEqual(wire(p).original.nodes[0].loop,{count:0,interval_seconds:42})
   assert.doesNotMatch(p.body.messages[1].content,/private_id/)
   const revise=async patch=>{
     state.answer={...metadata,nodes:[{resource:'r1',...patch}]}
     return (await send(p)).value.nodes[0]
   }
-  assert.deepEqual((await revise({})).loop,original.nodes[0].loop)
-  assert.deepEqual((await revise({loop:{}})).loop,original.nodes[0].loop)
+  assert.deepEqual((await revise({})).loop,{count:0,interval_seconds:42})
+  assert.deepEqual((await revise({loop:{}})).loop,{count:0,interval_seconds:42})
   assert.deepEqual((await revise({loop:{count:0}})).loop,{count:0,interval_seconds:42})
-  assert.deepEqual((await revise({loop:{interval_seconds:11}})).loop,{count:5,interval_seconds:11})
+  assert.deepEqual((await revise({loop:{interval_seconds:11}})).loop,{count:0,interval_seconds:11})
   assert(!Object.hasOwn(await revise({loop:null}),'loop'))
   await assert.rejects(revise({loop:{interval_seconds:null}}),/间隔/)
   assert.deepEqual(original.nodes[0].loop,{count:5,interval_seconds:42})
@@ -180,7 +186,7 @@ test('助手修订按节点保留未指定的循环设置，支持局部修改�
 
 test('助手修订匿名传递循环组，同步局部修改，删除成员后保留剩余流程的循环',async t=>{
   const flows=[item('workflow'),item('workflow'),item('workflow')]
-  const schedule={count:3,interval_seconds:60}
+  const schedule={count:0,interval_seconds:60}
   const loop={group:'private_batch',...schedule}
   const original={...item('assistant'),nodes:flows.map((v,i)=>({
     ...ref(v),id:'private_node_'+i,depends_on:[],bindings:{},...(i<2?{loop}:{})
@@ -209,7 +215,7 @@ test('助手修订匿名传递循环组，同步局部修改，删除成员后�
 
 test('修订新建循环组时避免与隐藏的原组重名，缺省为间隔 10 秒的持续循环',async t=>{
   const flow=item('workflow')
-  const loop={group:'g2',count:4,interval_seconds:12}
+  const loop={group:'g2',count:0,interval_seconds:12}
   const original={...item('assistant'),nodes:['left','right'].map(id=>({id,...ref(flow),depends_on:[],bindings:{},loop}))}
   const {preview,send,state}=setup(t,original,[flow])
   const p=await preview()

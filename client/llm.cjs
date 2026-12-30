@@ -99,7 +99,8 @@ async function prepare(req,read,env,loadPrompts){
   const settings=config(env)
   if(!turns.length)return {settings}
   const child=kind==='workflow'?'step':'workflow'
-  const original=await loadRevision(req,read)
+  const base=await loadRevision(req,read)
+  const original=base?.kind==='assistant'?{...base,nodes:loadGraph().editableLoops(base.nodes)}:base
   const assistant=kind==='assistant'
   // Read both levels from the same workspace snapshot. Workflow and step
   // identifiers occupy separate namespaces, even if one library is empty.
@@ -223,7 +224,9 @@ function compiled(kind,proposal,catalog){
   const {nodes}=proposal.value
   const available=[...catalog,...(kind==='assistant'?proposal.generatedWorkflows:proposal.generatedSteps)??[]]
   const parts=nodes.map(n=>available.find(v=>v.uuid===n.uuid&&v.version===n.version))
-  return {...proposal.value,...compileGraph(kind,nodes,parts)}
+  const graph=compileGraph(kind,nodes,parts)
+  requireThat(!graph.nodes.some(n=>n.loop&&n.loop.count!==0),'新编排仅支持持续循环，不能指定执行次数。请在助手画布上设置退出循环条件。')
+  return {...proposal.value,...graph}
 }
 function plan(raw,catalog,kind,{stepCatalog=[],aliases,nested=false,defineStep=withSafety,external,original}={}){
   strict(raw,[...fields,'nodes'],layers[kind]+'定义')
@@ -282,8 +285,7 @@ function plan(raw,catalog,kind,{stepCatalog=[],aliases,nested=false,defineStep=w
     return {id:'n'+(i+1),uuid:item.uuid,version:item.version,depends_on:deps.map(n=>'n'+n),bindings,x:132+258*depth,y:48+134*lane,
       ...(node.loop!==undefined?{loop:node.loop}:{})}
   })
-  // Restore per-occurrence settings before applying defaults. A partial edit
-  // of an existing finite loop must never turn it into a continuous one.
+  // Restore per-occurrence group and interval settings before applying defaults.
   const cards=original?restoreNodes(nodes,original):nodes
   for(const card of cards)if(card.loop)card.loop={count:0,interval_seconds:10,...card.loop}
   return {value:{...metadata(raw),nodes:cards},...(generatedSteps.length?{generatedSteps}:{}),
@@ -294,11 +296,13 @@ function checkGraph(kind,value,available,original){
   const {nodes,outputs,input_schema,output_schema}=value
   requireThat(Array.isArray(nodes)&&nodes.every(n=>available.some(v=>v.uuid===n.uuid&&v.version===n.version)),'候选版本已不可用，请重新检索。')
   for(const node of nodes){
-    strict(node,['id','uuid','version','depends_on','bindings','x','y','confirm_required',...(kind==='assistant'?['loop','conditions','end_round']:[])])
+    strict(node,['id','uuid','version','depends_on','bindings','x','y','confirm_required',...(kind==='assistant'?['loop','conditions','end_round','exit_loop']:[])])
     requireThat(Object.entries(node.bindings).every(([k,b])=>['input','node'].includes(b.source)||originalConstant(original,node,k,b)),'模型编排不能设置固定业务值。')
     requireThat(originalConditions(original,node),'请在助手画布上编辑分支条件。')
   }
-  if(nodes.some(n=>n.loop!==undefined||n.conditions!==undefined||n.end_round!==undefined))compiled(kind,{value},available)
+  requireThat(!original?.nodes?.some(prev=>prev.exit_loop&&!nodes.some(n=>n.id===prev.id&&n.uuid===prev.uuid&&n.version===prev.version)),
+    '修订将移除退出循环条件，请先在助手画布核对。')
+  if(nodes.some(n=>n.loop!==undefined||n.conditions!==undefined||n.end_round!==undefined||n.exit_loop!==undefined))compiled(kind,{value},available)
   requireThat(object(outputs)&&Object.values(outputs).every(b=>b.source==='node'),'输出只能引用编排节点。')
   return {...metadata(value),nodes,outputs,input_schema,output_schema}
 }
@@ -419,8 +423,8 @@ const guide=[
   '你是工作流平台的共用 AI。只返回 JSON 对象，字段为 reply（简明中文答复）、action（一个操作）、query（可选，用户原话中的助手名称）。',
   '收到的是用户按顺序提出的需求，结合补充说明，以最新需求为准。遇到使用问题直接回答，缺少关键信息时最多提一个明确问题。',
   'action 取值：reply 普通答复，run 运行已有助手，assistant 创建助手，workflow 创建流程，step 创建步骤，resident 管理长期运行助手，opencode 通过 OpenCode CLI 操作电脑或其他应用。',
-  '助手由流程编排，流程包含步骤，创建时平台可逐步补齐缺失的依赖。创建循环或监听助手用 assistant。助手画布中，单个流程点「添加循环」，多个流程一起重复时点「组合循环」，选中流程卡片后点「应用循环」。默认持续循环，间隔 10 秒，可调整间隔或指定次数。组内按依赖执行，全组完成后再触发组外下游。启动已有循环助手用 run。脚本自行持续监听时提示用户从助手库点击「启动监听」。查看或停止已启动的后台任务用 resident。',
-  '循环中，若某个前驱本轮供下游读取的字段全为空，默认跳过依赖它的流程，独立分支照常执行。空轮也计数，若有下一轮，按设定间隔继续。定时查邮件时只给检查流程添加循环，分析流程只映射邮件列表，无新邮件时让检查流程在输出中提供空列表。数字 0 和布尔值 false 都是有效数据。异常仍会报错。',
+  '助手由流程编排，流程包含步骤，创建时平台可逐步补齐缺失的依赖。创建循环或监听助手用 assistant。助手画布中，单个流程点「添加循环」，多个流程一起重复时点「组合循环」，选中流程卡片后点「应用循环」。默认持续循环，间隔 10 秒，可调整间隔。组内按依赖执行，全组完成后再触发组外下游。启动已有循环助手用 run。脚本自行持续监听时提示用户从助手库点击「启动监听」。查看或停止已启动的后台任务用 resident。',
+  '循环默认持续到手动停止或满足退出条件。在助手画布点击流程输出口并连接「退出循环」，设置按流程输出退出整个助手的条件。「本轮结束」只跳过当前轮的剩余流程。若某个前驱本轮供下游读取的字段全为空，默认跳过依赖它的流程，独立分支照常执行。空轮仍按设定间隔继续。定时查邮件时只给检查流程添加循环，分析流程只映射邮件列表，无新邮件时让检查流程在输出中提供空列表。数字 0 和布尔值 false 都是有效数据。异常仍会报错。',
   '需要条件分支时，提示用户在助手画布点击两个流程间的连线，选择「执行条件」，再点「应用条件」。可选始终执行、为空、不为空、等于、不等于。自定义条件覆盖该连线的默认判断。多条分支可以同时命中，汇合需要全部满足。AI 编排和 OpenCode 工具不直接创建连线条件。',
   '你看不到本机资源或运行结果。只建议下一步，所有操作都需用户确认。不得声称已执行，不输出命令或代码，不索要凭据。'
 ].join('\n')

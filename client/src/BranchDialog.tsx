@@ -32,7 +32,7 @@ function fields(schema:InputRule,prefix='',sensitive=false):Choice[]{
 
 type Props={
   from:string;to:string;schema?:Schema;initial?:BranchCondition;join:boolean;loadError?:string
-  round?:{continuous:boolean;id:string;options:{id:string;name:string}[];select:(id:string)=>void}
+  round?:{action:'end_round'|'exit_loop';id:string;options:{id:string;name:string}[];select:(id:string)=>void}
   apply:(rule?:BranchCondition)=>void;close:()=>void;disconnect:()=>void
 }
 export function BranchDialog({from,to,schema,initial,join,round,loadError,apply,close,disconnect}:Props){
@@ -71,12 +71,13 @@ export function BranchDialog({from,to,schema,initial,join,round,loadError,apply,
     else if(compare)apply({op,path,value})
     else apply(path?{op,path}:{op})
   }
-  const title=round?'本轮结束条件':'连线条件'
+  const exiting=round?.action==='exit_loop'
+  const title=round?to+'条件':'连线条件'
   return <dialog className="branch-dialog" ref={dialog} aria-label={title} onCancel={close}>
     <header><h3 className="grow"><GitBranch/>{title}</h3>
       <button type="button" aria-label={'关闭'+title} onClick={close}><X/></button>
     </header>
-    <div className={'branch-route'+(round?' round-route':'')}>
+    <div className={'branch-route'+(round?' round-route':'')} data-action={round?.action}>
       {round&&round.options.length>1?<select aria-label="判断流程" value={round.id} onChange={e=>round.select(e.target.value)}>
         {round.options.map(({id,name})=><option key={id} value={id}>{id} · {name}</option>)}
       </select>:<b>{from}</b>}<ArrowRight/><b>{to}</b>
@@ -88,7 +89,7 @@ export function BranchDialog({from,to,schema,initial,join,round,loadError,apply,
           setOp(next)
           if(compares(next)&&!options.some(item=>item.path===path&&item.comparable))choosePath('')
         }}>
-          {Object.entries(operators).filter(([key])=>!round||key!=='default').map(([key,name])=>
+          {Object.entries(operators).filter(([key])=>!round||key!=='default'&&(!exiting||key!=='always')).map(([key,name])=>
             <option key={key} value={key} disabled={!!schema&&!canCompare&&compares(key as Operator)}>
               {round&&key==='always'?'始终结束本轮':name}
             </option>)}
@@ -113,9 +114,9 @@ export function BranchDialog({from,to,schema,initial,join,round,loadError,apply,
           </datalist>}
         </>}
       </label>}
-      {round&&<p>条件满足时，跳过本轮尚未开始的任务。已开始的任务完成后，按设定间隔从头开始下一轮。
-        {round.continuous?'结束本轮不会停止助手。如需停止，请前往「长期运行助手」手动操作。':'达到设定次数后自然完成。'}
-      </p>}
+      {round&&<p>{exiting?
+        '任一退出条件满足时，整个助手不再启动新流程或下一轮。已启动的并行流程会执行完毕。退出循环优先于本轮结束。':
+        '条件满足时，跳过本轮尚未开始的流程。已启动的流程完成后，按设定间隔继续下一轮。要停止整个助手，请设置「退出循环」条件或手动停止。'}</p>}
       {(!round||op!=='always')&&<p>{op==='default'?'上游成功后继续。循环时，若传给下游的字段都为空，则跳过该分支。没有字段映射时检查全部输出。':
         op==='always'?'上游成功后，即使输出为空也继续。下游仍需满足输入要求。':
         compare?'比较值按所选字段的类型保存。敏感字段和文件只能判断是否为空。':
@@ -124,7 +125,7 @@ export function BranchDialog({from,to,schema,initial,join,round,loadError,apply,
       {issue&&<p role="status">{issue}</p>}
       <footer>
         {(!round||initial)&&<button className="disconnect" type="button" onClick={disconnect}>
-          <Unlink/>{round?'移除本轮结束条件':'断开连线'}</button>}
+          <Unlink/>{round?'移除'+title:'断开连线'}</button>}
         <button type="button" onClick={close}>取消</button>
         <button type="submit" className="primary" disabled={!!issue}>应用条件</button>
       </footer>

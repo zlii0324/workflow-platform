@@ -2,13 +2,14 @@ import {loopGroupError,loopScope} from './loopGroups.ts'
 import {fileOptions,secret} from './inputModel.ts'
 import type {Binding,BranchCondition,Property,Ref,Schema,Spec,WorkflowLoop} from './model.ts'
 
-export {loopScope,loopGroupError} from './loopGroups.ts'
+export {editableLoops,loopScope,loopGroupError} from './loopGroups.ts'
 export {debugScope,loopSchedules,loopScheduleName} from './debug.ts'
 
 export type Card=Ref & {
   id:string;x:number;y:number;depends_on:string[];bindings:Record<string,Binding>;confirm_required?:boolean;loop?:WorkflowLoop
   conditions?:Record<string,BranchCondition>
   end_round?:BranchCondition
+  exit_loop?:BranchCondition
 }
 type Field=Property & {
   title?:string
@@ -101,10 +102,17 @@ function ordered(kind:Layer,cards:Card[],parts:Spec[]){
     throw Error('流程须连成一条单链，不能并行、分叉或存在孤立节点。')
   const issue=loopGroupError(cards)
   if(issue)throw Error(issue)
-  const {repeated}=loopScope(cards)
-  for(const c of cards)if(c.end_round!==undefined){
-    if(kind!=='assistant'||!repeated.has(c.id))throw Error(c.id+' 只有在循环范围内才可连到本轮结束。')
-    checkRule(c.end_round,index.get(c.id)!.output_schema,c.id+' → 本轮结束')
+  const {repeated,continuous}=loopScope(cards)
+  for(const c of cards){
+    if(c.end_round!==undefined){
+      if(kind!=='assistant'||!repeated.has(c.id))throw Error(c.id+' 只有在循环范围内才可连到本轮结束。')
+      checkRule(c.end_round,index.get(c.id)!.output_schema,c.id+' → 本轮结束')
+    }
+    if(c.exit_loop!==undefined){
+      if(kind!=='assistant'||!continuous.has(c.id))throw Error(c.id+' 只有在持续循环范围内才可设置退出循环条件。')
+      checkRule(c.exit_loop,index.get(c.id)!.output_schema,c.id+' → 退出循环')
+      if(c.exit_loop.op==='always')throw Error(c.id+' 退出循环必须指定判断条件。')
+    }
   }
   return {index,sorted,ends:sorted.filter(c=>!used.has(c.id))}
 }
@@ -268,6 +276,7 @@ export function compileGraph(kind:Layer,cards:Card[],parts:Spec[]):Pick<Spec,'no
     return {id:c.id,uuid:c.uuid,version:c.version,x:c.x,y:c.y,depends_on:[...c.depends_on],bindings,
       confirm_required:!!c.confirm_required,...(c.loop?{loop:{...c.loop}}:{}),
       ...(c.end_round?{end_round:{...c.end_round}}:{}),
+      ...(c.exit_loop?{exit_loop:{...c.exit_loop}}:{}),
       ...(c.conditions&&Object.keys(c.conditions).length?{conditions:structuredClone(c.conditions)}:{})}
   })
   const counts=new Map<string,number>()

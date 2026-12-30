@@ -143,6 +143,18 @@ class EmptyRoundTests(unittest.TestCase):
         self.assertTrue(all("inputs" not in e and "outputs" not in e for e in self.events))
         self.assertFalse(list((self.home / "temp").iterdir()))
 
+    def test_empty_field_exits_before_an_explicit_empty_branch_or_wait(self):
+        self.add("poll", count=0, interval=86400)
+        self.bot["nodes"][-1]["exit_loop"] = dict(op="empty", path="/emails")
+        self.add("on_empty", "poll", condition=dict(op="empty", path="/emails"))
+        self.assertEqual(self.run_bot(continuous=True, poll=[{"emails": [], "count": 0}]), {})
+        self.assertFalse(self.events_for("poll", "loop_wait"))
+        self.assertFalse(self.events_for("on_empty", "running"))
+        self.assertTrue(self.events_for("poll", "loop_exit")[0]["loop_exited"])
+        self.assertTrue(self.events_for("on_empty", "skipped")[0]["loop_exited"])
+        self.assertEqual(self.events[-1]["status"], "success")
+        self.assertTrue(self.events[-1]["loop_exited"])
+
     def test_explicit_round_end_precedes_always_and_restarts_the_whole_group(self):
         self.add("start", count=2, group="mail")
         self.add("poll", "start", count=2, group="mail")

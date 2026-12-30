@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {accepts,compileGraph,loopScope} from '../src/graph.ts'
-import {afterRemoval,nextGroupId,setLoopGroup,updateLoop} from '../src/loopGroups.ts'
+import {afterRemoval,editableLoops,nextGroupId,setLoopGroup,updateLoop} from '../src/loopGroups.ts'
 
 const ref={uuid:'step-id',version:'1.0.2'}
 const field=(type,extra={})=>({type,description:'说明',...extra})
@@ -48,6 +48,34 @@ test('循环流程、组内流程和跟随者均可指向本轮结束，脱离�
   assert.throws(()=>compileGraph('assistant',[poll,other,{...check,depends_on:[]}],parts),/循环范围/)
   assert.throws(()=>compileGraph('assistant',[{...poll,loop:undefined}],[flow()]),/循环范围/)
   assert.throws(()=>compileGraph('assistant',[{...poll,end_round:{op:'eq',path:'/missing',value:'x'}},other,check],parts),/不存在/)
+})
+
+test('退出循环独立于本轮结束，覆盖同组成员与跟随节点，校验输出类型与作用域',()=>{
+  const loop={group:'g1',count:0,interval_seconds:10}
+  const poll={...card('poll'),loop,end_round:{op:'empty'},exit_loop:{op:'eq',path:'/text',value:'done'}}
+  const other={...card('other'),loop}
+  const check={...card('check',['other']),exit_loop:{op:'not_empty',path:'/text'}}
+  const child=flow({}, {text,private:field('string',{writeOnly:true})})
+  const compile=(...cards)=>compileGraph('assistant',cards,cards.map(()=>child))
+  const graph=compile(check,poll,other)
+  assert.deepEqual(graph.nodes.map(n=>n.exit_loop),[poll.exit_loop,undefined,check.exit_loop])
+  assert.deepEqual(graph.nodes[0].end_round,poll.end_round)
+  assert.notEqual(graph.nodes[0].exit_loop,poll.exit_loop)
+  assert.throws(()=>compile(poll,other,{...check,depends_on:[]}),/持续循环范围/)
+  assert.throws(()=>compile({...check,depends_on:[],loop:{count:2,interval_seconds:1}}),/持续循环范围/)
+  assert.throws(()=>compileGraph('workflow',[{...card('a'),exit_loop:poll.exit_loop}],[part()]),/持续循环范围/)
+  for(const exit_loop of [null,{op:'always'},{op:'eq',path:'/text',value:0},{op:'empty',path:'/unknown'},
+    {op:'ne',path:'/private',value:'hidden'},{op:'empty',value:true}]){
+    assert.throws(()=>compile(poll,other,{...check,exit_loop}),/退出循环/)
+  }
+})
+
+test('旧助手仅在编辑副本中转换为持续循环，保留间隔和组号',()=>{
+  const old=[card('a'),{...card('b'),loop:{count:2,interval_seconds:12,group:'g1'}}]
+  const next=editableLoops(old)
+  assert.deepEqual(next[1].loop,{count:0,interval_seconds:12,group:'g1'})
+  assert.equal(old[1].loop.count,2)
+  assert.equal(next[0].loop,undefined)
 })
 
 test('画布只标识随上游重复的节点，分支汇合读取本轮两个输出，断开连线后重新计算',()=>{

@@ -11,14 +11,17 @@ const codes=new Set(['CONNECTION_REFUSED','DEPENDENCY_MISSING','EXECUTION_ERROR'
   'PERMISSION_DENIED','PLATFORM_UNSUPPORTED','RESULT_TOO_LARGE','RUNNER_BUSY','SERIALIZATION_ERROR',
   'STEP_FORMAT_ERROR','TIMEOUT','USER_CANCELLED'])
 const safeCode=value=>codes.has(value)?value:undefined
-const phases=new Set(['preparing','running','waiting','loop_wait','skipped','step_success','step_failed','success','failed','timeout','cancelled','heartbeat'])
+const phases=new Set(['preparing','running','waiting','loop_wait','loop_exit','skipped','step_success','step_failed','success','failed','timeout','cancelled','heartbeat'])
 const allowed=r=>r.status==='ready'&&['local','generated'].includes(r.origin)
 
 // A round may finish early with no output. Keep both flags without passing
 // condition values or any other payload supplied alongside them.
 function progressFlags(event){
   const flags={}
-  if(event.status==='skipped'||event.status==='loop_wait'){
+  if(event.loop_exited===true&&(event.status==='loop_exit'||event.status==='skipped'||
+      (event.status==='success'&&Array.isArray(event.node_path)&&event.node_path.length===0))){
+    flags.loop_exited=true
+  }else if(event.status==='skipped'||event.status==='loop_wait'){
     if(event.round_ended===true)flags.round_ended=true
     else if(event.status==='skipped'&&event.condition_unmet===true)flags.condition_unmet=true
   }
@@ -37,7 +40,7 @@ function reviewLoops(spec,items,debug){
   if(error)throw Error(error)
   const active=debug?.mode==='from'?debugScope(spec,debug.node).active:undefined
   const names=Object.fromEntries(items.filter(item=>item.kind==='workflow').map(item=>[key(item),item.name]))
-  for(const node of nodes)loopNodes.set(node.id,{repeated:false,workflow:key(node)})
+  for(const node of nodes)loopNodes.set(node.id,{repeated:false,workflow:key(node),exit:!!node.exit_loop})
   for(const schedule of loopSchedules(spec,active)){
     const {count,interval_seconds,group,nodes:members}=schedule
     if(!Number.isInteger(count)||count<0||count>10000||!Number.isInteger(interval_seconds)||interval_seconds<1||interval_seconds>86400)
@@ -46,12 +49,13 @@ function reviewLoops(spec,items,debug){
     if(group)row.group=group
     if(count)row.count=count
     loops.push(row)
-    for(const node of members)loopNodes.set(node.id,{
-      repeated:count!==1,group,leader:node===members[0],workflow:key(node)
+    for(const node of members)Object.assign(loopNodes.get(node.id),{
+      repeated:count!==1,group,leader:node===members[0]
     })
   }
   const hasRoundEnd=nodes.some(n=>n.end_round&&(!active||active.has(n.id)))
-  return {loops,loopNodes,hasRoundEnd}
+  const hasLoopExit=nodes.some(n=>n.exit_loop&&(!active||active.has(n.id)))
+  return {loops,loopNodes,hasRoundEnd,hasLoopExit}
 }
 
 function createResidents({launch,confirmStart,confirmStep,publish}){
@@ -72,8 +76,8 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
         // Keep recent activity, then favour round boundaries and grouped or downstream
         // workflow completions over individual step updates on large graphs.
         const discard=job.loops?job.events.findLastIndex((e,i)=>
-          i>=8&&e.status!=='loop_wait'&&e.status!=='skipped'&&!((e.group||e.downstream)&&e.status==='success')):-1
-        job.events.splice(discard,1)
+          i>=8&&e.status!=='loop_wait'&&e.status!=='loop_exit'&&e.status!=='skipped'&&!((e.group||e.downstream)&&e.status==='success')):-1
+        job.events.splice(discard<0?job.events.findLastIndex(e=>e.status!=='loop_exit'):discard,1)
       }
     }
     if(visible(entry.dir)&&jobs.get(key(job))===entry)publish(list(entry.dir))
@@ -146,13 +150,24 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
     const iteration=Number.isSafeInteger(event.iteration)&&event.iteration>0?event.iteration:undefined
     const loopNode=Array.isArray(event.node_path)&&event.node_path.length?entry.loopNodes?.get(event.node_path[0]):undefined
     const flags=progressFlags(event)
-    if(status==='loop_wait'||status==='skipped'){
+    if(status==='loop_wait'||status==='loop_exit'||status==='skipped'){
       if(!Array.isArray(event.node_path)||event.node_path.length!==1||item.kind!=='workflow')return
       if(entry.loopNodes&&loopNode?.workflow!==key(item))return
-      if(status==='loop_wait'&&(!iteration||!loopNode?.repeated||!loopNode.leader))return
-      if(status==='skipped'&&!flags.no_output&&!flags.condition_unmet&&!flags.round_ended)return
+      if(status==='loop_wait'&&(job.status==='exiting'||!iteration||!loopNode?.repeated||!loopNode.leader))return
+      if(status==='loop_exit'){
+        if(!iteration||!loopNode?.exit||!flags.loop_exited||!job.loops||job.status==='exiting')return
+        job.status='exiting'
+      }
+      if(status==='skipped'&&!flags.no_output&&!flags.condition_unmet&&!flags.round_ended&&!flags.loop_exited)return
     }
-    if(!entry.confirming&&['running','waiting','loop_wait','heartbeat'].includes(status))
+    if(flags.loop_exited){
+      if(job.status!=='exiting')return
+      if(status==='success'){
+        if(key(item)!==key(job))return
+        entry.exited=true
+      }
+    }
+    if(!entry.confirming&&job.status!=='exiting'&&['running','waiting','loop_wait','heartbeat'].includes(status))
       job.status=status==='waiting'?'waiting':'running'
     const error=safeCode(event.error_code)
     if(error&&event.node_path?.length===0)entry.error=error
@@ -191,7 +206,12 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
     child.once('close',code=>{
       if(transportError)return finish(entry,'failed','LOCAL_ENGINE')
       if(job.status==='stopping'||entry.error==='USER_CANCELLED')return finish(entry,'stopped')
-      if(success&&code===0)return finish(entry,'completed')
+      if(success&&code===0){
+        // A continuous run cannot finish just because a round ended.
+        if(job.loops&&!entry.exited)return finish(entry,'failed','EXECUTION_ERROR')
+        if(entry.exited)job.loop_exited=true
+        return finish(entry,'completed')
+      }
       finish(entry,'failed',entry.error||'EXECUTION_ERROR')
     })
     const lines=createInterface({input:child.stdout})
@@ -232,7 +252,7 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
       if(!item)throw Error('仅可启动本机已保存且可用的助手。')
       const {items}=await read({action:'inspect',uuid,version})
       const known=new Map(items.map(r=>[key(r),r]))
-      let mode,loopNodes,loops=[],hasRoundEnd=false
+      let mode,loopNodes,loops=[],hasRoundEnd=false,hasLoopExit=false
       if(loop||items.some(r=>r.loops?.length)){
         // Never trust renderer-supplied schedules or names for launch consent.
         const spec=await read({action:'get',uuid,version})
@@ -243,11 +263,12 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
         loops=review.loops
         loopNodes=review.loopNodes
         hasRoundEnd=review.hasRoundEnd
+        hasLoopExit=review.hasLoopExit
       }
       const continuous=loops.some(row=>!row.count)
       if(loop){
         if(!continuous)throw Error('该助手没有持续循环的流程，请使用普通运行。')
-        mode={loops}
+        mode={loops,hasLoopExit}
       }else{
         if(continuous)throw Error('已设置持续循环，请使用启动循环。')
         const selected=known.get(key(step))

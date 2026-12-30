@@ -18,12 +18,13 @@ declare global {
     request<T>(req:object):Promise<Reply<T>>
   }}
 }
-export type ProgressStatus={status:string;no_output?:boolean;condition_unmet?:boolean;round_ended?:boolean}
+export type ProgressStatus={status:string;no_output?:boolean;condition_unmet?:boolean;round_ended?:boolean;loop_exited?:boolean}
 export type ResidentJob={
   uuid:string;version:string;name:string
   step?:{name:string;uuid:string;version:string}
   loops?:{name:string;interval_seconds:number;group?:string;count?:number}[]
-  status:'starting'|'running'|'waiting'|'stopping'|'stopped'|'completed'|'failed'
+  hasLoopExit?:boolean;loop_exited?:boolean
+  status:'starting'|'running'|'waiting'|'exiting'|'stopping'|'stopped'|'completed'|'failed'
   startedAt:number;updatedAt:number;endedAt?:number;error?:string
   events:(ProgressStatus & {at:number;name:string;error?:string;iteration?:number;group?:string;downstream?:boolean})[]
 }

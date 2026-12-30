@@ -2,9 +2,14 @@ import {key,loopGroupLabel,type Spec,type Binding,type WorkflowLoop} from './mod
 import type {ProgressStatus,RunEvent} from './session.tsx'
 
 export function roundEventText(event:ProgressStatus,live=false){
+  if(event.status==='loop_exit')return '命中退出条件'
+  if(event.loop_exited===true){
+    if(event.status==='skipped')return '已跳过（退出循环）'
+    if(event.status==='success')return '已按条件退出循环'
+  }
   if(event.round_ended===true){
     if(event.status==='skipped')return '已跳过（本轮已结束）'
-    if(event.status==='loop_wait')return '命中结束条件'+(event.no_output===true?'，本轮无产出':'')+(live?'，等待下一轮':'')
+    if(event.status==='loop_wait')return '命中本轮结束条件'+(event.no_output===true?'，本轮无产出':'')+(live?'，等待下一轮':'')
   }
   if(event.status==='skipped'&&event.condition_unmet===true)return '条件未满足，已跳过'
   if(event.no_output!==true)return
@@ -15,7 +20,8 @@ export function roundEventText(event:ProgressStatus,live=false){
 
 export function updateTrace(previous:Record<string,RunEvent>,event:RunEvent){
   const key=JSON.stringify(event.node_path)
-  const fresh=event.no_output===true||event.round_ended===true||['running','waiting','paused','skipped'].includes(event.status)||
+  const fresh=event.no_output===true||event.round_ended===true||event.loop_exited===true||
+    ['running','waiting','paused','skipped','loop_exit'].includes(event.status)||
     previous[key]?.iteration!==event.iteration
   const next={...previous,[key]:fresh?event:{...previous[key],...event,error_code:event.error_code}}
   // Skipped workflows emit no step events to replace the preceding round's previews.

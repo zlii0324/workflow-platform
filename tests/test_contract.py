@@ -55,6 +55,43 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不存在"):
             validate(self.root, lambda u, v: self.w)
 
+    def test_exit_requires_a_conditional_rule_in_a_continuous_scope(self):
+        poll = self.root["nodes"][0]
+        follow = dict(poll, id="follow", depends_on=["normalize"], exit_loop=dict(op="empty"))
+        self.root["nodes"].append(follow)
+        resolve = lambda u, v: self.w
+        for count in (None, 1, 2):
+            if count:
+                poll["loop"] = dict(count=count, interval_seconds=10)
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "持续循环"):
+                validate(self.root, resolve)
+        poll["loop"]["count"] = 0
+        poll["end_round"] = dict(op="always")
+        poll["exit_loop"] = dict(op="empty")
+        self.w["output_schema"]["properties"]["secret"] = dict(
+            type="string", description="私有值", writeOnly=True,
+        )
+        for rule in (
+            dict(op="empty"), dict(op="not_empty", path="/secret"),
+            dict(op="eq", path="/result", value="done"), dict(op="ne", path="/result", value=""),
+        ):
+            follow["exit_loop"] = rule
+            validate(self.root, resolve)
+        for rule in (
+            None, {}, dict(op="always"), dict(op="empty", path="/missing"),
+            dict(op="eq", path="/result", value=1), dict(op="ne", path="/secret", value=""),
+            dict(op="not_empty", value=True), dict(op="eq", path="/result"),
+        ):
+            follow["exit_loop"] = rule
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                validate(self.root, resolve)
+        follow.update(depends_on=[], exit_loop=dict(op="empty"))
+        with self.assertRaisesRegex(ValueError, "持续循环"):
+            validate(self.root, resolve)
+        self.w["nodes"][0]["exit_loop"] = dict(op="empty")
+        with self.assertRaisesRegex(ValueError, "助手"):
+            validate(self.w, lambda u, v: self.a)
+
     def test_bad_inputs(self):
         for mutation in [
             dict(name=self.a["description"]),

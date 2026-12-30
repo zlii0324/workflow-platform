@@ -301,14 +301,21 @@ def loop_scope(members, dependencies, active):
 
 
 def validate_round_ends(kind, nodes, outputs, dependencies):
-    targets = [node for node in nodes if "end_round" in node]
+    targets = [node for node in nodes if "end_round" in node or "exit_loop" in node]
     if not targets:
         return
-    roots = [n["id"] for n in nodes if n.get("loop", {}).get("count", 1) != 1]
-    repeated = loop_scope(roots, dependencies, outputs)
+    counts = {n["id"]: n["loop"]["count"] for n in nodes if "loop" in n}
+    repeated = loop_scope([k for k, count in counts.items() if count != 1], dependencies, outputs)
+    continuous = loop_scope([k for k, count in counts.items() if count == 0], dependencies, outputs)
     for node in targets:
-        ensure(kind == "assistant" and node["id"] in repeated, "只能在助手循环内连到本轮结束")
-        _validate_rule(node["end_round"], outputs[node["id"]])
+        key = node["id"]
+        if "end_round" in node:
+            ensure(kind == "assistant" and key in repeated, "只能在助手循环内连到本轮结束")
+            _validate_rule(node["end_round"], outputs[key])
+        if "exit_loop" in node:
+            ensure(kind == "assistant" and key in continuous, "只能在助手的持续循环内设置退出条件")
+            _validate_rule(node["exit_loop"], outputs[key])
+            ensure(node["exit_loop"]["op"] != "always", "退出循环必须指定判断条件")
 
 
 def validate(spec, resolve):

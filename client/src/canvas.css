@@ -8,6 +8,7 @@
 .board-zoom button:first-child{border-radius:4px 0 0 4px}
 .board-zoom button:last-child{border-radius:0 4px 4px 0}
 .board-body{display:flex;height:clamp(310px,46vh,690px)}
+.board-body:has(.round-target[data-action=exit_loop]){height:clamp(390px,46vh,690px)}
 .palette{flex:none;width:192px;overflow:auto;padding:12px}
 .board-body .board-scroll{flex:1;min-width:0}
 .palette .search{margin:12px 0 8px}
@@ -38,18 +39,20 @@ button.branch-marker.configured:hover{background:var(--hover)}
 .branch-summary span{color:var(--accent);background:var(--tint);border-radius:var(--radius);padding:4px 8px}
 .bookend{position:absolute;border-radius:var(--radius);background:var(--accent);color:white;border:1px solid var(--accent);padding:8px 12px;width:72px;height:34px;text-align:center;font-size:14px;font-weight:600}
 .bookend.end{background:white;color:var(--accent);border-color:var(--accent-line);padding-inline:4px}
+[data-action=end_round]{--route:var(--success);--route-bg:var(--success-bg);--route-line:var(--success-line)}
+[data-action=exit_loop]{--route:var(--warning);--route-bg:var(--warning-bg);--route-line:#f1c990}
 .round-target{position:absolute;left:15px;display:flex;align-items:center;gap:14px;font-size:13px;color:var(--muted)}
-.round-end{width:116px;height:56px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;background:var(--success-bg);color:var(--success);border:1px solid var(--success);border-radius:var(--surface);flex:none}
+.round-end{width:116px;height:56px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;background:var(--route-bg);color:var(--route);border:1px solid var(--route);border-radius:var(--surface);flex:none}
 .round-end b{display:flex;align-items:center;gap:5px;font-size:14px}
 .round-end small{font-size:12px}
 .round-end svg{width:16px;height:16px}
-button.round-end.target,button.round-end:hover:enabled{outline:3px solid var(--success-line);background:white;border-color:var(--success)}
-.wire.end-round{stroke:var(--success);stroke-dasharray:6 4}
-.board-links .round-arrow path{fill:var(--success)}
-.round-marker{position:absolute;left:231px;transform:translate(-50%,-50%);max-width:122px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;min-height:28px;padding:5px 9px;border-radius:16px;background:white;color:var(--success);border:1px solid var(--success);font-size:12px}
-button.round-marker:hover,.branch-summary .round-label,.branch-route.round-route{color:var(--success);background:var(--success-bg)}
-.round-controls .branch-controls button:first-child{color:var(--success);border-color:var(--success-line);background:var(--success-bg)}
-.round-controls .branch-controls button:first-child:hover:enabled{border-color:var(--success)}
+button.round-end.target,button.round-end:hover:enabled{outline:3px solid var(--route-line);background:white;border-color:var(--route)}
+.wire.end-round,.wire.exit-loop{stroke:var(--route);stroke-dasharray:6 4}
+.board-links .round-arrow path{fill:var(--route)}
+.round-marker{position:absolute;left:223px;transform:translate(-50%,-50%);max-width:154px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;min-height:28px;padding:5px 8px;border-radius:16px;background:white;color:var(--route);border:1px solid var(--route);font-size:12px}
+button.round-marker:hover,.branch-summary .round-label,.branch-route.round-route{color:var(--route);background:var(--route-bg)}
+.round-controls .branch-controls button:first-child{color:var(--route);border-color:var(--route-line);background:var(--route-bg)}
+.round-controls .branch-controls button:first-child:hover:enabled{border-color:var(--route)}
 .invalid-round{margin:0;border-radius:0;flex-wrap:wrap}
 .invalid-round button{min-height:28px;padding:4px 8px}
 .flow-card{position:absolute}
@@ -99,7 +102,7 @@ dialog.branch-dialog{width:min(460px,94vw);min-width:0;padding:18px 20px 0;overf
 @media(max-width:1100px){.palette{width:160px}.graph-editor{padding:16px}}
 .flow-card .loop-tag{display:flex;align-items:center;gap:4px;color:var(--accent);background:var(--tint);padding:2px 6px;border-radius:var(--radius)}
 .flow-card .loop-tag svg{width:13px;height:13px}
-.loop-settings,.loop-settings label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.loop-settings,.loop-settings label,.loop-settings b{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .loop-settings{margin-top:12px;column-gap:16px;padding:10px 12px;background:var(--page);border-radius:var(--radius)}
 .loop-settings svg{color:var(--accent)}
 .loop-settings .required-mark{color:var(--danger)}

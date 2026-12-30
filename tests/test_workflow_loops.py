@@ -11,7 +11,7 @@ from unittest.mock import patch
 from client.demos.title import EXPECTED, INPUTS, examples
 from client.engine.cli import Local
 from client.engine.debug import Control
-from client.engine.runner import RunnerError
+from client.engine.runner import Runner, RunnerError
 
 
 class WorkflowLoopTests(unittest.TestCase):
@@ -193,6 +193,146 @@ class WorkflowLoopTests(unittest.TestCase):
         self.assertCountEqual([e["node_path"] for e in self.events if e["status"] == "success"],
                               [["normalize"], ["parallel"], ["next"]])
         self.assertTrue(all("inputs" not in e and "outputs" not in e for e in self.events))
+
+    def test_exit_precedes_round_end_and_survives_history_compaction(self):
+        self.node["exit_loop"] = dict(op="eq", path="/result", value="private-stop")
+        self.node["end_round"] = dict(op="always")
+        self.second["code"] = '''def execute(inputs, context):
+    return {"result": "continue" if context["iteration"] == 1 else "private-stop"}
+'''
+        self.append("next", "normalize")["conditions"] = {"normalize": dict(op="always")}
+        self.bot["outputs"]["result"]["node"] = "next"
+        self.save()
+        with patch("client.engine.runner._LOOP_JOURNAL_BYTES", 1):
+            self.assertEqual(self.run_bot(), {})
+        wait, = [e for e in self.events if e["status"] == "loop_wait"]
+        self.assertEqual((wait["iteration"], wait["round_ended"]), (1, True))
+        skipped = [e for e in self.events if e["status"] == "skipped"]
+        self.assertEqual([e["node_path"] for e in skipped], [["next"], ["next"]])
+        self.assertTrue(skipped[0]["round_ended"])
+        self.assertFalse(skipped[1].get("round_ended"))
+        history, = self.app.action(dict(action="history", uuid=self.bot["uuid"], version=self.bot["version"]))
+        for events in (self.events, history["events"]):
+            exited = [e for e in events if e.get("loop_exited")]
+            self.assertCountEqual([(e["status"], e["node_path"], e.get("iteration")) for e in exited],
+                                  [("loop_exit", ["normalize"], 2), ("skipped", ["next"], 2),
+                                   ("success", [], None)])
+            self.assertTrue(all("inputs" not in e and "outputs" not in e for e in events))
+            self.assertNotIn("private-stop", str(events))
+        self.assertEqual(self.events[-1]["status"], "success")
+        self.assertFalse(self.control.cancelled.is_set())
+        self.assertNotIn("private-stop", next((self.home / "logs").glob("*.jsonl")).read_text())
+        self.assertFalse(list((self.home / "temp").iterdir()))
+
+    def test_nested_exit_drains_parallel_workflows_and_discards_independent_timers(self):
+        self.node["loop"].update(group="outer", interval_seconds=86400)
+        self.append("member", "normalize")["loop"] = dict(self.node["loop"])
+        self.append("inner", "member", count=0)["exit_loop"] = dict(op="ne", path="/result", value="")
+        self.append("next", "inner")
+        self.append("slow", count=0)
+        self.append("afterSlow", "slow")
+        self.append("timer", count=0)["loop"]["interval_seconds"] = 86400
+        self.bot["outputs"]["result"]["node"] = "afterSlow"
+        self.save()
+        # Hold one dispatched workflow until the exit and keep another clock
+        # waiting when the inner workflow returns. No scheduler sleeps needed.
+        slow, waiting, exited = threading.Event(), threading.Event(), threading.Event()
+        original = Runner._worker
+
+        def worker(runner, spec, inputs, path, *args):
+            if path == ["slow", "trim"]:
+                slow.set()
+                self.assertTrue(exited.wait(5))
+            if path == ["inner", "trim"]:
+                self.assertTrue(slow.wait(5) and waiting.wait(5))
+            return original(runner, spec, inputs, path, *args)
+
+        def track(event):
+            self.events.append(event)
+            if event["status"] == "loop_exit":
+                exited.set()
+            if event["status"] == "loop_wait" and event["node_path"] == ["timer"]:
+                waiting.set()
+
+        with patch.object(Runner, "_worker", worker):
+            self.assertEqual(self.run_bot(_on_event=track), {})
+        events = [(e["node_path"], e["status"]) for e in self.events]
+        self.assertLess(events.index((["inner"], "loop_exit")), events.index((["slow"], "success")))
+        self.assertEqual([p for p, status in events if status == "loop_wait"], [["timer"]])
+        self.assertCountEqual([e["node_path"] for e in self.events if e["status"] == "skipped"
+                               and e.get("loop_exited")], [["next"], ["afterSlow"], ["timer"]])
+        self.assertEqual(events[-1], ([], "success"))
+        self.assertTrue(self.events[-1]["loop_exited"])
+        self.assertFalse(self.control.cancelled.is_set())
+
+    def test_fully_skipped_continuous_group_retries_at_interval_until_cancel(self):
+        fixed = self.append("fixed")
+        self.bot["nodes"] = [fixed, self.node]
+        self.node["loop"]["group"] = "g"
+        self.node.update(depends_on=["fixed"], conditions={"fixed": dict(op="empty")})
+        self.append("member", "normalize")["loop"] = dict(self.node["loop"])
+        self.append("inner", "member", count=0)["loop"]["interval_seconds"] = 86400
+        self.save()
+        waits = []
+
+        def track(event):
+            self.events.append(event)
+            if event["status"] == "loop_wait":
+                waits.append(time.monotonic())
+                if len(waits) == 2:
+                    self.control.command("cancel")
+
+        with self.assertRaisesRegex(RunnerError, "USER_CANCELLED"):
+            self.run_bot(_on_event=track)
+        self.assertEqual([(e["node_path"], e["iteration"], e.get("no_output")) for e in self.events
+                          if e["status"] == "loop_wait"], [(["normalize"], n, True) for n in (1, 2)])
+        self.assertGreaterEqual(waits[1] - waits[0], 0.98)
+        self.assertEqual([e["node_path"] for e in self.events if e["status"] == "success"], [["fixed"]])
+        self.assertEqual(self.events[-1]["status"], "cancelled")
+
+    def test_draft_and_debug_exit_use_actual_successful_output_once(self):
+        follow = self.append("check", "normalize")
+        follow["exit_loop"] = dict(op="not_empty")
+        self.append("later", "check")
+        self.bot["outputs"]["result"]["node"] = "later"
+        self.save()
+        self.request.pop("loop")
+        for options, expected in [
+            (dict(draft=self.bot), {}),
+            (dict(debug=dict(mode="from", node="check", inputs=INPUTS)), {}),
+            (dict(debug=dict(mode="only", node="check")), EXPECTED),
+        ]:
+            self.events.clear()
+            self.assertEqual(self.run_bot(**options), expected)
+            self.assertFalse(any(e["status"] == "loop_wait" for e in self.events))
+            self.assertEqual([(e["node_path"], e["iteration"]) for e in self.events
+                              if e["status"] == "loop_exit"], [(["check"], 1)])
+            self.assertTrue(self.events[-1]["loop_exited"])
+        follow["exit_loop"] = dict(op="empty")
+        self.events.clear()
+        self.assertEqual(self.run_bot(draft=self.bot), EXPECTED)
+        self.assertFalse(any(e["status"] in ("loop_wait", "loop_exit") for e in self.events))
+        self.assertFalse(self.events[-1].get("loop_exited"))
+
+    def test_exhausted_finite_parent_cannot_silently_stop_a_continuous_child(self):
+        self.node["loop"]["count"] = 2
+        self.node["end_round"] = dict(op="always")
+        self.append("inner", "normalize", count=0)
+        self.save()
+        waits = []
+
+        def track(event):
+            self.events.append(event)
+            if event["status"] == "loop_wait":
+                waits.append((event["node_path"], time.monotonic()))
+                if len(waits) == 3:
+                    self.control.command("cancel")
+
+        with self.assertRaisesRegex(RunnerError, "USER_CANCELLED"):
+            self.run_bot(_on_event=track)
+        self.assertEqual([path for path, _ in waits], [["normalize"], ["inner"], ["inner"]])
+        self.assertGreaterEqual(waits[-1][1] - waits[-2][1], 0.98)
+        self.assertFalse(any(e["status"] == "running" and e["node_path"] == ["inner"] for e in self.events))
 
     def test_debug_from_does_not_reactivate_skipped_group_members(self):
         self.node["loop"].update(group="g1", count=2)

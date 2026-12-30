@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {EventEmitter} from 'node:events'
 import {PassThrough} from 'node:stream'
 import {setImmediate as nextTick} from 'node:timers/promises'
-import {createResidents,reviewLoops} from '../residents.cjs'
+import {createResidents,reviewLoops,progressFlags} from '../residents.cjs'
 
 const alice='accounts/site/alice',bob='accounts/site/bob'
 const ref=({uuid,version})=>({uuid,version})
@@ -484,6 +484,90 @@ test('本轮结束与无产出可同时标记，等待后仍从循环起点运�
   assert.deepEqual(child.writes.at(-1),{control:'cancel'})
   child.close()
   assert.equal(manager.count(),0)
+})
+
+test('后台仅允许已配置的流程触发退出，等待并行收尾和根成功回执，不转发条件或输出',async()=>{
+  const {manager,children,start,assistant,flow,items,reviews,publications}=setup()
+  await manager.attach(alice,until())
+  const poll=resource('workflow','poll','轮询')
+  items.push(poll)
+  const exit_loop={op:'eq',path:'/private-field',value:'private-value'}
+  assistant.nodes=[
+    {...ref(poll),id:'private-check',loop:{count:0,interval_seconds:10}},
+    {...ref(flow),id:'private-parse',depends_on:['private-check'],exit_loop,end_round:{op:'always'}},
+    {...ref(flow),id:'private-save',depends_on:['private-parse']}
+  ]
+  assert.equal(reviewLoops(assistant,items,{mode:'from',node:'private-save'}).hasLoopExit,false)
+  assert.equal(reviewLoops(assistant,items,{mode:'from',node:'private-parse'}).hasLoopExit,true)
+  const job=await start({loop:true,step:undefined,hasLoopExit:false})
+  assert.equal(reviews[0].hasLoopExit,true)
+  assert.equal(job.hasLoopExit,true)
+  const [child]=children
+  const source={...ref(poll),iteration:3,node_path:['private-check']}
+  const trigger={...ref(flow),iteration:3,node_path:['private-parse'],loop_exited:true,exit_loop,
+    inputs:'private-input',outputs:'private-result',name:'private-name'}
+  const target={...trigger,node_path:['private-save']}
+  child.progress('running',source)
+  for(const forged of [target,{...trigger,...ref(poll)},{...trigger,iteration:0},
+    {...trigger,node_path:['private-parse','private-step']},{...trigger,loop_exited:'private-value'}]){
+    child.progress('loop_exit',forged)
+  }
+  child.progress('skipped',target)
+  assert.equal(manager.list(alice)[0].events.length,2)
+  child.progress('loop_exit',trigger)
+  child.progress('heartbeat')
+  child.progress('loop_wait',source)
+  child.progress('running',source)
+  child.progress('skipped',target)
+  const [pending]=manager.list(alice)
+  assert.equal(pending.status,'exiting')
+  assert.equal(pending.endedAt,undefined)
+  assert.deepEqual(pending.events.slice(0,3).map(e=>[e.name,e.status,e.loop_exited,e.downstream]),[
+    [flow.name,'skipped',true,true],[poll.name,'running',undefined,undefined],[flow.name,'loop_exit',true,true]
+  ])
+  for(let i=0;i<45;i++)child.progress('skipped',target)
+  child.progress('success',{...ref(assistant),node_path:[],loop_exited:true,no_output:true})
+  child.message({ok:true,data:{secret:'private-value'}})
+  assert.equal(manager.count(),1)
+  child.close()
+  const [exited]=manager.list(alice)
+  assert.equal(exited.status,'completed')
+  assert.equal(exited.loop_exited,true)
+  assert.equal(exited.events.length,40)
+  assert.equal(exited.events.filter(e=>e.status==='loop_exit').length,1)
+  assert.equal(exited.events[1].loop_exited,true)
+  assert.equal(manager.count(),0)
+  assert.doesNotMatch(JSON.stringify(publications),/private-|sha-/)
+})
+
+test('持续循环没有触发和根确认不能成功退出，手动停止与并行任务失败优先',async()=>{
+  const {manager,children,start,assistant,flow}=setup()
+  await manager.attach(alice,until())
+  assistant.nodes=[{...ref(flow),id:'check',loop:{count:0,interval_seconds:10},exit_loop:{op:'empty'}}]
+  for(const [trigger,root,stop,status] of [
+    [false,false,false,'failed'],[false,true,false,'failed'],[true,false,false,'failed'],
+    [true,true,true,'stopped'],[true,true,false,'failed']
+  ]){
+    const job=await start({loop:true,step:undefined})
+    const child=children.at(-1)
+    if(trigger)child.progress('loop_exit',{...ref(flow),node_path:['check'],iteration:1,loop_exited:true})
+    if(root)child.progress('success',{...ref(assistant),node_path:[],loop_exited:true})
+    if(stop)manager.stop(alice,job)
+    child.message(trigger&&root&&!stop?{ok:false,error:'TIMEOUT'}:{ok:true,data:{}})
+    child.close()
+    const [result]=manager.list(alice)
+    assert.equal(result.status,status)
+    assert.equal(result.loop_exited,undefined)
+  }
+})
+
+test('退出标记只接受布尔真，且仅可用于触发、跳过和根成功事件',()=>{
+  const event={loop_exited:true,node_path:['check'],outputs:'private-value'}
+  for(const status of ['running','loop_wait','success','failed','heartbeat'])
+    assert.deepEqual(progressFlags({...event,status}),{})
+  assert.deepEqual(progressFlags({...event,status:'success',node_path:[]}),{loop_exited:true})
+  assert.deepEqual(progressFlags({...event,status:'skipped',round_ended:true}),{loop_exited:true})
+  assert.deepEqual(progressFlags({...event,status:'loop_exit',loop_exited:'private-value'}),{})
 })
 
 test('前台确认合并同组次数和间隔，跳过同组上游和不相关的循环',()=>{

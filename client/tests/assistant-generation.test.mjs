@@ -147,7 +147,7 @@ test('助手支持给内联或复用的流程添加循环，单次下游保持�
   assert(!Object.hasOwn(result.value.nodes[1],'loop'))
   assert.deepEqual(result.value.nodes[1].bindings.private_input,{source:'node',node:'n1',path:'/result'})
   const reused=loop=>send(proposal({resource:'r1',loop}))
-  assert.deepEqual((await reused({count:3})).value.nodes[0].loop,{count:3,interval_seconds:10})
+  await assert.rejects(reused({count:3}),/仅支持持续循环/)
   assert.deepEqual((await reused({interval_seconds:30})).value.nodes[0].loop,{count:0,interval_seconds:30})
   for(const invalid of [true,null,[],{count:null},{count:-1},{count:1.5},{interval_seconds:0},{interval_seconds:86401},{extra:true}])
     await assert.rejects(reused(invalid))

@@ -72,19 +72,51 @@ async function boot({packaged=false,standalone,env={},settings,platform='darwin'
       session:{defaultSession:{setPermissionRequestHandler(){}}}
     }
   }
-  runInNewContext(source,{__dirname:appPath,require:id=>overrides[id]??load(id),
+  const context={__dirname:appPath,require:id=>overrides[id]??load(id),
     process:{platform,resourcesPath:resources,env:{
       WF_SECRET:'server',WF_DATABASE_URL:'private',WF_ADMIN_PASSWORD:'hidden',
       WF_LLM_API_KEY:'model',PATH:'/bin',...env
     }}
-  })
+  }
+  runInNewContext(source,context)
   await ready
   assert.ok(started)
   powerMonitor.emit('resume')
   assert.equal(resumes,1)
   const login=()=>handler({sender:window.webContents,senderFrame:window.webContents.mainFrame},{action:'login'})
-  return {workspace,calls,config,root,login}
+  return {workspace,calls,config,root,login,loopNotice:context.loopNotice,foregroundProgress:context.foregroundProgress}
 }
+
+test('循环确认区分本轮结束、退出整个助手和只调试一轮',async()=>{
+  const {loopNotice}=await boot()
+  const loops=[{name:'检查邮件',interval_seconds:10}]
+  const manual=loopNotice({loops,hasRoundEnd:true},true)
+  assert.match(manual,/未设置退出条件.*持续循环.*手动停止/)
+  assert.match(manual,/「本轮结束」.*不会退出循环/)
+  const review={loops,hasLoopExit:true}
+  assert.match(loopNotice(review,true),/任一退出条件满足.*整个助手退出循环/)
+  assert.doesNotMatch(loopNotice(review,true),/未设置退出条件/)
+  assert.match(loopNotice(review,false),/调试 1 轮/)
+  assert.doesNotMatch(loopNotice({loops},false),/手动停止/)
+  assert.equal(loopNotice({loops:[]},true),'')
+})
+
+test('主进程只向前台转发触发退出、已跳过和退出结果的元数据',async()=>{
+  const {foregroundProgress}=await boot()
+  const values={inputs:'private-input',outputs:'private-result',
+    exit_loop:{op:'eq',path:'/private-field',value:'private-value'}}
+  for(const status of ['loop_exit','skipped','success']){
+    const node_path=status==='success'?[]:['check']
+    const event=foregroundProgress({status,node_path,loop_exited:true,...values})
+    assert.equal(event.status,status)
+    assert.equal(event.loop_exited,true)
+    assert.doesNotMatch(JSON.stringify(event),/private-/)
+    const malformed=foregroundProgress({status,node_path,loop_exited:'private-value',...values})
+    assert.equal(malformed.loop_exited,undefined)
+    assert.doesNotMatch(JSON.stringify(malformed),/private-/)
+  }
+  assert.equal(foregroundProgress({status:'success',node_path:['check'],outputs:123}).outputs,123)
+})
 
 test('开发版只读 client/.env，使用仓库根和 client.engine.cli，隔离服务端配置',async()=>{
   const {workspace,calls,config,root}=await boot({settings:'WF_PORT=8012\nWF_PYTHON=/local/python\nWF_WHEELHOUSE=/approved'})

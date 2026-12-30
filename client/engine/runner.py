@@ -187,7 +187,8 @@ class _WorkflowRounds:
     def __init__(self, nodes, dependencies, continuous, workspace):
         self.nodes = nodes.copy()
         self.workspace = workspace
-        self.labels = {}
+        # Debug-from may start at a follower without the original loop root.
+        self.labels = {k: 1 for k, node in nodes.items() if "exit_loop" in node}
         self.due = {}
         self.directories = {}
         self.scopes = {}
@@ -233,7 +234,14 @@ class _WorkflowRounds:
         # End only the innermost owning loop(s). A join may belong to two
         # parallel clocks, whereas an unrelated loop must remain independent.
         owners = {root for root, scope in self.regions.items() if key in scope}
-        self.ending.update(root for root in owners if not (owners - {root}) & self.regions[root])
+        for root in owners:
+            if (owners - {root}) & self.regions[root]:
+                continue
+            self.ending.add(root)
+            # Release existing inner waits now. A future retry after a finite
+            # parent is exhausted must still respect its own interval.
+            for pending in self.due.keys() & self.regions[root]:
+                del self.due[pending]
 
     def ending_early(self, key):
         return any(key in self.regions[root] for root in self.ending)
@@ -268,6 +276,15 @@ class _WorkflowRounds:
             self.directories[key] = tempfile.mkdtemp(dir=self.workspace, prefix="round-")
         return self.labels.get(key), self.directories.get(key)
 
+    def _inactive(self, key):
+        return (key not in self.ending and self.ending_early(key)) or all(
+            n in self.skipped for n in self.members[key]
+        )
+
+    def _can_repeat(self, key):
+        count = self.nodes[key]["loop"]["count"]
+        return count == 0 or (self.labels[key] < count and not self._inactive(key))
+
     def advance(self, todo, completed):
         # Resolve inner loops first. Requeuing any descendant prevents its
         # parent from advancing before that inner loop has exhausted its count.
@@ -277,15 +294,17 @@ class _WorkflowRounds:
                 continue
             repeat = set()
             for key in roots:
-                if key not in self.ending and self.ending_early(key):
+                if not self._can_repeat(key):
                     continue
-                # An inactive inner branch did not start a loop. Only its
-                # parent can provide new input and make it eligible again.
-                if all(member in self.skipped for member in self.members[key]):
+                # An inactive inner loop needs new input from its parent.
+                # A top-level continuous loop must still wait and retry even
+                # if every entry condition rejected the fixed upstream input.
+                if self._inactive(key) and any(
+                    parent != key and key in region and self._can_repeat(parent)
+                    for parent, region in self.scopes.items()
+                ):
                     continue
-                count = self.nodes[key]["loop"]["count"]
-                if count == 0 or self.labels[key] < count:
-                    repeat.add(key)
+                repeat.add(key)
             if not repeat:
                 continue
             # Invalidate all affected results at once. A shorter finite branch
@@ -502,6 +521,13 @@ class Runner:
             return {"iteration": self._iterations[path[0]]}
         return {}
 
+    def _check_loop_exit(self, node, output):
+        rule = node.get("exit_loop")
+        if not self._loop_exited and rule and _matches(rule, output):
+            self._loop_exited = True
+            child = self._specs[node["uuid"], node["version"]]
+            self._record("loop_exit", child, [node["id"]], loop_exited=True)
+
     def _failure(self, spec, path, error, **details):
         if path:
             error.iteration = self._iterations.get(path[0])
@@ -605,6 +631,7 @@ class Runner:
             workflows = spec["nodes"] if self._assistant else ()
             self._has_loops = any("loop" in n for n in workflows)
             self._no_output = False
+            self._loop_exited = False
             for name in ("logs", "temp"):
                 directory = self.workspace / name
                 if directory.is_symlink():
@@ -659,7 +686,7 @@ class Runner:
                         if not node:
                             raise RunnerError("INVALID_ARGUMENT", "未知起点")
                         child = self._specs[node["uuid"], node["version"]]
-                        if node.get("loop", {}).get("count", 1) != 1:
+                        if node.get("loop", {}).get("count", 1) != 1 or "exit_loop" in node:
                             self._iterations[node["id"]] = 1
                         result = self._run_node(
                             child,
@@ -668,6 +695,7 @@ class Runner:
                             spec["uuid"] if spec["kind"] == "workflow" else None,
                             node.get("confirm_required", False),
                         )
+                        self._check_loop_exit(node, result)
                     else:
                         result = self._run_node(spec, inputs, [], None, False)
                 except RunnerError as error:
@@ -681,6 +709,7 @@ class Runner:
                     spec,
                     [],
                     **({"no_output": True} if self._no_output else {}),
+                    **({"loop_exited": True} if self._loop_exited else {}),
                     duration_ms=round((time.monotonic() - started) * 1000),
                 )
                 return result
@@ -848,7 +877,7 @@ class Runner:
                     now = time.monotonic()
                     ready = [
                         key for key in todo
-                        if (not rounds or rounds.due.get(key, 0) <= now or rounds.ending_early(key))
+                        if (not rounds or rounds.due.get(key, 0) <= now)
                         and dependencies[key] <= completed.keys()
                     ]
                     for key in ready:
@@ -858,7 +887,10 @@ class Runner:
                         node = todo.pop(key)
                         child = self._specs[node["uuid"], node["version"]]
                         if rounds:
-                            reason = None if key == start else rounds.skip_reason(node, edges[key], completed)
+                            if self._loop_exited:
+                                reason = "loop_exited"
+                            else:
+                                reason = None if key == start else rounds.skip_reason(node, edges[key], completed)
                             iteration, work = rounds.begin(key, reason)
                             if iteration:
                                 # This path cannot be scheduled again until its
@@ -901,13 +933,20 @@ class Runner:
                         for future in finished:
                             key = running.pop(future)
                             completed[key] = future.result()
-                            rounds.finish(key, completed[key])
+                            self._check_loop_exit(rounds.nodes[key], completed[key])
+                            if not self._loop_exited:
+                                rounds.finish(key, completed[key])
                     elif not ready and rounds and rounds.due:
                         self._cancel.wait(max(0, min(rounds.due.values()) - time.monotonic()))
                         continue
                     # A round can also finish entirely with skipped consumers.
                     if rounds:
                         self._gate()
+                        if self._loop_exited:
+                            # Drain dispatched workflows, skip pending work on
+                            # every branch and ignore all outstanding timers.
+                            rounds.due.clear()
+                            continue
                         for key, flags in rounds.advance(todo, completed):
                             self._gate()
                             node = todo[key]

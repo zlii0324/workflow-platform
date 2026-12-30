@@ -3,6 +3,12 @@ import {loopGroupLabel,type WorkflowLoop} from './model.ts'
 
 type Node=Pick<Card,'id'|'depends_on'|'loop'>
 
+// Never change a saved version in place. Opening an old counted loop in the
+// editor gives it the same schedule as a newly added continuous loop.
+export function editableLoops<T extends {loop?:WorkflowLoop}>(nodes:T[]):T[]{
+  return nodes.map(n=>n.loop&&n.loop.count!==0?{...n,loop:{...n.loop,count:0}}:n)
+}
+
 // A group is a single scheduling unit, even when its members are on
 // independent branches. Bindings and node IDs always stay on the cards.
 function units(cards:Node[]){
@@ -23,17 +29,19 @@ function units(cards:Node[]){
 
 export function loopScope(cards:Node[]){
   const list=units(cards)
-  const active=new Set<string>(),inherited=new Set<string>()
+  const active=new Set<string>(),inherited=new Set<string>(),continuous=new Set<string>()
   for(const [key,{members}] of list){
     const count=members[0].loop?.count??1
     if(count===0||count>1)active.add(key)
+    if(count===0)continuous.add(key)
   }
-  // Set iteration also visits newly added descendants.
-  for(const parent of active)for(const [key,unit] of list){
-    if(unit.parents.has(parent)){inherited.add(key);active.add(key)}
+  // Old graphs may contain count-limited loops. Only descendants of a
+  // continuous loop can request that the entire background assistant exit.
+  for(const scope of [active,continuous])for(const parent of scope)for(const [key,unit] of list){
+    if(unit.parents.has(parent)){inherited.add(key);scope.add(key)}
   }
   const ids=(keys:Set<string>)=>new Set([...keys].flatMap(k=>list.get(k)!.members.map(m=>m.id)))
-  return {repeated:ids(active),followers:ids(inherited)}
+  return {repeated:ids(active),followers:ids(inherited),continuous:ids(continuous)}
 }
 
 export function loopGroupError(cards:Node[]){

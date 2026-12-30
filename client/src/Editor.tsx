@@ -48,6 +48,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
   const {call}=useSession()
   const version=base?nextPatch(base,library):'1.0.0'
   const [doc,update]=useState<Draft>(()=>stored?refreshDraftReferences(stored.document,library):initial(base))
+  const counted=kind==='assistant'&&[...(base?.nodes??[]),...(stored?.document.graph??[])].some(n=>n.loop&&n.loop.count!==0)
   const [error,fail]=useState(''),[busy,setBusy]=useState(false),[note,notify]=useState(
     !stored?'':doc===stored.document?'已恢复本机草稿':'草稿已关联最新资源，请核对映射')
   const [revision,remount]=useState(0)
@@ -139,7 +140,9 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
       if(doc.deps.split(/\r?\n/).some(s=>s.trim()&&!/^[A-Za-z0-9][A-Za-z0-9._-]*\s*==\s*\d[A-Za-z0-9._+!-]*$/.test(s.trim())))return focusField('deps','请逐行填写包名和精确版本，例如 openpyxl==3.1.5。')
     }
     const additions=generatedSummary(pending,true)
-    if(!debug&&(base||additions)&&!await confirmAction('保存'+kinds[kind]+'？','将保存「'+doc.name.trim()+'」。'+
+    const changingLoop=counted&&(doc.graph??base?.nodes)?.some(n=>n.loop)
+    if(!debug&&(base||additions||changingLoop)&&!await confirmAction('保存'+kinds[kind]+'？','将保存「'+doc.name.trim()+'」。'+
+      (changingLoop?'新版不再按次数停止。循环会持续到手动停止或满足退出条件。':'')+
       (base?'本机将更新引用此资源的兼容编排，并删除不再使用的旧版。':'')+
       (additions?'同时保存 '+additions+'。请确认已核对编排、代码和权限。':''),'保存'))return
     setBusy(true);fail('')
@@ -200,6 +203,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
       <button className="primary" disabled={busy} onClick={()=>once(save)}><Save/>{busy?'处理中…':'保存'}</button>
     </header>
     {error&&<div className="error" role="alert" id="editor-error">{error}</div>}
+    {counted&&<div className="notice">原编排包含按次数执行的循环。编辑时已改为持续循环，请核对退出条件。保存后才会更新助手。</div>}
     <div inert={busy}>
       <div className="meta-fields">
         <label>名称<RequiredMark/><input autoFocus {...required('name','名称')} value={doc.name} placeholder={kinds[kind]+'名称'} onChange={e=>change({name:e.target.value})}/></label>
