@@ -141,7 +141,11 @@ class ResidentTests(unittest.TestCase):
         until((self.out / "ready").exists)
         time.sleep(1.2)
         self.assertIsNone(self.proc.poll())
-        (self.out / "incoming").write_text("new message")
+        # The listener consumes this event once. Publish only after writing,
+        # so another process cannot observe an empty, newly opened file.
+        pending = self.out / "incoming.tmp"
+        pending.write_text("new message")
+        pending.replace(self.out / "incoming")
         until(lambda: (self.out / "processed").exists() and
               (self.out / "processed").read_text() == "NEW MESSAGE")
         self.send({"control": "cancel"})

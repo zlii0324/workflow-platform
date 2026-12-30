@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState} from 'react'
 import {createPortal} from 'react-dom'
 import {Bot,ArrowRight,Code2,Layers3,Workflow,Play,Terminal,Square,X,Send,FolderOpen,Activity} from 'lucide-react'
+import {RequiredMark} from './RequiredMark.tsx'
 import {useSession} from './session.tsx'
 import {isLocal,key,ref,type Kind,type Meta,type Spec} from './model.ts'
 import {confirmAction} from './confirm.ts'
@@ -108,7 +109,7 @@ export function PlatformAI({disabled,onCreate,onResidents}:Props){
     if(!selected)return
     void once(async()=>{
       const spec=await call<Spec>('get',ref(selected))
-      if(spec.kind!=='assistant'||key(spec)!==key(selected))throw Error('助手版本已变化，请重新选择。')
+      if(spec.kind!=='assistant'||key(spec)!==key(selected))throw Error('助手已变化，请重新选择。')
       showRun({spec,local:isLocal(selected)})
     })
   }
@@ -129,7 +130,7 @@ export function PlatformAI({disabled,onCreate,onResidents}:Props){
       </div>
       {ai&&<div className="platform-thread" ref={thread} role="log" aria-label="本次对话">
         {!last&&<><h3>描述任务，或直接选择上方操作</h3>
-          <p>例如“帮我运行订单对账助手”或“创建一个持续监听目录变化的助手”。需要操作本机应用时，可交给 OpenCode CLI。</p>
+          <p>例如“帮我运行订单对账助手”或“创建助手，每隔 10 秒检查新邮件并分析本轮内容”。需要操作本机应用时，可交给 OpenCode CLI。</p>
           <p>平台 AI 会建议下一步。执行、生成和调用外部工具都需你确认。</p></>}
         {turns.map((turn,index)=><div key={index}>
           <p><strong>我</strong>{turn.text}</p><p><strong>平台 AI</strong>{turn.reply}</p>
@@ -142,21 +143,21 @@ export function PlatformAI({disabled,onCreate,onResidents}:Props){
           !rows.length&&!error?<p>本地还没有可运行的助手。请创建助手，或在共享库下载后重试。</p>:<>
             <label>搜索助手<input type="search" value={query} disabled={locked} placeholder="名称或说明"
               onChange={e=>{search(e.target.value);select('')}}/></label>
-            {matching.length?<label>助手及版本 *<select disabled={locked} value={selection} onChange={e=>select(e.target.value)}>
+            {matching.length?<label>选择助手<RequiredMark/><select disabled={locked} value={selection} onChange={e=>select(e.target.value)}>
               <option value="">请选择要运行的助手</option>
-              {matching.map(r=><option key={key(r)} value={key(r)}>{r.name} · v{r.version} · {isLocal(r)?'本机':'导入'}</option>)}
+              {matching.map(r=><option key={key(r)} value={key(r)}>{r.name} · {isLocal(r)?'本机':'导入'}</option>)}
             </select></label>:<p>找不到匹配的助手。<button onClick={()=>search('')}>清空搜索</button></p>}
             {selected&&<p>{selected.description}</p>}
           </>}
       </div>:<>
         {cli&&<div className="platform-fields">
           <p className="platform-warning">OpenCode 使用自己的模型和工具。工作目录不限制访问范围，请核对项目配置和任务内容。操作应用需已配置对应工具及系统权限。</p>
-          <div><span>程序 *</span><code>{paths?.executable||(paths?'未发现 OpenCode，请选择已安装的程序':'正在查找程序…')}</code><button disabled={locked} onClick={()=>pick('executable')}>选择程序</button></div>
-          <div><span>工作目录 *</span><code>{paths?.directory||'请选择可信的本机目录'}</code><button disabled={locked} onClick={()=>pick('directory')}><FolderOpen/>选择目录</button></div>
+          <div><span>程序<RequiredMark/></span><code>{paths?.executable||(paths?'未发现 OpenCode，请选择已安装的程序':'正在查找程序…')}</code><button disabled={locked} onClick={()=>pick('executable')}>选择程序</button></div>
+          <div><span>工作目录<RequiredMark/></span><code>{paths?.directory||'请选择可信的本机目录'}</code><button disabled={locked} onClick={()=>pick('directory')}><FolderOpen/>选择目录</button></div>
           {output&&<section role="status"><strong>OpenCode 回复 · 请核实实际结果</strong><pre>{output}</pre></section>}
         </div>}
         {!cli&&!ai&&<p>需求将带入 AI 生成窗口，可在发送前检查范围、调整方案并确认保存。已有草稿会在编辑器中恢复。</p>}
-        <label>{ai?'任务或补充说明':cli?'交给 OpenCode 的任务 *':'生成需求 *'}
+        <label>{ai?'任务或补充说明':cli?'交给 OpenCode 的任务':'生成需求'}{!ai&&<RequiredMark/>}
           <textarea ref={field} rows={4} disabled={locked} value={text} onChange={e=>write(e.target.value)}
             placeholder={cli?'描述要操作的应用、目标和边界，请勿输入密码或密钥':'描述目标、输入与预期结果，请勿输入凭据或个人信息'}
             onKeyDown={e=>{
@@ -176,7 +177,7 @@ export function PlatformAI({disabled,onCreate,onResidents}:Props){
             <button className="primary" disabled={locked||!text.trim()||(cli&&(!paths?.directory||!paths.executable))} onClick={send}>
               {ai?<Send/>:<ArrowRight/>}{ai?'发送':cli?'核对并执行':'进入 AI 生成'}</button>}
       </footer>
-      {run&&<Run {...run} close={()=>showRun(undefined)}/>}
+      {run&&<Run {...run} close={()=>showRun(undefined)} onResidentStarted={()=>{modal.current?.close();onResidents()}}/>}
     </dialog>,document.body)}
   </>
 }

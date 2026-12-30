@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {accepts,compileGraph} from '../src/graph.ts'
+import {accepts,compileGraph,loopScope} from '../src/graph.ts'
+import {afterRemoval,nextGroupId,setLoopGroup,updateLoop} from '../src/loopGroups.ts'
 
 const ref={uuid:'step-id',version:'1.0.2'}
 const field=(type,extra={})=>({type,description:'说明',...extra})
@@ -12,6 +13,56 @@ const card=(id,depends_on=[],bindings={})=>({...ref,id,x:120,y:80,depends_on,bin
 const node=(node,path)=>({source:'node',node,path})
 const input=path=>({source:'input',path})
 const constant=value=>({source:'constant',value})
+
+test('画布只标识随上游重复的节点，分支汇合读取本轮两个输出，断开连线后重新计算',()=>{
+  const poll={...card('poll'),loop:{count:0,interval_seconds:10}}
+  const join=card('join',['topic','priority','config'],{
+    subject:node('topic','/text'),level:node('priority','/text'),config:node('config','/text')
+  })
+  const cards=[join,card('priority',['poll']),card('topic',['poll']),card('config'),poll]
+  const {repeated,followers}=loopScope(cards)
+  assert.deepEqual(followers,new Set(['topic','priority','join']))
+  assert.deepEqual(repeated,new Set(['poll',...followers]))
+  const graph=compileGraph('assistant',cards,[flow({subject:text,level:text,config:text}),flow(),flow(),flow(),flow()])
+  assert.deepEqual(graph.nodes.find(n=>n.id==='join').bindings,join.bindings)
+  for(const id of ['topic','priority']){
+    const child=graph.nodes.find(n=>n.id===id)
+    assert.deepEqual(child.bindings.text,node('poll','/text'))
+    assert.equal(child.loop,undefined)
+  }
+  cards[1].depends_on=[]
+  assert.deepEqual(loopScope(cards).followers,new Set(['topic','join']))
+  poll.loop.count=1
+  assert.equal(loopScope(cards).repeated.size,0)
+})
+
+test('同一流程多处引用时，各自的循环模式、间隔和下游映射可重新编译',()=>{
+  const finite={count:3,interval_seconds:1},continuous={count:0,interval_seconds:86400}
+  const cards=[{...card('a'),loop:finite},{...card('b',['a']),loop:continuous},card('c')]
+  const parts=cards.map(()=>flow())
+  const graph=compileGraph('assistant',cards,parts)
+  assert.deepEqual(graph.nodes[0].loop,finite)
+  assert.deepEqual(graph.nodes[1].loop,continuous)
+  assert.deepEqual(graph.nodes[1].bindings.text,node('a','/text'))
+  assert(!Object.hasOwn(graph.nodes[2],'loop'))
+  assert.deepEqual(compileGraph('assistant',JSON.parse(JSON.stringify(graph.nodes)),parts),graph)
+  finite.count=10
+  assert.equal(graph.nodes[0].loop.count,3)
+})
+
+test('仅助手的流程节点允许循环，次数及间隔必须为范围内的整数',()=>{
+  const make=loop=>({...card('a'),loop})
+  const valid={count:10000,interval_seconds:1}
+  assert.throws(()=>compileGraph('workflow',[make(valid)],[part()]),/循环/)
+  const compile=loop=>compileGraph('assistant',[make(loop)],[flow()])
+  assert.deepEqual(compile(valid).nodes[0].loop,valid)
+  for(const value of [null,{},false,{...valid,extra:1},{count:0},{interval_seconds:1}])
+    assert.throws(()=>compile(value),/循环|次数/)
+  for(const count of [-1,0.5,10001,false,'3',NaN])
+    assert.throws(()=>compile({...valid,count}),/次数/)
+  for(const interval_seconds of [-1,0,1.5,86401,true,'1',Infinity])
+    assert.throws(()=>compile({...valid,interval_seconds}),/间隔/)
+})
 
 test('乱序拖入的节点按拓扑排序，保留版本、确认标记、坐标和字段绑定',()=>{
   const a=card('n1'),b={...card('n2',['n1']),x:456,confirm_required:true}
@@ -142,4 +193,50 @@ test('文件输出可接下游，另存为各自选择，不能把路径作为�
   assert.throws(()=>compileGraph('workflow',cards,[part(io,{result:text}),sequence[1]]),/不兼容/)
   const branches=compileGraph('assistant',[card('a'),card('b')],[flow(io,{result:file}),flow(io,{result:file})])
   assert.deepEqual(branches.input_schema.required,['source','destination','b_destination'])
+})
+
+test('同一组内的多个流程共享一套循环设置，修改、移出和删除保留原始依赖',()=>{
+  const cards=[card('a'),card('b',['a']),card('c'),card('d',['b']),card('e',['c'])]
+  const loop={count:0,interval_seconds:10}
+  const group=nextGroupId(cards)
+  const grouped=setLoopGroup(cards,group,new Set(['a','b','c']),loop)
+  assert.notEqual(nextGroupId(grouped),group)
+  assert.deepEqual(loopScope(grouped).followers,new Set(['d','e']))
+  assert.deepEqual(cards.map(c=>c.loop),cards.map(()=>undefined))
+  const revised=updateLoop(grouped,grouped[1],{count:2,interval_seconds:5})
+  const spec=compileGraph('assistant',revised,cards.map(()=>flow()))
+  assert.deepEqual(spec.nodes.map(n=>n.depends_on),cards.map(n=>n.depends_on))
+  assert.deepEqual(spec.nodes[1].bindings.text,node('a','/text'))
+  assert.deepEqual(spec.nodes.slice(0,3).map(n=>n.loop),Array(3).fill({group,count:2,interval_seconds:5}))
+  assert.deepEqual(updateLoop(revised,revised[2],undefined),cards)
+  const smaller=setLoopGroup(revised,group,new Set(['a','b']),loop)
+  assert.equal(smaller[2].loop,undefined)
+  assert.deepEqual(loopScope(smaller).repeated,new Set(['a','b','d']))
+  const single=afterRemoval(smaller.filter(n=>n.id!=='b'),group)
+  assert.deepEqual(single[0].loop,loop)
+})
+
+test('不能创建单成员、不一致或会相互等待的循环组',()=>{
+  const loop={count:2,interval_seconds:5,group:'g1'}
+  const check=cards=>compileGraph('assistant',cards,cards.map(()=>flow()))
+  const a={...card('a'),loop}, b={...card('b',['a']),loop}
+  for(const group of ['','1g','_g','组','g 2','x'.repeat(33),null,1]){
+    assert.throws(()=>check([a,{...b,loop:{...loop,group}}]),/循环组标识/)
+  }
+  assert.throws(()=>check([a]),/至少需要两个/)
+  assert.throws(()=>check([a,{...b,loop:{...loop,interval_seconds:3}}]),/相同/)
+  assert.throws(()=>check([a,card('m',['a']),{...b,depends_on:['m']}]),/相互依赖/)
+  const other={...loop,group:'g2'}
+  assert.throws(()=>check([a,{...card('c',['a']),loop:other},{...card('d'),loop:other},
+    {...b,depends_on:['d']}]),/相互依赖/)
+  assert.throws(()=>setLoopGroup([a,b],'g2',new Set(['b']),other),/其他循环组/)
+})
+
+test('上游循环驱动整个下游组，内部连线不会误标嵌套循环',()=>{
+  const cards=[card('a'),card('b',['a']),card('c'),card('d',['c'])]
+  const group=setLoopGroup(cards,'mail',new Set(['b','c']),{count:1,interval_seconds:2})
+  assert.equal(loopScope(group).repeated.size,0)
+  group[0].loop={count:2,interval_seconds:10}
+  assert.deepEqual(loopScope(group).followers,new Set(['b','c','d']))
+  assert.deepEqual(loopScope(group).repeated,new Set(['a','b','c','d']))
 })

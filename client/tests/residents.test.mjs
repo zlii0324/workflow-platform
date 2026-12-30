@@ -3,12 +3,12 @@ import assert from 'node:assert/strict'
 import {EventEmitter} from 'node:events'
 import {PassThrough} from 'node:stream'
 import {setImmediate as nextTick} from 'node:timers/promises'
-import {createResidents} from '../residents.cjs'
+import {createResidents,reviewLoops} from '../residents.cjs'
 
 const alice='accounts/site/alice',bob='accounts/site/bob'
 const ref=({uuid,version})=>({uuid,version})
 const until=()=>Date.now()+60000
-const resource=(kind,uuid,name)=>({kind,uuid,version:'1.0.0',name,status:'ready',origin:'local',capabilities:[]})
+const resource=(kind,uuid,name)=>({kind,uuid,hash:'sha-'+uuid,version:'1.0.0',name,status:'ready',origin:'local',capabilities:[]})
 
 function setup({confirmStart=async()=>true,confirmStep=async()=>true,authorize=async()=>true}={}){
   const assistant=resource('assistant','bot','消息助手'),step=resource('step','listen','检查新消息')
@@ -37,11 +37,12 @@ function setup({confirmStart=async()=>true,confirmStep=async()=>true,authorize=a
   })
   const read=async req=>{
     if(req.action==='list')return rows
+    if(req.action==='get')return rows.find(r=>r.uuid===req.uuid&&r.version===req.version)
     assert.equal(req.action,'inspect')
     return {items:[rows.find(r=>r.uuid===req.uuid&&r.version===req.version),...items.slice(1)]}
   }
   const start=(overrides={},dir=alice)=>manager.start(dir,{...request,...overrides},read,authorize)
-  return {manager,children,publications,reviews,approvals,start,assistant,flow,step,rows,request}
+  return {manager,children,publications,reviews,approvals,start,assistant,flow,step,rows,items,request}
 }
 
 test('启动确认和停止清理期间禁止同一助手重复启动，结束后允许重新启动',async()=>{
@@ -60,7 +61,7 @@ test('启动确认和停止清理期间禁止同一助手重复启动，结束�
   assert.equal(manager.count(),1)
   assert.equal(child.dir,alice)
   assert.deepEqual(child.writes,[{action:'run',...ref(request),inputs:request.inputs,
-    resident:request.step,interactive:true,confirmed:true}])
+    resident:request.step,approvedHashes:['sha-bot','sha-flow','sha-listen'],interactive:true,confirmed:true}])
   assert.equal(manager.stop(alice,job).status,'stopping')
   manager.stop(alice,job)
   assert.deepEqual(child.writes.slice(1),[{control:'cancel'}])
@@ -118,6 +119,33 @@ test('仅记录可信名称和有限状态，心跳不积累，正常结束需�
   child.close()
   assert.equal(manager.list(alice)[0].status,'completed')
   assert.doesNotMatch(JSON.stringify([publications,manager.list(alice)]),/private-/)
+})
+
+test('原会话续期不打断启动授权，恢复时补发在离线期间结束的任务，退出后不再续期',async t=>{
+  let now=1000
+  t.mock.method(Date,'now',()=>now)
+  const gate=Promise.withResolvers()
+  const {manager,start,children,publications}=setup({confirmStart:()=>gate.promise})
+  await manager.attach(alice,now+10)
+  const opening=start()
+  await nextTick()
+  manager.renew(alice,now+50)
+  now+=20
+  gate.resolve(true)
+  await opening
+  assert.equal(manager.list(alice).length,1)
+  now+=40
+  children[0].close()
+  assert.deepEqual(manager.list(alice),[])
+  const count=publications.length
+  manager.renew(bob,until())
+  assert.equal(publications.length,count)
+  manager.renew(alice,until())
+  assert.equal(publications.length,count+1)
+  assert.ok(publications.at(-1)[0].endedAt)
+  manager.detach(alice,false)
+  manager.renew(alice,until())
+  assert.deepEqual(manager.list(alice),[])
 })
 
 test('会话到期隐藏本机任务，同一账号可重新接管，跨账号切换等待旧进程退出',async()=>{
@@ -276,4 +304,170 @@ test('即使尚未收到显式登出通知，时钟过期也无法确认步骤�
   child.close()
   await manager.attach(alice,now+100)
   assert.equal(manager.list(alice)[0].status,'stopped')
+})
+
+test('持续循环根据已保存的流程授权一次，运行参数和步骤限时不被改写',async()=>{
+  const {manager,children,start,assistant,flow,request,reviews,approvals,publications}=setup()
+  await manager.attach(alice,until())
+  assistant.nodes=[{...ref(flow),loop:{count:0,interval_seconds:10}}]
+  const job=await start({loop:true,step:undefined,loops:[{name:'private-injected',interval_seconds:0}],
+    draft:{},debug:{},approvedHashes:[]})
+  const schedule=[{name:flow.name,interval_seconds:10}]
+  assert.equal(reviews.length,1)
+  assert.deepEqual(reviews[0].loops,schedule)
+  assert.deepEqual(job.loops,schedule)
+  assert(!job.step)
+  const [child]=children
+  assert.deepEqual(child.writes,[{action:'run',...ref(request),inputs:request.inputs,loop:true,
+    approvedHashes:['sha-bot','sha-flow','sha-listen'],interactive:true,confirmed:true}])
+  child.progress('running',{...ref(flow),iteration:1})
+  child.progress('running',{...ref(flow),iteration:2})
+  const [running]=manager.list(alice)
+  assert.equal(running.status,'running')
+  assert.equal(running.events[0].iteration,2)
+  assert.equal(approvals.length,0)
+  assert.doesNotMatch(JSON.stringify(publications),/private-|sha-/)
+  manager.stop(alice,job)
+  assert.deepEqual(child.writes.at(-1),{control:'cancel'})
+  child.close()
+  assert.equal(manager.count(),0)
+})
+
+test('同一流程在下游复用时按节点区分，保留每轮下游完成和间隔等待，且不转发输入输出',async()=>{
+  const {manager,children,start,assistant,flow,step,approvals,publications}=setup()
+  await manager.attach(alice,until())
+  const poll='private-poll',process='private-process'
+  assistant.nodes=[{...ref(flow),id:poll,loop:{count:0,interval_seconds:10}},
+    {...ref(flow),id:process,depends_on:[poll]}]
+  const job=await start({loop:true,step:undefined})
+  const [child]=children
+  const values={inputs:'private-in',outputs:'private-out',name:'private-name'}
+  for(const iteration of [1,2]){
+    const root={...ref(flow),iteration,node_path:[poll],...values}
+    const downstream={...root,node_path:[process]}
+    const task={iteration,node_path:[process,'private-step'],...values}
+    child.progress('running',root)
+    assert.equal(manager.list(alice)[0].events[0].downstream,undefined)
+    child.progress('success',root)
+    child.progress('running',downstream)
+    for(let i=0;i<24;i++){
+      child.progress('running',task)
+      child.progress('step_success',task)
+    }
+    child.progress('success',downstream)
+    child.progress('loop_wait',root)
+    child.progress('heartbeat')
+    const [current]=manager.list(alice)
+    assert.equal(current.status,'running')
+    assert.equal(current.events.length,40)
+    assert.deepEqual(current.events.slice(0,3).map(e=>[e.name,e.status,e.downstream,e.iteration]),[
+      [flow.name,'loop_wait',undefined,iteration],
+      [flow.name,'success',true,iteration],
+      [step.name,'step_success',true,iteration],
+    ])
+  }
+  const [{events}]=manager.list(alice)
+  assert.deepEqual(events.filter(e=>e.status==='loop_wait').map(e=>e.iteration),[2,1])
+  assert.deepEqual(events.filter(e=>e.status==='success'&&e.downstream).map(e=>e.iteration),[2,1])
+  assert.equal(approvals.length,0)
+  assert.doesNotMatch(JSON.stringify(publications),/private-|sha-/)
+  manager.stop(alice,job)
+  child.close()
+})
+
+test('长期任务按组授权，组员和下游按流程实例区分，每轮全组只等待一次',async()=>{
+  const {manager,children,start,assistant,flow,items,reviews,publications}=setup()
+  await manager.attach(alice,until())
+  const check=resource('workflow','check','检查邮件')
+  items.push(check)
+  const loop={group:'g1',count:0,interval_seconds:10}
+  assistant.nodes=[
+    {...ref(check),id:'private-a',loop},
+    {...ref(flow),id:'private-b',loop,depends_on:['private-a']},
+    {...ref(flow),id:'private-c',depends_on:['private-b']}
+  ]
+  const job=await start({loop:true,step:undefined,group:'private-injected'})
+  assert.deepEqual(job.loops,[{group:'g1',name:'循环组 1 · 检查邮件、接收消息',interval_seconds:10}])
+  assert.equal(reviews.length,1)
+  assert.deepEqual(reviews[0].loops,job.loops)
+  const [child]=children
+  const event=(resource,...node_path)=>({...ref(resource),iteration:1,node_path,group:'private-injected'})
+  child.progress('running',event(check,'private-a'))
+  child.progress('step_success',event(items[2],'private-b','private-step'))
+  child.progress('success',event(flow,'private-b'))
+  child.progress('success',event(flow,'private-c'))
+  child.progress('loop_wait',event(flow,'private-b'))
+  child.progress('loop_wait',event(check,'private-a'))
+  const [{events,status}]=manager.list(alice)
+  assert.equal(status,'running')
+  assert.deepEqual(events.filter(e=>e.iteration).map(e=>[e.status,e.group,e.downstream]),[
+    ['loop_wait','g1',undefined],['success',undefined,true],['success','g1',undefined],
+    ['step_success','g1',undefined],['running','g1',undefined]
+  ])
+  assert.doesNotMatch(JSON.stringify(publications),/private-|sha-/)
+  manager.stop(alice,job)
+  child.close()
+})
+
+test('前台确认合并同组次数和间隔，跳过同组上游和不相关的循环',()=>{
+  const {assistant,flow,items}=setup()
+  const loop={group:'mail',count:4,interval_seconds:8}
+  assistant.nodes=[
+    {...ref(flow),id:'a',loop},
+    {...ref(flow),id:'b',loop,depends_on:['a']},
+    {...ref(flow),id:'c',loop:{count:2,interval_seconds:5}}
+  ]
+  assert.deepEqual(reviewLoops(assistant,items).loops,[
+    {group:'mail',name:'循环组 mail · 接收消息（2 个节点）',count:4,interval_seconds:8},
+    {name:'接收消息',count:2,interval_seconds:5}
+  ])
+  assert.deepEqual(reviewLoops(assistant,items,{mode:'from',node:'b'}).loops,[
+    {group:'mail',name:'循环组 mail · 接收消息',count:4,interval_seconds:8}
+  ])
+  assert.deepEqual(reviewLoops(assistant,items,{mode:'only',node:'a'}).loops,[])
+})
+
+test('在授权之前拒绝无效组标识、单成员和次数、间隔不一致的循环组',async()=>{
+  const {manager,start,assistant,flow,children,reviews}=setup()
+  await manager.attach(alice,until())
+  const loop={group:'g1',count:0,interval_seconds:10}
+  for(const changes of [null,{group:'1g'},{group:'x'.repeat(33)},{count:2},{interval_seconds:1}]){
+    assistant.nodes=[{...ref(flow),id:'a',loop}]
+    if(changes)assistant.nodes.push({...ref(flow),id:'b',loop:{...loop,...changes}})
+    await assert.rejects(start({loop:true,step:undefined}),/循环组/)
+  }
+  assert.equal(children.length,0)
+  assert.equal(reviews.length,0)
+})
+
+test('拒绝未配置、有限次、间隔无效或混用监听步骤的持续循环请求',async()=>{
+  const {manager,children,start,assistant,flow,step,reviews}=setup()
+  await manager.attach(alice,until())
+  const loop={loop:true,step:undefined}
+  await assert.rejects(start(loop),/没有持续循环/)
+  for(const [count,interval_seconds] of [[3,5],[0,0],[0,86401],[0,1.5]]){
+    assistant.nodes=[{...ref(flow),loop:{count,interval_seconds}}]
+    await assert.rejects(start(loop))
+  }
+  assistant.nodes=[{...ref(flow),loop:{count:0,interval_seconds:5}}]
+  await assert.rejects(start({loop:true}),/监听步骤/)
+  await assert.rejects(start({...loop,loop:'true'}))
+  step.origin='imported'
+  await assert.rejects(start(loop),/本机创建/)
+  step.origin='local'
+  step.capabilities=['clipboard']
+  await assert.rejects(start(loop),/剪贴板/)
+  assert.equal(reviews.length,0)
+  assert.equal(children.length,0)
+})
+
+test('已保存助手可使用列表隐藏的本机依赖，但拒绝隐藏的导入依赖',async()=>{
+  const {manager,rows,flow,step,start,children}=setup()
+  await manager.attach(alice,until())
+  rows.splice(1,2)
+  rows.push({...flow,version:'2.0.0'},{...step,version:'2.0.0'})
+  await start()
+  children[0].close()
+  step.origin='imported'
+  await assert.rejects(start(),/本机创建/)
 })

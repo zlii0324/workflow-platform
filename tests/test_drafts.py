@@ -47,3 +47,15 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(app.action(dict(action="export", **ref)), [spec])
         app.action(dict(action="draftDelete", kind="step", base=ref))
         self.assertEqual(app.action(dict(action="get", **ref)), spec)
+
+    def test_grouped_workflow_canvas_round_trips_during_editing(self):
+        node = examples()[-1]["nodes"][0]
+        node["loop"] = dict(group="g1", count=2, interval_seconds=10)
+        doc = dict(uuid=str(uuid4()), graph=[node])
+        for size in (1, 2):
+            if size == 2:
+                doc["graph"].append(dict(node, id="parallel"))
+            self.local.action(dict(action="draftPut", kind="assistant", document=doc))
+            saved = self.local.action(dict(action="draftGet", kind="assistant"))
+            self.assertEqual(saved["document"], doc)
+        self.assertEqual(self.local.action(dict(action="list")), [])

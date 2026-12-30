@@ -138,5 +138,5 @@ npm --prefix client test
 
 - Windows 运行新生成的 EXE，按提示安装到 `%LOCALAPPDATA%\Programs\WorkflowStudio` 下的版本目录，可选创建快捷方式和立即启动。macOS 运行 PKG 后从「应用程序」打开。
 - 安装版使用内置运行时，目标机无需预装 Python、Go 或 Node.js。首次启动前请按[连接说明](../client/README.md#连接服务端)配置终端。单机版保持 `WF_URL` 为空可独立建号。
-- 在目标设备上核对首次安装、重装、账号登录、[示例运行和共享](../README.md#登录与共享验收)。程序与用户数据分开保存，升级前仍应完整备份。
+- 在目标设备上核对首次安装、重装、账号登录和[助手创建、运行与共享](../README.md#登录与共享验收)。新账号首次登录应进入空的「助手库」。程序与用户数据分开保存，升级前仍应完整备份。
 - 应用资源目录中有 `components.json`、`licenses/` 与包元数据。当前 Windows 安装器未使用企业证书签名，macOS 应用仅本地临时签名，安装包未经 Developer ID 签名和公证。受管终端需按组织要求验收。

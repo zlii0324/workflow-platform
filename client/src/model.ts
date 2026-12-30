@@ -4,7 +4,9 @@ export type Meta=Ref & {name:string;description:string;kind:Kind;category?:strin
 export type Property={type:string;description:string;default?:unknown}
 export type Schema={type:'object';properties:Record<string,Property>;required?:string[]}
 export type Binding={source:'input'|'node'|'constant';node?:string;path?:string;value?:unknown}
-type NodeRef=Ref & {id:string;x?:number;y?:number;confirm_required?:boolean;bindings:Record<string,Binding>;depends_on:string[]}
+export type WorkflowLoop={count:number;interval_seconds:number;group?:string}
+export const loopGroupLabel=(id:string)=>'循环组 '+id.replace(/^g([1-9][0-9]*)$/,'$1')
+type NodeRef=Ref & {id:string;x?:number;y?:number;confirm_required?:boolean;loop?:WorkflowLoop;bindings:Record<string,Binding>;depends_on:string[]}
 export type Spec=Meta & {scenarios:string[];input_schema:Schema;output_schema:Schema;
   code?:string;nodes?:NodeRef[];outputs?:Record<string,Binding>;timeout_seconds?:number;
   capabilities?:string[];confirm_required?:boolean;dependencies?:Array<{name:string;version:string}>}

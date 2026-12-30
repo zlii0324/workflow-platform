@@ -1,7 +1,7 @@
 import json
 import os
 import secrets
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -40,14 +40,20 @@ def data():
     return val
 
 
-def auth(func):
+def auth(func=None, *, refresh=False):
+    if func is None:
+        return partial(auth, refresh=refresh)
+
     @wraps(func)
     def wrapped(*args, **kwargs):
         app = current_app
         token = request.headers.get("Authorization", "")
         if not token.startswith("Bearer "):
             return jsonify(error="请先登录"), 401
-        user_id, stamp, g.session_id = app.tokens.loads(token[7:], max_age=3600)
+        # The endpoint, never a client-supplied header, selects the credential.
+        signer = app.refresh_tokens if refresh else app.tokens
+        lifetime = 30 * 86400 if refresh else 3600
+        user_id, stamp, g.session_id = signer.loads(token[7:], max_age=lifetime)
         with app.db.session(write=request.method != "GET") as s:
             unit = Unit(app.db, s)
             # A valid signature alone is insufficient. Require an issued session
@@ -99,6 +105,14 @@ def health():
     return {"status": "ok", "version": "1.2", "tables": len(current_app.db.tables)}
 
 
+def session_tokens(user, session_id, *, desktop):
+    claims = [user.id, user.updated_at, session_id]
+    result = {"token": current_app.tokens.dumps(claims)}
+    if desktop:
+        result["refresh_token"] = current_app.refresh_tokens.dumps(claims)
+    return result
+
+
 @api.post("/api/login")
 def login():
     with current_app.db.session(write=True) as s:
@@ -106,13 +120,24 @@ def login():
         session_id = uid()
         u = authenticate(r, data(), session_id)
         profile = public(r, u)
-        if request.headers.get("X-Workflow-Admin") == "1":
+        admin = request.headers.get("X-Workflow-Admin") == "1"
+        if admin:
             allow(profile["admin"], "此账号没有管理员权限")
+        desktop = not admin and request.headers.get("X-Workflow-Desktop") == "1"
         return dict(
-            token=current_app.tokens.dumps([u.id, u.updated_at, session_id]),
+            **session_tokens(u, session_id, desktop=desktop),
             user=profile,
             public_key=current_app.signing_key.public_key().public_bytes_raw().hex(),
         )
+
+
+@api.post("/api/session/refresh")
+@auth(refresh=True)
+def refresh_session(p):
+    return dict(
+        **session_tokens(p.user, g.session_id, desktop=True),
+        user=public(p.r, p.user),
+    )
 
 
 @api.get("/api/me")

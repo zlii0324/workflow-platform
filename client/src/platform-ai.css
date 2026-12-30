@@ -1,6 +1,6 @@
-nav>button.platform-link{color:#dcfffa;background:#204658;border:1px solid #397275}
-nav>button.platform-link:hover{background:#295968}
-.platform-link svg{color:#91eee2}
+nav>button.platform-link{color:white;background:#ffffff14;border:1px solid #ffffff4d}
+nav>button.platform-link:hover{background:#ffffff26}
+.platform-link svg{color:white}
 dialog.platform-ai[open]{display:flex;flex-direction:column;gap:16px;width:min(808px,92vw);min-width:0;overflow:auto}
 .platform-ai>header h2,.platform-tools,.platform-fields>div:not(.skeleton){display:flex;gap:8px;align-items:center}
 .platform-ai>header h2 svg{width:20px;height:20px;color:var(--accent)}
@@ -8,8 +8,8 @@ dialog.platform-ai[open]{display:flex;flex-direction:column;gap:16px;width:min(8
 .platform-ai>header button{padding:8px}
 .platform-tools{flex-wrap:wrap;gap:4px;border-bottom:1px solid var(--line);padding-bottom:12px}
 .platform-tools button{padding:8px;min-height:36px;gap:4px;border-color:transparent}
-.platform-tools button[aria-pressed=true]{color:var(--hover);font-weight:600;background:var(--tint);border-color:#91c8be}
-.platform-thread{background:#f5f8fa;border:1px solid var(--line);border-radius:var(--radius);padding:16px;min-height:144px;max-height:36vh;overflow:auto}
+.platform-tools button[aria-pressed=true]{color:var(--hover);font-weight:600;background:var(--tint);border-color:var(--hover-line)}
+.platform-thread{background:var(--page);border:1px solid var(--line);border-radius:var(--radius);padding:16px;min-height:144px;max-height:36vh;overflow:auto}
 .platform-thread p{margin-top:8px;white-space:pre-wrap}
 .platform-thread strong{display:block;font-size:12px;color:var(--ink)}
 .platform-thread div+div{border-top:1px solid var(--line);margin-top:12px}
@@ -18,7 +18,7 @@ dialog.platform-ai[open]{display:flex;flex-direction:column;gap:16px;width:min(8
 .platform-fields>div code{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .platform-fields>div>span{width:80px;font-weight:600}
 .platform-fields pre{margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:20vh;overflow:auto}
-.platform-warning{padding:8px 12px;background:#fff4dd;color:var(--warning);border-left:4px solid #b97212}
+.platform-warning{padding:8px 12px;background:var(--warning-bg);color:var(--warning);border-left:4px solid var(--warning-line)}
 .platform-ai>label textarea{line-height:1.5;resize:vertical;min-height:88px}
 .platform-ai>footer{margin:0}
 .platform-ai>.error{display:flex;align-items:center;gap:12px;overflow-wrap:anywhere}

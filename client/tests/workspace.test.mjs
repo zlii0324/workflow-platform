@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {tmpdir} from 'node:os'
+import {setImmediate as settle} from 'node:timers/promises'
 import {createWorkspace} from '../workspace.cjs'
 import llm from '../llm.cjs'
 
@@ -18,6 +19,9 @@ function setup(options={}) {
       http.push({url,...req})
       if (state.offline) throw Error('offline')
       if (url.endsWith('/prompts')) return Response.json({items:[]})
+      if (url.endsWith('/session/refresh')&&state.refresh)return state.refresh(req)
+      if (url.endsWith('/login')&&state.refresh)
+        return Response.json({user:state.user,token:'access0',refresh_token:'renew0'})
       return Response.json({user:state.user,token:'private'},{status:state.status})
     },
     async send(req,dir) { sent.push({req,dir}); return {ok:true,data:[]} },
@@ -27,10 +31,116 @@ function setup(options={}) {
   return {...workspace,http,sent,state}
 }
 
+const minute=60000
+const refreshed=(index=1,user=alice)=>Response.json({user,token:'access'+index,refresh_token:'renew'+index})
+test('主进程独立跨小时续期，长任务、MCP 和后台助手使用同一会话，注销后停止',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout']})
+  const started=Promise.withResolvers(),done=Promise.withResolvers(),renewals=[]
+  let n=0,closed=0
+  const {request,state,http,sent}=setup({
+    residents:{attach(){},detach(){},halt(){},renew:(dir,until)=>renewals.push([path.basename(dir),until])},
+    mcp:{bind(access){if(!access)closed++}},
+    dispatchEngine:async req=>{
+      sent.push(req)
+      if(req.action==='run'){started.resolve();await done.promise}
+      return {ok:true,data:[]}
+    }
+  })
+  state.refresh=()=>refreshed(++n)
+  assert.deepEqual(await request(login),{ok:true,data:alice})
+  assert.equal(http[0].headers['X-Workflow-Desktop'],'1')
+  const running=request({action:'run'})
+  await started.promise
+  for(let i=1;i<=3;i++){
+    t.mock.timers.tick(50*minute)
+    await settle()
+    assert.equal(n,i)
+    assert.deepEqual(renewals.at(-1),[alice.uuid,Date.now()+60*minute])
+    assert.equal(http.at(-1).method,'POST')
+    assert.equal(http.at(-1).headers.Authorization,'Bearer renew'+(i-1))
+    assert.deepEqual(JSON.parse(http.at(-1).body),{})
+  }
+  done.resolve()
+  assert.equal((await running).ok,true)
+  assert.equal(closed,0)
+  assert.equal((await request({action:'library'})).ok,true)
+  assert.equal(sent.at(-1).connection.token,'access3')
+  assert.doesNotMatch(JSON.stringify(sent),/renew|test pwd/)
+  await request({action:'logout'})
+  assert.equal(closed,1)
+  assert.equal(http.at(-1).headers.Authorization,'Bearer access3')
+  t.mock.timers.tick(100*minute)
+  await settle()
+  assert.equal(n,3)
+})
+
+test('从休眠恢复与多个请求共用一次续期，短暂断网不丢失账号，过期后等待联网',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout']})
+  const {request,state,resume,http,sent}=setup()
+  const response=Promise.withResolvers()
+  state.refresh=()=>response.promise
+  await request(login)
+  state.offline=true
+  t.mock.timers.tick(50*minute)
+  await settle()
+  assert.equal((await request({action:'session'})).data.offline,true)
+  t.mock.timers.setTime(120*minute)
+  assert.equal((await request({action:'draftGet'})).code,'UNAVAILABLE')
+  assert.equal(sent.length,0)
+  state.offline=false
+  const count=http.length
+  const results=[resume(),request({action:'session'}),request({action:'list'}),request({action:'draftGet'})]
+  assert.equal(http.length,count+1)
+  response.resolve(refreshed())
+  for(const r of await Promise.all(results))assert.equal(r.ok,true)
+  assert.equal(http.at(-1).headers.Authorization,'Bearer access1')
+  assert.equal(sent.length,2)
+  await request({action:'logout'})
+})
+
+test('续期失败自动重试，注销或身份不匹配时不会恢复已失效的会话',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout']})
+  for(const failure of [()=>new Response(null,{status:401}),()=>new Response(null,{status:403}),()=>refreshed(1,bob)]){
+    const {request,state}=setup()
+    state.refresh=()=>new Response(null,{status:503})
+    await request(login)
+    t.mock.timers.tick(50*minute)
+    await settle()
+    assert.equal((await request({action:'session'})).data.uuid,alice.uuid)
+    state.refresh=failure
+    t.mock.timers.tick(30000)
+    await settle()
+    assert.equal((await request({action:'session'})).data,null)
+  }
+})
+
+test('退出和切换账号后丢弃旧续期结果，休眠后退出仍撤销原会话',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout']})
+  const {request,state,http,resume}=setup()
+  const response=Promise.withResolvers()
+  state.refresh=()=>response.promise
+  await request(login)
+  t.mock.timers.setTime(51*minute)
+  const pending=resume()
+  const signal=http.at(-1).signal
+  await request({action:'logout'})
+  assert.equal(signal.aborted,true)
+  state.user=bob
+  await request({...login,login:'bob'})
+  response.resolve(refreshed())
+  assert.equal((await pending).code,'AUTH_REQUIRED')
+  assert.deepEqual((await request({action:'session'})).data,bob)
+  state.refresh=()=>refreshed(2,bob)
+  t.mock.timers.setTime(180*minute)
+  await request({action:'logout'})
+  assert.equal(http.at(-1).headers.Authorization,'Bearer access2')
+  assert.equal((await request({action:'session'})).data,null)
+})
+
 test('未登录和凭据错误均不能访问工作区',async()=>{
   const {request,sent,http,state}=setup()
   assert.deepEqual(await request({action:'session'}),{ok:true,data:null})
-  for (const action of ['list','save','seed','get','run']) {
+  for (const action of ['list','save','get','run']) {
     assert.equal((await request({action,token:'fake',uuid:alice.uuid})).code,'AUTH_REQUIRED')
   }
   assert.equal(http.length,0)
@@ -73,7 +183,7 @@ test('失效会话和错误身份阻止本地操作',async()=>{
     const {request,sent,state}=setup()
     await request(login)
     Object.assign(state,change)
-    assert.equal((await request({action:'seed'})).code,'AUTH_REQUIRED')
+    assert.equal((await request({action:'save'})).code,'AUTH_REQUIRED')
     assert.equal((await request({action:'session'})).data,null)
     assert.equal(sent.length,0)
   }
@@ -179,17 +289,15 @@ test('选择文件需要登录，只传扩展名和模式给系统对话框，�
   assert.ok(!JSON.stringify(http).includes('/private'))
 })
 
-test('载入示例仅转发允许的示例名，保留原默认接口，不能指定脚本或触发上传执行',async()=>{
+test('桌面端拒绝旧的载入示例请求，不访问本地资源或远端服务',async()=>{
   const {request,sent,http}=setup()
   await request(login)
-  for(const demo of [undefined,'title','quality','excel']){
-    const reply=await request({action:'seed',demo,confirmed:true,spec:{code:'not allowed'},connection:{token:'forged'}})
-    assert.equal(reply.ok,true)
-    assert.deepEqual(sent.at(-1).req,demo===undefined?{action:'seed'}:{action:'seed',demo})
+  const prior=http.length
+  for(const args of [{},{demo:'title'},{demo:'quality'},{demo:'excel'},{demo:'all',confirmed:true}]){
+    assert.deepEqual(await request({action:'seed',...args}),{ok:false,error:'拒绝请求'})
   }
-  for(const demo of ['all',null,{},['title']])assert.equal((await request({action:'seed',demo})).ok,false)
-  assert.equal(sent.length,4)
-  assert.ok(http.every(entry=>entry.url.endsWith('/login')||entry.url.endsWith('/me')))
+  assert.equal(sent.length,0)
+  assert.equal(http.length,prior)
 })
 
 test('防连点独立于界面确认，重复操作在发送前被拦截，失败后可以重试',async()=>{
@@ -249,7 +357,7 @@ test('打开本地库仅做一次在线校验，详情只能取自当前可见�
 test('只合并同一账号同时发起的读取校验，后续请求和写入独立校验',async()=>{
   const {request,http,state}=setup()
   await request(login)
-  await Promise.all([request({action:'get'}),request({action:'list'}),request({action:'seed'})])
+  await Promise.all([request({action:'get'}),request({action:'list'}),request({action:'save'})])
   assert.equal(http.filter(x=>x.url.endsWith('/me')).length,2)
   state.status=403
   assert.equal((await request({action:'get'})).code,'AUTH_REQUIRED')
@@ -406,4 +514,15 @@ test('退出时中止旧账号生成，未返回的旧请求不阻塞或清除�
   assert.ok(second.aborted)
   tasks[1].reply.resolve(Response.json({choices:[]}))
   assert.equal((await next).code,'CANCELLED')
+})
+
+test('本次统一授权的摘要只能来自主进程，渲染进程不能跳过关键操作确认',async()=>{
+  const req={action:'run',uuid:'local',version:'1.0.0',approvedHashes:['forged'],loop:true}
+  for(const approval of [true,{scope:['reviewed']}]){
+    const {request,sent}=setup({confirmRun:async()=>approval})
+    await request(login)
+    assert.equal((await request(req)).ok,true)
+    assert.deepEqual(sent[0].req.approvedHashes,approval.scope)
+    assert.equal(sent[0].req.loop,undefined)
+  }
 })

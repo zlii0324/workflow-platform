@@ -51,7 +51,7 @@ class PackagingTests(unittest.TestCase):
                     self.assertTrue((app / config["main"]).is_file())
                     for name in ("ai-settings.cjs", "ai-revision.cjs", "candidate-shapes.cjs", "local-settings.cjs", "reader.cjs",
                                  "mcp-service.cjs", "mcp-tools.cjs", "mcp-transport.cjs",
-                                 "residents.cjs", "opencode-cli.cjs"):
+                                 "residents.cjs", "opencode-cli.cjs", "opencode-config.cjs"):
                         self.assertTrue((app / name).is_file())
                     backend = resources / "backend"
                     for file in (

@@ -5,13 +5,13 @@ dialog.ai-settings{width:min(560px,94vw);min-width:0;max-height:calc(100vh - 36p
 .ai-settings fieldset{min-width:0;margin:16px 0;padding:0;border:none}
 .ai-settings fieldset p{margin-top:8px}
 .ai-settings input,.ai-settings select{margin-top:8px;font-weight:400}
-.ai-settings input:disabled{background:#f5f7fb}
+.ai-settings input:disabled{background:var(--page)}
 .ai-settings .ai-model{display:grid;grid-template-columns:minmax(0,1fr) 36%;gap:16px;margin:16px 0}
 .ai-model select{height:36px}
-.ai-settings .ai-clear{display:flex;gap:8px;align-items:center;margin-top:12px;font-weight:400;color:#526078}
+.ai-settings .ai-clear{display:flex;gap:8px;align-items:center;margin-top:12px;font-weight:400;color:var(--muted)}
 .ai-clear input{margin:0;width:15px;height:15px;accent-color:var(--accent)}
 .ai-settings .ai-warning{color:var(--danger)}
-.ai-probe{padding:8px 12px;border-radius:8px;background:#f4f6fa}
+.ai-probe{padding:8px 12px;border-radius:8px;background:var(--page)}
 .ai-settings .error,.ai-settings .ai-success{margin:12px 0 0}
 .ai-success{display:flex;align-items:center;gap:8px;color:var(--success);font-size:14px}
 .ai-success svg{width:16px;height:16px}

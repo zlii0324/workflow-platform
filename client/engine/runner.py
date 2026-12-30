@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,13 +30,14 @@ from referencing import Registry
 from client.engine.debug import Control, open_journal, preview, trim_logs
 from client.engine.dependencies import DependencyError, prepare, venv_python
 from client.engine.processes import resident_tree, terminate
-from shared.protocol import check_files, script_alias
+from shared.protocol import check_files, group_dependencies, loop_units, script_alias, validate_loop
 
 _WORKER = Path(__file__).resolve().with_name("worker.py")
 _DESKTOP = threading.Lock()
 _PROMPT = threading.Lock()
 _HEARTBEAT_SECONDS = 15
 _STOP_GRACE_SECONDS = 2
+_LOOP_JOURNAL_BYTES = 4 * 1024 * 1024
 _ENV_KEYS = {
     "PATH",
     "SYSTEMROOT",
@@ -63,6 +65,7 @@ class RunnerError(RuntimeError):
         self.code = code
         self.message = message or code
         self.script_line = None
+        self.iteration = None
         super().__init__(code + (": " + message if message else ""))
 
 
@@ -118,6 +121,7 @@ def _predecessors(spec):
         raise RunnerError("STEP_FORMAT_ERROR", "节点不能为空")
     deps = {}
     for index, node in enumerate(nodes):
+        validate_loop(spec["kind"], node)
         key = node["id"]
         if not isinstance(key, str) or not key or key in deps:
             raise RunnerError("STEP_FORMAT_ERROR", "节点标识必须唯一")
@@ -138,7 +142,95 @@ def _predecessors(spec):
         if not ready:
             raise RunnerError("STEP_FORMAT_ERROR", "循环或未知节点引用")
         done.update(ready)
-    return deps
+    return deps, group_dependencies(nodes, deps)
+
+
+class _WorkflowRounds:
+    """Keep per-round outputs valid until every consumer of that round finishes."""
+
+    def __init__(self, nodes, dependencies, continuous, workspace):
+        self.nodes = nodes.copy()
+        self.workspace = workspace
+        self.labels = {}
+        self.due = {}
+        self.directories = {}
+        self.scopes = {}
+        # Debug-from can omit some members, including the original leader.
+        self.members = loop_units(nodes.values())
+        for key, members in self.members.items():
+            count = nodes[key].get("loop", {}).get("count", 1)
+            if count == 1:
+                continue
+            scope = set(members)
+            while downstream := {
+                k for k in nodes if k not in scope and dependencies[k] & scope
+            }:
+                scope.update(downstream)
+            # A draft or single-step run samples a continuous loop once.
+            self.labels.update(dict.fromkeys(scope, 1))
+            if count or continuous:
+                self.scopes[key] = scope
+
+        # Independent loops keep their own clocks. Loops at the same nesting
+        # level with a shared consumer must advance together at the join.
+        self.joins = []
+        pending = set(self.scopes)
+        while pending:
+            roots = pending.difference(*(self.scopes[k] - {k} for k in pending))
+            pending -= roots
+            while roots:
+                key = roots.pop()
+                group, scope = {key}, self.scopes[key].copy()
+                while linked := {k for k in roots if self.scopes[k] & scope}:
+                    roots -= linked
+                    group.update(linked)
+                    scope.update(*(self.scopes[k] for k in linked))
+                self.joins.append((group, scope))
+
+    def begin(self, key):
+        self.due.pop(key, None)
+        if any(key in scope for scope in self.scopes.values()):
+            # Final outputs survive assistant schema validation. The enclosing
+            # run directory owns final rounds and cleanup on failure or stop.
+            self.directories[key] = tempfile.mkdtemp(dir=self.workspace, prefix="round-")
+        return self.labels.get(key), self.directories.get(key)
+
+    def advance(self, todo, completed):
+        # Resolve inner loops first. Requeuing any descendant prevents its
+        # parent from advancing before that inner loop has exhausted its count.
+        waiting = []
+        for roots, scope in reversed(self.joins):
+            if not scope <= completed.keys():
+                continue
+            repeat = set()
+            for key in roots:
+                count = self.nodes[key]["loop"]["count"]
+                if count == 0 or self.labels[key] < count:
+                    repeat.add(key)
+            if not repeat:
+                continue
+            # Invalidate all affected results at once. A shorter finite branch
+            # keeps its last result for joins with a longer sibling.
+            affected = set().union(*(self.scopes[k] for k in repeat))
+            for key in repeat:
+                self.labels.update(dict.fromkeys(self.scopes[key], self.labels[key] + 1))
+            # An inner loop starts a new sequence for each new outer input.
+            # Set this before dispatch so branch completion order cannot
+            # override the inner iteration number at a shared consumer.
+            for key in (affected - repeat) & self.scopes.keys():
+                self.labels.update(dict.fromkeys(self.scopes[key], 1))
+            now = time.monotonic()
+            for key in self.nodes:
+                if key not in affected:
+                    continue
+                del completed[key]
+                shutil.rmtree(self.directories.pop(key))
+                todo[key] = self.nodes[key]
+                if key in repeat:
+                    deadline = now + self.nodes[key]["loop"]["interval_seconds"]
+                    self.due.update(dict.fromkeys(self.members[key], deadline))
+                    waiting.append(key)
+        return waiting
 
 
 def _check_step(spec):
@@ -272,6 +364,8 @@ class Runner:
         control=None,
         debug=None,
         resident=None,
+        loop=False,
+        preapproved=False,
     ):
         self.workspace = Path(workspace).resolve()
         self.resolve = resolve
@@ -280,6 +374,9 @@ class Runner:
         self.debug = debug or {}
         # Already checked against the saved local graph in Local.action().
         self._resident = resident
+        self._loop = loop
+        self._background = bool(resident or loop)
+        self._preapproved = preapproved
         self.control = control or Control()
         self._external = control is not None
         self._cancel = self.control.cancelled
@@ -303,6 +400,21 @@ class Runner:
         if self._cancel.is_set():
             raise RunnerError("USER_CANCELLED")
 
+    def _round(self, path):
+        if path and path[0] in self._iterations:
+            return {"iteration": self._iterations[path[0]]}
+        return {}
+
+    def _failure(self, spec, path, error, **details):
+        if path:
+            error.iteration = self._iterations.get(path[0])
+        status = {"USER_CANCELLED": "cancelled", "TIMEOUT": "timeout"}.get(
+            error.code, "failed"
+        )
+        if error.iteration:
+            details["iteration"] = error.iteration
+        self._record(status, spec, path, error_code=error.code, **details)
+
     def _record(self, status, spec, path, *, inputs=None, outputs=None, **details):
         # Use a whitelist. No user values, filenames, tracebacks, environment, or logs.
         event = {
@@ -312,6 +424,7 @@ class Runner:
             "node_path": path,
             "uuid": spec["uuid"],
             "version": spec["version"],
+            **self._round(path),
             **details,
         }
         if inputs is not None:
@@ -319,12 +432,21 @@ class Runner:
         if outputs is not None:
             event["output_count"] = len(outputs)
         with self._journal_lock:
-            self._journal.write(_strict_json(event) + b"\n")
-            self._journal.flush()
+            # After the append budget, retain one final snapshot per node so a
+            # late error still identifies the correct round in local history.
+            if self._has_loops and path and self._journal.tell() >= _LOOP_JOURNAL_BYTES:
+                self._latest[tuple(path)] = event
+            else:
+                if not path and self._latest:
+                    for latest in self._latest.values():
+                        self._journal.write(_strict_json(dict(latest, snapshot=True)) + b"\n")
+                    self._latest.clear()
+                self._journal.write(_strict_json(event) + b"\n")
+                self._journal.flush()
             if self.on_event:
                 live = {**event, "name": spec.get("name", spec["uuid"])}
                 for key, value in (("inputs", inputs), ("outputs", outputs)):
-                    if value is not None and not self._resident:
+                    if value is not None and not self._background:
                         summary = preview(value, spec[key[:-1] + "_schema"])
                         live[key] = (
                             summary
@@ -374,8 +496,13 @@ class Runner:
                 sys.platform, sys.platform
             )
             self._specs = {}
+            self._confirmed_paths = set()
+            self._iterations = {}
+            self._latest = {}
             spec = copy.deepcopy(root)
             self._assistant = spec["uuid"] if spec["kind"] == "assistant" else None
+            workflows = spec["nodes"] if self._assistant else ()
+            self._has_loops = any("loop" in n for n in workflows)
             for name in ("logs", "temp"):
                 directory = self.workspace / name
                 if directory.is_symlink():
@@ -396,6 +523,14 @@ class Runner:
                     self._freeze(
                         spec
                     )  # no child process until all references have resolved
+                    continuous = any(n.get("loop", {}).get("count") == 0 for n in workflows)
+                    if self._loop and (not continuous or self._resident or self.debug):
+                        raise RunnerError("INVALID_ARGUMENT", "长期运行需要设置持续循环的助手")
+                    if continuous and not self._loop and not (
+                        self.debug.get("mode") in ("only", "from")
+                        or self.debug.get("paused") or self.debug.get("draft")
+                    ):
+                        raise RunnerError("INVALID_ARGUMENT", "请在助手库启动持续循环助手")
                     if self._resident and (
                         not self._assistant or self.debug
                         or self._specs.get(self._resident, {}).get("kind") != "step"
@@ -422,6 +557,8 @@ class Runner:
                         if not node:
                             raise RunnerError("INVALID_ARGUMENT", "未知起点")
                         child = self._specs[node["uuid"], node["version"]]
+                        if node.get("loop", {}).get("count", 1) != 1:
+                            self._iterations[node["id"]] = 1
                         result = self._run_node(
                             child,
                             inputs,
@@ -432,14 +569,8 @@ class Runner:
                     else:
                         result = self._run_node(spec, inputs, [], None, False)
                 except RunnerError as error:
-                    status = {"USER_CANCELLED": "cancelled", "TIMEOUT": "timeout"}.get(
-                        error.code, "failed"
-                    )
-                    self._record(
-                        status,
-                        spec,
-                        [],
-                        error_code=error.code,
+                    self._failure(
+                        spec, [], error,
                         duration_ms=round((time.monotonic() - started) * 1000),
                     )
                     raise
@@ -456,16 +587,21 @@ class Runner:
             self._specs = {}
             self._busy.release()
 
-    def _run_node(self, spec, raw, path, workflow, require_confirmation):
+    def _run_node(self, spec, raw, path, workflow, require_confirmation, *, directory=None):
         self._gate()
         listener = self._resident == (spec["uuid"], spec["version"])
         try:
             inputs = _validate(spec, "input", raw)
         except RunnerError as error:
-            self._record("step_failed", spec, path, error_code=error.code)
+            if spec["kind"] == "workflow" and path:
+                self._failure(spec, path, error)
+            else:
+                self._record("step_failed", spec, path, error_code=error.code)
             raise
 
         def request_confirmation():
+            if self._preapproved:
+                return
             if (
                 require_confirmation
                 or listener
@@ -474,6 +610,8 @@ class Runner:
             ):
                 with _PROMPT:
                     self._gate()
+                    if tuple(path) in self._confirmed_paths:
+                        return
                     self._record("waiting", spec, path)
                     if (
                         self.confirm is None
@@ -481,13 +619,19 @@ class Runner:
                         is not True
                     ):
                         raise RunnerError("USER_CANCELLED")
+                    self._confirmed_paths.add(tuple(path))
 
         kind = spec["kind"]
         if kind != "step":
-            request_confirmation()
             start = time.monotonic()
-            self._record("running", spec, path, inputs=inputs)
-            result = _validate(spec, "output", self._graph(spec, inputs, path))
+            try:
+                request_confirmation()
+                self._record("running", spec, path, inputs=inputs)
+                result = _validate(spec, "output", self._graph(spec, inputs, path, directory))
+            except RunnerError as error:
+                if path:
+                    self._failure(spec, path, error, duration_ms=round((time.monotonic() - start) * 1000))
+                raise
             if path:
                 self._record(
                     "success",
@@ -514,7 +658,7 @@ class Runner:
                 start = time.monotonic()
                 self._record("running", spec, path, attempt=attempt, inputs=inputs)
                 try:
-                    data = self._worker(spec, inputs, path, workflow, attempt)
+                    data = self._worker(spec, inputs, path, workflow, attempt, directory)
                     outputs = _validate(spec, "output", data)
                 except RunnerError as err:
                     self._record(
@@ -540,8 +684,8 @@ class Runner:
                     )
                     return outputs
 
-    def _graph(self, spec, inputs, path):
-        dependencies = _predecessors(spec)
+    def _graph(self, spec, inputs, path, directory):
+        edges, dependencies = _predecessors(spec)
         todo = {n["id"]: n for n in spec["nodes"]}
         completed = {}
         start = None
@@ -549,12 +693,12 @@ class Runner:
             start = self.debug.get("node")
             if start not in todo:
                 raise RunnerError("INVALID_ARGUMENT", "未知起点")
-            # Run the selected node and only its descendants. Previously completed
-            # branches supply validated outputs, never unverified execution flags.
+            # Follow original edges only. Group barriers affect scheduling but
+            # cannot turn a skipped parallel member into an active debug node.
             active = {start}
             for _ in todo:
                 active.update(
-                    k for k, parents in dependencies.items() if parents & active
+                    k for k, parents in edges.items() if parents & active
                 )
             bindings = [spec.get("outputs", {})] + [
                 todo[k].get("bindings", {}) for k in active if k != start
@@ -587,29 +731,44 @@ class Runner:
                     del todo[key]
         parallel = spec["kind"] == "assistant"
         running = {}
+        rounds = _WorkflowRounds(todo, dependencies, self._loop, self._work) if parallel else None
         # Execute strict workflows in-order. Only the assistant level creates threads.
         with ThreadPoolExecutor(max_workers=5) if parallel else nullcontext() as pool:
             try:
                 while todo or running:
                     self._gate()
+                    now = time.monotonic()
                     ready = [
-                        key for key in todo if dependencies[key] <= completed.keys()
+                        key for key in todo
+                        if (not rounds or rounds.due.get(key, 0) <= now)
+                        and dependencies[key] <= completed.keys()
                     ]
                     for key in ready:
                         if len(running) >= 5:
                             break
+                        self._gate()
                         node = todo.pop(key)
                         child = self._specs[node["uuid"], node["version"]]
-                        bound = (
-                            self.debug.get("inputs", {})
-                            if key == start
-                            else _map(
-                                node.get("bindings", {}),
-                                inputs,
-                                completed,
-                                child["input_schema"],
+                        if rounds:
+                            iteration, work = rounds.begin(key)
+                            if iteration:
+                                # This path cannot be scheduled again until its
+                                # workflow and all descendants have returned.
+                                self._iterations[key] = iteration
+                        try:
+                            bound = (
+                                self.debug.get("inputs", {})
+                                if key == start
+                                else _map(
+                                    node.get("bindings", {}),
+                                    inputs,
+                                    completed,
+                                    child["input_schema"],
+                                )
                             )
-                        )
+                        except RunnerError as error:
+                            self._failure(child, path + [key], error)
+                            raise
                         args = (
                             child,
                             bound,
@@ -618,21 +777,31 @@ class Runner:
                             node.get("confirm_required", False),
                         )
                         if pool:
-                            running[pool.submit(self._run_node, *args)] = key
+                            future = pool.submit(self._run_node, *args, directory=work)
+                            running[future] = key
                         else:
-                            completed[key] = self._run_node(*args)
+                            completed[key] = self._run_node(*args, directory=directory)
                     if running:
                         finished, _ = wait(running, timeout=0.2, return_when=FIRST_COMPLETED)
                         for future in finished:
                             completed[running.pop(future)] = future.result()
+                        self._gate()
+                        for key in rounds.advance(todo, completed):
+                            self._gate()
+                            node = todo[key]
+                            child = self._specs[node["uuid"], node["version"]]
+                            self._record("loop_wait", child, [key])
+                    elif not ready and rounds and rounds.due:
+                        self._cancel.wait(max(0, min(rounds.due.values()) - time.monotonic()))
             except BaseException:
                 # Release paused siblings before the executor waits for their exit.
                 if pool:
                     self.cancel()
                 raise
+        self._gate()
         return _map(spec.get("outputs", {}), inputs, completed, spec["output_schema"])
 
-    def _worker(self, spec, inputs, path, workflow, attempt):
+    def _worker(self, spec, inputs, path, workflow, attempt, directory=None):
         # An operator can leave a confirmation dialog open for a long time.
         # Recheck save destinations after approval, before starting the script.
         check_files(spec["input_schema"], inputs, on_save=_require_new_file)
@@ -640,7 +809,7 @@ class Runner:
         if project:
             inputs = project(inputs)
         # The generated directory is never derived from node IDs or other user inputs.
-        temp = Path(tempfile.mkdtemp(prefix="step-", dir=self._work))
+        temp = Path(tempfile.mkdtemp(prefix="step-", dir=directory or self._work))
         (temp / "main.py").write_text(spec["code"], encoding="utf-8")
         output = Path(os.getenv("WF_OUTPUT_DIR") or self.workspace / "outputs")
         if "file_write" in spec.get("capabilities", []):
@@ -654,6 +823,7 @@ class Runner:
             "execution_id": self.last_execution_id,
             "node_id": path[-1] if path else "root",
             "node_path": path,
+            **self._round(path),
             "step_uuid": spec["uuid"],
             "step_version": spec["version"],
             "assistant_id": self._assistant,
@@ -721,7 +891,7 @@ class Runner:
         deadline = None if listener else started + spec.get("timeout_seconds", 60)
         heartbeat = started + _HEARTBEAT_SECONDS
         try:
-            with resident_tree(proc) if self._resident else nullcontext():
+            with resident_tree(proc) if self._background else nullcontext():
                 io.start()
                 while not done.done():
                     if self._cancel.is_set():
@@ -736,7 +906,7 @@ class Runner:
                     now = time.monotonic()
                     if deadline is not None and now >= deadline:
                         raise RunnerError("TIMEOUT")
-                    if listener and self.on_event and now >= heartbeat:
+                    if self._background and self.on_event and now >= heartbeat:
                         # Live status only. A long-lived worker must not grow
                         # the journal indefinitely or emit any message data.
                         heartbeat = now + _HEARTBEAT_SECONDS
@@ -745,6 +915,7 @@ class Runner:
                                 "execution_id": self.last_execution_id,
                                 "status": "heartbeat", "at": _now(),
                                 "node_path": context["node_path"],
+                                **self._round(context["node_path"]),
                                 "name": spec.get("name", spec["uuid"]),
                                 "uuid": spec["uuid"], "version": spec["version"],
                                 "duration_ms": round((now - started) * 1000),
@@ -753,7 +924,7 @@ class Runner:
                 self._gate()
                 return done.result()
         except BaseException:
-            if not self._resident:
+            if not self._background:
                 terminate(proc)
             raise
         finally:

@@ -14,6 +14,7 @@ const area=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'workflow-deskto
 const py=process.env.WF_TEST_PYTHON||path.join(root,'.venv',process.platform==='win32'?'Scripts/python.exe':'bin/python')
 const password=require('node:crypto').randomUUID()
 const shots=process.env.WF_TEST_SCREENSHOTS
+const chrome=process.env.WF_TEST_CHROME
 if(shots)fs.mkdirSync(shots,{recursive:true})
 for(const key of Object.keys(process.env))if(key.startsWith('WF_'))delete process.env[key]
 const load=createRequire(path.join(client,'main.cjs'))
@@ -31,12 +32,14 @@ print(server.effective_port,flush=True)
 server.run()`],{env:{...process.env,TEST_PASSWORD:password,PYTHON_DOTENV_DISABLED:'1',WF_SERVER_HOME:area+'/server'}})
 server.stderr.pipe(process.stderr)
 let browser,page,window,handler,ready,encrypt=true,errors=[],calls=[],agreements=[],vault=[]
+const appEvents=new EventEmitter()
 const electron={
-  app:{isPackaged:false,getPath:()=>area,on(){},once(){},whenReady:()=>({then(cb){return ready=cb()}})},
+  powerMonitor:new EventEmitter(),
+  app:{isPackaged:false,getPath:()=>area,on(){},once:appEvents.once.bind(appEvents),whenReady:()=>({then(cb){return ready=cb()}})},
   BrowserWindow:class extends EventEmitter{
     constructor(){super();window=this}
     webContents={on(){},setWindowOpenHandler(){},send(channel,data){
-      if(['wf:model-progress','wf:mcp-review','wf:mcp-refresh','wf:residents','wf:cli-progress'].includes(channel))
+      if(['wf:progress','wf:model-progress','wf:mcp-review','wf:mcp-refresh','wf:residents','wf:cli-progress'].includes(channel))
         void page.evaluate(([event,detail])=>window.dispatchEvent(new CustomEvent(event,{detail})),
           [channel,data]).catch(e=>errors.push(e.message))
     }}
@@ -68,25 +71,110 @@ const login=async()=>{
 }
 const kinds=['步骤','流程','助手']
 async function checkNavigation(populated=[]){
-  for(const kind of [...kinds,null]){
-    const title=kind?kind+'库':'全部资源'
+  assert.equal(await page.locator('nav [title="全部资源"]').count(),0)
+  for(const kind of kinds){
+    const title=kind+'库'
     const nav=page.locator('nav').getByTitle(title,{exact:true})
     await nav.click()
     await page.locator('aside header').getByRole('heading',{name:title,exact:true}).waitFor()
     assert.equal(await nav.getAttribute('aria-current'),'page')
-    const hasItems=kind?populated.includes(kind):populated.length>0
+    assert.equal(await btn('载入示例').count(),0)
+    const hasItems=populated.includes(kind)
     await page.locator(hasItems?'main .detail':'main .empty h2').waitFor()
-    if(kind)await shot((hasItems?'library-':'empty-')+kinds.indexOf(kind))
-    const expected=kind?['新增'+kind]:kinds
+    await shot((hasItems?'library-':'empty-')+kinds.indexOf(kind))
     const actions=page.locator('aside .create button')
-    assert.deepEqual(await actions.allInnerTexts(),expected,title+'的新增按钮文案')
-    assert.equal(await page.getByRole('button',{name:/^(新增|新建)(步骤|流程|助手)$/}).count(),
-      expected.length,title+'不应有多余的新增入口')
-    for(const name of kind?[kind]:kinds){
-      const action=btn('新增'+name,page.locator('aside .create'))
-      assert(await action.isVisible()&&await action.isEnabled(),title+'应能新增'+name)
-    }
+    assert.deepEqual(await actions.allInnerTexts(),['新增'+kind],title+'的新增按钮文案')
+    assert.equal(await page.getByRole('button',{name:/^(新增|新建)(步骤|流程|助手)$/}).count(),1)
+    assert(await actions.isVisible()&&await actions.isEnabled(),title+'应能新增'+kind)
   }
+}
+
+// Only the disposable test account gets these files and text-processing nodes.
+// Exercise the same save and navigation paths as an ordinary local resource.
+async function addTestData(kind){
+  const schema=(name,extra={})=>({type:'object',properties:{[name]:{type:'string',description:'测试输入输出',...extra}},
+    required:[name],additionalProperties:false})
+  const make=(kind,name)=>({kind,name,version:'1.0.0',uuid:require('node:crypto').randomUUID(),
+    category:'测试',description:'验证本地文件选择与文本处理。',scenarios:['桌面测试'],
+    input_schema:schema('text'),output_schema:schema('result')})
+  const save=spec=>readLocal({action:'save',spec})
+  const open=async (title,name)=>{
+    await page.locator('nav').getByTitle(title,{exact:true}).click()
+    await page.locator('aside').getByTitle('刷新',{exact:true}).click()
+    await page.locator('aside .list').getByText(name,{exact:true}).click()
+    await page.locator('main .detail').getByRole('heading',{name,exact:true}).waitFor()
+  }
+  if(kind==='file'){
+    const file=make('step','选择工作簿保存位置')
+    file.input_schema=schema('destination',{format:'save-file',accept:['.xlsx']})
+    file.code='def execute(inputs, context): return {"result": inputs["destination"]}'
+    await save(file)
+    return open('步骤库',file.name)
+  }
+  const trim=make('step','整理空格')
+  trim.code='def execute(inputs, context): return {"result": " ".join(inputs["text"].split())}'
+  const upper=make('step','英文转大写')
+  upper.code='def execute(inputs, context): return {"result": inputs["text"].upper()}'
+  const shape=(kind,name,children)=>({...make(kind,name),nodes:children.map(({uuid,version},i)=>({
+    id:'n'+(i+1),uuid,version,depends_on:i?['n'+i]:[],
+    bindings:{text:i?{source:'node',node:'n'+i,path:'/result'}:{source:'input',path:'/text'}}
+  })),outputs:{result:{source:'node',node:'n'+children.length,path:'/result'}}})
+  const flow=shape('workflow','标题标准化',[trim,upper])
+  const bot=shape('assistant','报表标题助手',[flow])
+  for(const spec of [trim,upper,flow,bot])await save(spec)
+  await open('助手库',bot.name)
+}
+async function resizeBy(panel,change){
+  const bar=page.locator('.resize-'+panel)
+  await bar.scrollIntoViewIfNeeded()
+  const box=await bar.boundingBox()
+  const x=box.x+box.width/2,y=box.y+box.height/2
+  const vertical=await bar.getAttribute('aria-orientation')==='vertical'
+  const before=Number(await bar.getAttribute('aria-valuenow'))
+  await page.mouse.move(x,y)
+  await page.mouse.down()
+  await page.mouse.move(x+(vertical?change:0),y+(vertical?0:change),{steps:8})
+  await page.mouse.up()
+  const current=Number(await bar.getAttribute('aria-valuenow'))
+  assert.ok(Math.abs(current-before-change)<=1,panel+' size '+before+' -> '+current)
+  return async()=>{
+    await bar.dblclick()
+    assert.ok(Math.abs(Number(await bar.getAttribute('aria-valuenow'))-before)<=1,panel+' reset')
+  }
+}
+async function checkResize(preview){
+  const graph=page.locator(preview?'.preview':'.editor .graph-shell')
+  const area=graph.locator('.board-scroll')
+  const cardPositions=()=>area.locator('.flow-card').evaluateAll(cards=>cards.map(c=>[c.offsetLeft,c.offsetTop]))
+  const initial=await cardPositions()
+  const width=(await area.boundingBox()).width
+  const resetWidth=await resizeBy(preview?'library':'palette',48)
+  assert.ok(Math.abs((await area.boundingBox()).width-width+48)<2)
+  // Fit-to-width may change the natural preview height. Measure after layout.
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+  const height=(await area.boundingBox()).height
+  const resetHeight=await resizeBy(preview?'preview':'canvas',70)
+  assert.ok(Math.abs((await area.boundingBox()).height-height-70)<2)
+  await shot(preview?'resized-preview':'resized-canvas')
+  await resetHeight()
+  const bar=graph.locator('.resize-'+(preview?'preview':'canvas'))
+  await bar.press('ArrowDown')
+  assert.ok(Math.abs((await area.boundingBox()).height-height-16)<2)
+  await bar.press('Enter')
+  assert.ok(Math.abs((await area.boundingBox()).height-height)<2)
+  await resetWidth()
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+  const range=graph.locator('.board-zoom button').nth(1)
+  const zoom=parseInt(await range.innerText(),10)
+  await area.hover()
+  await page.keyboard.down('Control')
+  try{await page.mouse.wheel(0,-120)}finally{await page.keyboard.up('Control')}
+  await range.filter({hasText:(zoom+10)+'%'}).waitFor()
+  await page.keyboard.down('Control')
+  try{await page.mouse.wheel(0,120)}finally{await page.keyboard.up('Control')}
+  await range.filter({hasText:zoom+'%'}).waitFor()
+  assert.deepEqual(await cardPositions(),initial)
+
 }
 // Use a synthetic gateway only. Keep real HTTP traffic on the disposable
 // workflow server and run the rest of the revision pipeline unmodified.
@@ -110,7 +198,7 @@ function stubGateway(serverUrl){
     const wire=JSON.parse(body.messages[1].content)
     if(platformPrompt){
       assert.deepEqual(wire,[platformPrompt])
-      const suggestion={reply:'请选择助手版本并核对输入。',action:'run',query:'报表标题助手'}
+      const suggestion={reply:'请选择助手并核对输入。',action:'run',query:'报表标题助手'}
       return Response.json({choices:[{message:{content:JSON.stringify(suggestion)}}]})
     }
     if(creatingAssistant){
@@ -130,6 +218,7 @@ function stubGateway(serverUrl){
         options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true})
       })
       delete step.code
+      proposal.nodes[0].loop={count:0,interval_seconds:10}
       return Response.json({choices:[{message:{content:JSON.stringify(proposal)}}]})
     }
     assert(!body.messages[1].content.includes(original.uuid))
@@ -191,7 +280,7 @@ async function checkEmptyAssistant(){
   assert(await staged.isChecked())
   await shot('assistant-mode')
   await single.check()
-  await prompt.fill('输入项目代号，将英文字母转成大写后返回。')
+  await prompt.fill('输入项目代号，将英文字母转成大写后返回，每 10 秒循环一次。')
   await prompt.press('Enter')
   assert(await retry.isChecked())
   await consent.check()
@@ -234,7 +323,9 @@ async function checkEmptyAssistant(){
   await dialog.locator('.generated-resources > details > summary').click()
   await dialog.locator('.generated-resources li').filter({hasText:step.name}).waitFor()
   await dialog.locator('.generated-steps summary').click()
-  assert.equal(await dialog.locator('.generated-steps pre.dark').innerText(),step.code)
+  assert.equal(await dialog.locator('.generated-steps pre.source-code').innerText(),step.code)
+  assert.equal(await dialog.locator('.generated-steps pre.source-code').evaluate(el=>getComputedStyle(el).color),'rgb(23, 42, 126)')
+  await dialog.locator('.composer-plan li').filter({hasText:'持续循环，间隔 10 秒'}).waitFor()
   await shot('assistant-generated')
   // The next turn's mode must not invalidate the previous proposal's approval digest.
   await single.check()
@@ -242,26 +333,77 @@ async function checkEmptyAssistant(){
   await btn('校验并应用到草稿',dialog).click()
   await confirm()
   await dialog.waitFor({state:'detached'})
-  const card=page.locator('.flow-card strong').filter({hasText:flow.name})
-  await card.waitFor()
+  const node=page.locator('.flow-card').filter({hasText:flow.name})
+  const card=node.locator('strong').filter({hasText:flow.name})
+  const trigger=node.locator('.loop-trigger')
+  const popup=node.locator('.loop-popover')
+  const popupMode=popup.getByRole('combobox')
+  const interval=popup.getByLabel('间隔（秒）')
+  await trigger.filter({hasText:'持续循环'}).click()
+  assert.equal(await popupMode.inputValue(),'continuous')
+  assert.equal(await interval.inputValue(),'10')
+  await popupMode.selectOption('once')
+  await popup.waitFor({state:'hidden'})
+  await trigger.filter({hasText:'添加循环'}).click()
+  await popup.waitFor()
+  assert.equal(await popupMode.inputValue(),'continuous')
+  assert.equal(await interval.inputValue(),'10')
+  await node.locator('.loop-trigger.loop-tag').waitFor()
+  const box=await node.boundingBox(),panel=await popup.boundingBox()
+  assert.ok(Math.min(Math.abs(box.x+box.width-panel.x),Math.abs(panel.x+panel.width-box.x))<24)
+  assert.ok(panel.y<=box.y && panel.y+panel.height>=box.y+box.height)
+  await shot('canvas-loop')
+  await popup.getByRole('button',{name:'30 秒'}).click()
+  assert.equal(await interval.inputValue(),'30')
+  assert.equal(await page.locator('.inspector .loop-settings').getByLabel('间隔（秒）').inputValue(),'30')
+  await interval.fill('7')
+  await popupMode.selectOption('finite')
+  assert.equal(await interval.inputValue(),'7')
+  await page.keyboard.press('Escape')
+  await popup.waitFor({state:'hidden'})
+  await trigger.click()
+  await popup.waitFor()
+  assert.equal(await popupMode.inputValue(),'finite')
+  assert.equal(await interval.inputValue(),'7')
+  await popupMode.selectOption('once')
+  await popup.waitFor({state:'hidden'})
+  await trigger.filter({hasText:'添加循环'}).waitFor()
+  assert.equal(await node.locator('.loop-tag').count(),0)
+
+  await card.click()
+  const repeat=page.locator('.inspector .loop-settings')
+  const mode=repeat.getByRole('combobox')
+  assert.equal(await mode.inputValue(),'once')
+  assert.equal(await page.getByLabel('锁定版本').count(),0)
+  await mode.selectOption('continuous')
+  assert.equal(await repeat.getByLabel('间隔（秒）').inputValue(),'10')
+  await node.locator('.loop-trigger.loop-tag').waitFor()
+  await mode.selectOption('finite')
+  await repeat.getByLabel('执行次数').fill('3')
+  await repeat.getByLabel('间隔（秒）').fill('1')
+  const loop={count:3,interval_seconds:1}
   await header.getByText('草稿已保存到本机',{exact:true}).waitFor()
   const {document}=await readLocal({action:'draftGet',kind:'assistant'})
   assert.equal(document.generatedSteps.length,1)
   assert.equal(document.generatedWorkflows.length,1)
   assert.equal(document.graph[0].uuid,document.generatedWorkflows[0].uuid)
+  assert.deepEqual(document.graph[0].loop,loop)
   assert.equal(document.generatedWorkflows[0].nodes[0].uuid,document.generatedSteps[0].uuid)
   assert.deepEqual(await readLocal({action:'list'}),[])
   await btn('返回',header).click()
   await btn('新增助手').click()
   await header.getByText('已恢复本机草稿',{exact:true}).waitFor()
-  await card.waitFor()
+  await card.click()
+  assert.equal(await mode.inputValue(),'finite')
+  assert.equal(await repeat.getByLabel('执行次数').inputValue(),'3')
+  assert.equal(await repeat.getByLabel('间隔（秒）').inputValue(),'1')
   await btn('调试',header).click()
   const run=page.locator('.run-dialog')
   await run.getByLabel('执行范围').selectOption('only')
   await run.getByText(/代号处理流程 输入/).waitFor()
   await btn('关闭',run.locator('footer')).click()
   assert(!calls.includes('run'),'仅预览调试参数，不运行脚本')
-  await btn('保存版本',header).click()
+  await btn('保存',header).click()
   await page.locator('.action-confirm').getByText(/1 个新流程.*1 个新步骤/).waitFor()
   await confirm()
   await page.locator('main .detail').getByRole('heading',{name:proposal.name,exact:true}).waitFor()
@@ -281,6 +423,7 @@ async function checkEmptyAssistant(){
       const child=versions.find(v=>v.kind===(kind==='assistant'?'workflow':'step'))
       assert.equal(saved.nodes[0].uuid,child.uuid)
       assert.equal(saved.nodes[0].version,child.version)
+      if(kind==='assistant')assert.deepEqual(saved.nodes[0].loop,loop)
     }
   }
   assert.equal(await readLocal({action:'draftGet',kind:'assistant'}),null)
@@ -289,14 +432,17 @@ async function checkEmptyAssistant(){
   console.log('Desktop empty assistant creation, nested preview, restored draft, debug inputs and version links passed')
 }
 async function checkRevisions(){
-  for(const [kind,name] of [['步骤','整理空格'],['流程','标题标准化'],['助手','报表标题助手']]){
+  const targets=[['步骤','整理空格'],['流程','标题标准化'],['助手','报表标题助手']]
+  // A revised step is marked Windows/macOS only and leaves the Linux candidate list.
+  if(process.platform==='linux')targets.reverse()
+  for(const [kind,name] of targets){
     await page.locator('nav').getByTitle(kind+'库',{exact:true}).click()
     await page.locator('aside .list').getByText(name,{exact:true}).click()
     const detail=page.locator('main .detail')
     await detail.getByRole('heading',{name,exact:true}).waitFor()
-    await btn('修订版本',detail).click()
+    await btn('编辑',detail).click()
     const header=page.locator('.editor > header')
-    await header.getByRole('heading',{name:'修订'+kind,exact:true}).waitFor()
+    await header.getByRole('heading',{name:'编辑'+kind,exact:true}).waitFor()
     await btn('AI 修订',header).click()
     const title='AI 辅助修订'+kind
     const dialog=page.getByRole('dialog',{name:title,exact:true})
@@ -306,10 +452,10 @@ async function checkRevisions(){
     await btn('返回',header).click()
     await detail.getByRole('heading',{name,exact:true}).waitFor()
     const versions=await readLocal({action:'list'})
-    const row=versions.find(v=>v.name===name&&v.version==='1.0.0')
+    const row=versions.find(v=>v.name===name)
     const get=version=>readLocal({action:'get',uuid:row.uuid,version})
-    original=await get('1.0.0')
-    await btn('修订版本',detail).click()
+    original=await get(row.version)
+    await btn('编辑',detail).click()
     await btn('AI 修订',header).click()
     const prompt=dialog.getByLabel('希望如何修改原版？')
     await prompt.waitFor()
@@ -336,12 +482,14 @@ async function checkRevisions(){
     await confirm()
     await dialog.waitFor({state:'detached'})
     assert.equal((await readLocal({action:'list'})).length,versions.length)
-    await btn('保存版本',header).click()
+    await btn('保存',header).click()
     await confirm()
-    await detail.getByText('v1.0.1',{exact:true}).waitFor()
+    await detail.getByRole('heading',{name,exact:true}).waitFor()
     assert.equal(await page.locator('nav button[aria-current=page]').getAttribute('title'),kind+'库')
-    assert.deepEqual(await get('1.0.0'),original)
-    const updated=await get('1.0.1')
+    const matches=(await readLocal({action:'list'})).filter(v=>v.uuid===row.uuid)
+    assert.equal(matches.length,1)
+    assert.notEqual(matches[0].version,row.version)
+    const updated=await get(matches[0].version)
     assert.equal(updated.uuid,original.uuid)
     assert.equal(updated.name,name)
     assert.equal(updated.category,original.category)
@@ -356,15 +504,19 @@ async function checkOpenCode(){
   const count=modelCalls,initial=(await readLocal({action:'list'})).length
   const settings=page.getByRole('dialog',{name:'OpenCode 接入',exact:true})
   await btn('OpenCode 接入').click()
-  await btn('启用本次会话',settings).click()
-  await confirm()
   const snippet=settings.getByLabel('OpenCode MCP 配置')
-  const v2=JSON.parse(await snippet.inputValue()).mcp.servers.workflowstudio
-  await btn('OpenCode V1',settings).click()
+  await snippet.waitFor()
+  assert.equal(await btn('OpenCode V1',settings).getAttribute('aria-pressed'),'true')
   const v1=JSON.parse(await snippet.inputValue()).mcp.workflowstudio
+  const configured=JSON.parse(fs.readFileSync(area+'/.config/opencode/opencode.json'))
+  assert.equal(configured.provider.a.options.apiKey,'private-fixture-key')
+  assert.deepEqual(configured.mcp.workflowstudio,v1)
+  assert.equal(path.basename(v1.command.at(-1)),'connection.json')
+  await shot('mcp-settings')
+  await btn('OpenCode V2',settings).click()
+  const v2=JSON.parse(await snippet.inputValue()).mcp.servers.workflowstudio
   assert.deepEqual(v1.command,v2.command)
   assert(!JSON.stringify([v1,v2]).includes('fixture-key'))
-  await shot('mcp-settings')
   await btn('关闭',settings).click()
   const [python,...args]=v1.command
   assert.equal(python,py)
@@ -418,6 +570,11 @@ async function checkOpenCode(){
     Object.assign(flow.nodes[0],{depends_on:[],bindings:{}})
     Object.assign(flow.nodes[0].step,{name:'MCP 大写步骤',capabilities:[],dependencies:[],platforms:['windows','macos'],timeout_seconds:30})
     definition.nodes[0].bindings={}
+    invoke('create_assistant',{...definition,validate_only:true,nodes:[{...definition.nodes[0],loop:{}}]})
+    const checkLoop=(await reply()).structuredContent
+    assert(checkLoop.valid)
+    assert.deepEqual(checkLoop.loops,[{node:1,count:0,interval_seconds:10}])
+    assert.equal((await readLocal({action:'list'})).length,initial)
     invoke('create_assistant',definition)
     await decide('拒绝','def execute')
     assert.equal((await reply()).structuredContent.code,'DECLINED')
@@ -431,12 +588,32 @@ async function checkOpenCode(){
     assert.equal((await readLocal({action:'list'})).length,initial+3)
     invoke('run_assistant',{resource:saved.ref,inputs:{text:'abc-123'}})
     await decide('确认运行','abc-123')
+    if(process.platform==='linux'){
+      // Check the generated step's platform restriction, then exercise the
+      // full output approval path with the portable text fixture.
+      assert.equal((await reply()).structuredContent.code,'RUN_FAILED')
+      invoke('run_assistant',{resource:'报表标题助手',inputs:{text:'abc-123'}})
+      await decide('确认运行','abc-123')
+    }
     await decide('发送结果','ABC-123')
-    assert.deepEqual((await reply()).structuredContent.outputs,{text:'ABC-123'})
+    assert.deepEqual((await reply()).structuredContent.outputs,
+      process.platform==='linux'?{result:'ABC-123'}:{text:'ABC-123'})
+    const connection=fs.readFileSync(args.at(-1),'utf8')
+    await btn('退出登录').click()
+    await confirm()
+    await btn('登录').waitFor()
+    send('tools/list')
+    assert.equal((await reply()).tools.length,6)
+    invoke('list_resources')
+    assert.equal((await reply()).structuredContent.code,'AUTH_REQUIRED')
+    await login()
+    assert.ok(fs.readFileSync(args.at(-1),'utf8')===connection)
+    invoke('list_resources')
+    assert.equal((await reply()).structuredContent.total,initial+3)
     await btn('OpenCode 接入').click()
     await btn('停用接入',settings).click()
     await confirm()
-    await btn('启用本次会话',settings).waitFor()
+    await btn('启用接入',settings).waitFor()
     assert(!fs.existsSync(args.at(-1)))
     await btn('关闭',settings).click()
     assert.equal(modelCalls,count)
@@ -450,8 +627,6 @@ async function checkOpenCode(){
     }
   }
 }
-// Exercise the resident runner with a locally authored, bounded idle loop.
-// No network connections, files or provider credentials are used by the step.
 async function checkPlatform(){
   const count=modelCalls,trigger=btn('平台 AI')
   const dialog=page.getByRole('dialog',{name:'平台 AI',exact:true})
@@ -470,13 +645,13 @@ async function checkPlatform(){
   platformPrompt=''
   await shot('platform-ai')
   await btn('运行助手',thread).click()
-  const selector=dialog.getByLabel('助手及版本 *')
-  await selector.locator('option').filter({hasText:'v1.0.0'}).waitFor({state:'attached'})
-  await selector.selectOption({label:'报表标题助手 · v1.0.0 · 本机'})
+  const selector=dialog.getByLabel('选择助手 *')
+  await selector.locator('option').filter({hasText:'报表标题助手'}).waitFor({state:'attached'})
+  await selector.selectOption({label:'报表标题助手 · 本机'})
   await btn('填写运行参数',dialog).click()
   const run=page.locator('.run-dialog')
   await run.getByRole('textbox',{name:'text',exact:true}).fill('  hello   world ')
-  await btn('继续确认',run).click()
+  await btn('运行',run).click()
   await run.getByText(/HELLO WORLD/).first().waitFor()
   await run.locator('footer button').first().click()
   await run.waitFor({state:'detached'})
@@ -519,6 +694,7 @@ async function checkPlatform(){
   assert.equal(modelCalls,count+1)
   console.log('Platform AI typed routing, foreground execution, all generation handoffs and scoped CLI passed')
 }
+// Use synthetic mail and a per-run temporary checkpoint, never a real mailbox.
 async function checkResident(){
   const count=modelCalls
   const version='1.0.0',text='temporary-resident-input'
@@ -534,27 +710,84 @@ async function checkResident(){
     outputs:{text:{source:'node',node:'n1',path:'/text'}}})
   const flow=graph('workflow','测试监听流程',listener)
   const assistant=graph('assistant','长期运行测试助手',flow)
-  const resource={uuid:assistant.uuid,version}
-  for(const spec of [listener,flow,assistant])await readLocal({action:'save',spec})
-  const foreground=(await readLocal({action:'list'})).find(r=>r.name==='报表标题助手'&&r.version===version)
-  assert(foreground)
+  const step={...make('step','检查输入'),timeout_seconds:10,confirm_required:true,
+    code:'def execute(inputs, context):\n    assert not context.get("long_running")\n    return {"text": inputs["text"].upper()}\n'}
+  const repeated=graph('workflow','循环测试流程',step)
+  const foreground=graph('assistant','有限次测试助手',repeated)
+  foreground.nodes[0].loop={count:2,interval_seconds:1}
+  const resources=[listener,flow,assistant,step,repeated,foreground]
+  const from=node=>({source:'node',node,path:'/text'})
+  function mailFlow(name,code,fields=['text']){
+    const input_schema={...schema,required:fields,properties:Object.fromEntries(fields.map(k=>[k,schema.properties.text]))}
+    const child={...make('step',name+'步骤'),input_schema,timeout_seconds:5,code}
+    const workflow={...graph('workflow',name,child),input_schema}
+    workflow.nodes[0].bindings=Object.fromEntries(fields.map(k=>[k,{source:'input',path:'/'+k}]))
+    resources.push(child,workflow)
+    return workflow
+  }
+  const poll=mailFlow('检查邮件',`def execute(inputs, context):
+    import time
+    from pathlib import Path
+    done = Path(context["workspace_dir"]) / "last_analysis"
+    current = 1
+    if done.exists():
+        last, finished = done.read_text().split()
+        assert time.monotonic() - float(finished) >= 10
+        current = int(last) + 1
+    return {"text": inputs["text"] + "-" + str(current)}
+`)
+  const topic=mailFlow('分析主题',`def execute(inputs, context):
+    import time
+    time.sleep(0.2)
+    return {"text": "topic:" + inputs["text"]}
+`)
+  const priority=mailFlow('判断优先级',`def execute(inputs, context):
+    return {"text": "priority:" + inputs["text"]}
+`)
+  const analysis=mailFlow('汇总本轮分析',`def execute(inputs, context):
+    import time
+    from pathlib import Path
+    done = Path(context["workspace_dir"]) / "last_analysis"
+    expected = int(done.read_text().split()[0]) + 1 if done.exists() else 1
+    mail = "${text}-" + str(expected)
+    assert context["iteration"] == expected
+    assert inputs == {"topic": "topic:" + mail, "priority": "priority:" + mail}
+    done.write_text(str(expected) + " " + str(time.monotonic()))
+    return {"text": mail}
+`,['topic','priority'])
+  const background=graph('assistant','邮件分析助手',poll)
+  background.category='邮件处理'
+  background.description='检查本轮邮件，分析主题和优先级，汇总后等待 10 秒再检查。'
+  background.scenarios=['定期检查邮件并按轮汇总分析结果']
+  background.nodes[0].loop={count:0,interval_seconds:10}
+  for(const [id,child] of [['topic',topic],['priority',priority]]){
+    background.nodes.push({id,uuid:child.uuid,version,depends_on:['n1'],bindings:{text:from('n1')}})
+  }
+  background.nodes.push({id:'merge',uuid:analysis.uuid,version,depends_on:['topic','priority'],
+    bindings:{topic:from('topic'),priority:from('priority')}})
+  background.outputs.text=from('merge')
+  for(const spec of [...resources,background])await readLocal({action:'save',spec})
+  await page.locator('nav').getByTitle('助手库',{exact:true}).click()
   await page.locator('aside').getByTitle('刷新',{exact:true}).click()
   await page.locator('aside .list').getByText(assistant.name,{exact:true}).waitFor()
   const nav=page.locator('nav').getByTitle('长期运行助手',{exact:true})
   const row=page.getByRole('row').filter({hasText:assistant.name})
   await nav.click()
-  await btn('启动',row).click()
-  const form=page.getByRole('dialog',{name:'启动长期运行助手'})
+  await page.getByText('暂无正在运行的循环助手').waitFor()
+  assert.equal(await page.getByRole('row').count(),0)
+  await btn('前往助手库').click()
+  await page.locator('aside .list').getByText(assistant.name,{exact:true}).click()
+  await page.locator('main .detail').getByRole('heading',{name:assistant.name,exact:true}).waitFor()
+  await btn('启动监听').click()
+  const form=page.getByRole('dialog',{name:'启动监听'})
   assert.equal(await form.getByLabel(/监听步骤/).inputValue(),listener.uuid+'@'+version)
   await form.getByRole('textbox',{name:'text',exact:true}).fill(text)
-  assert(await btn('继续确认',form).isDisabled())
-  await form.getByRole('checkbox').check()
-  const stopped=()=>page.waitForFunction(async uuid=>{
+  const stopped=resource=>page.waitForFunction(async uuid=>{
     const result=await window.workflow.request({action:'residentList'})
     return result.ok&&!result.data.some(j=>j.uuid===uuid&&!j.endedAt)
-  },assistant.uuid,{polling:150})
+  },resource.uuid,{polling:150})
   try{
-    await btn('继续确认',form).click()
+    await btn('启动监听',form).click()
     await form.waitFor({state:'detached'})
     await row.getByText('运行中',{exact:true}).waitFor()
     // Measure from the listener event, not the assistant's preparation phase.
@@ -573,23 +806,168 @@ async function checkResident(){
     await page.locator('nav').getByTitle('助手库',{exact:true}).click()
     assert.equal(await nav.locator('small').innerText(),'1')
     const result=await readLocal({action:'run',uuid:foreground.uuid,version,name:foreground.name,inputs:{text:'  hello   world  '}})
-    assert.deepEqual(result,{result:'HELLO WORLD'})
+    assert.deepEqual(result,{text:'  HELLO   WORLD  '})
     const live=await readLocal({action:'residentList'})
     assert.equal(live.find(j=>j.uuid===assistant.uuid).status,'running')
     assert(!JSON.stringify(live).includes(text))
     await nav.click()
     await btn('停止',row).click()
     await btn('确认停止').click()
-    await stopped()
-    await row.getByText('已停止',{exact:true}).waitFor()
+    await stopped(assistant)
+    await row.waitFor({state:'detached'})
+    await page.getByText('暂无正在运行的循环助手').waitFor()
     assert.equal(await nav.locator('small').innerText(),'0')
+
+    await btn('前往助手库').click()
+    await page.locator('aside .list').getByText(background.name,{exact:true}).click()
+    await page.locator('.preview .loop-tag').filter({hasText:'每轮执行'}).first().waitFor()
+    assert.equal(await page.locator('.preview .loop-tag').filter({hasText:'每轮执行'}).count(),3)
+    assert.equal(await page.locator('.preview .wire.per-round').count(),4)
+    await shot('mail-loop')
+    await checkResize(true)
+    // Inspecting a downstream node must not silently start a nested loop.
+    await btn('编辑',page.locator('main .detail')).click()
+    const header=page.locator('.editor > header')
+    await checkResize(false)
+    const follower=page.locator('.flow-card').filter({hasText:'分析主题'})
+    await follower.locator('.loop-trigger').filter({hasText:'每轮执行'}).click()
+    const popover=follower.locator('.loop-popover')
+    await popover.getByText(/无需另设循环/).waitFor()
+    assert.equal(await popover.getByRole('combobox').inputValue(),'once')
+    assert.equal(await popover.getByLabel('间隔（秒）').count(),0)
+    await shot('mail-follower')
+    await page.keyboard.press('Escape')
+    await popover.waitFor({state:'hidden'})
+    await btn('调试',header).click()
+    const run=page.locator('.run-dialog')
+    await run.locator('.loop-overview').getByText(/检查邮件.*调试 1 轮/).waitFor()
+    assert.equal(await run.locator('.loop-overview p').filter({hasText:'调试 1 轮'}).count(),1)
+    await run.getByLabel('执行范围').selectOption('from')
+    await run.getByLabel('起始节点').selectOption('topic')
+    assert.equal(await run.locator('.loop-overview').count(),0)
+    await btn('关闭',run.locator('footer')).click()
+
+    // Put the poll and two parallel analyses in one scheduling unit. The
+    // separate summary must receive every round, after both members return.
+    const board=page.locator('.editor .graph-shell')
+    const tools=board.locator('.board-tools')
+    const pick=name=>board.locator('.card-drag').filter({hasText:name}).click()
+    await btn('收起节点详情',board).click()
+    await btn('组合循环',tools).click()
+    await pick('检查邮件')
+    assert(await btn('应用循环',tools).isDisabled())
+    await pick('汇总本轮分析')
+    await board.getByText(/请把中间流程一起选入/).waitFor()
+    assert(await btn('应用循环',tools).isDisabled())
+    await pick('汇总本轮分析')
+    await pick('分析主题')
+    await pick('判断优先级')
+    assert.equal(await board.locator('.card-drag[aria-pressed=true]').count(),3)
+    const settings=board.locator('.group-picker')
+    assert.equal(await settings.getByLabel('间隔（秒）').inputValue(),'10')
+    await settings.getByRole('combobox').selectOption('finite')
+    await settings.getByLabel('执行次数').fill('3')
+    await settings.getByLabel('间隔（秒）').fill('7')
+    await shot('choose-group')
+    await btn('应用循环',tools).click()
+    assert.equal(await board.locator('.flow-card[data-group=g1]').count(),3)
+    await board.locator('.loop-groups button').filter({hasText:/3 个流程.*3 次.*7 秒/}).waitFor()
+    await follower.locator('.loop-trigger').click()
+    await popover.getByRole('combobox').selectOption('continuous')
+    await btn('10 秒',popover).click()
+    await btn('编辑成员',popover).click()
+    await pick('判断优先级')
+    await btn('取消',tools).click()
+    assert.equal(await board.locator('.flow-card[data-group=g1]').filter({hasText:'间隔 10 秒'}).count(),3)
+    await header.getByText('草稿已保存到本机',{exact:true}).waitFor()
+    await btn('返回',header).click()
+    await btn('编辑',page.locator('main .detail')).click()
+    await header.getByText('已恢复本机草稿',{exact:true}).waitFor()
+    await board.locator('.loop-groups button').filter({hasText:/3 个流程.*持续循环.*10 秒/}).waitFor()
+    await btn('调试',header).click()
+    const overview=run.locator('.loop-overview p[data-group=g1]')
+    await overview.filter({hasText:/检查邮件.*分析主题.*判断优先级.*调试 1 轮/}).waitFor()
+    await run.getByLabel('执行范围').selectOption('from')
+    await run.getByLabel('起始节点').selectOption('topic')
+    assert(!/检查邮件|判断优先级/.test(await overview.innerText()))
+    await run.getByLabel('执行范围').selectOption('all')
+    await run.getByRole('textbox',{name:'text',exact:true}).fill(text)
+    await btn('运行',run.locator('footer')).click()
+    await run.locator('pre').filter({hasText:text+'-1'}).waitFor()
+    await run.locator('.trace details[data-downstream=true] summary').filter({hasText:'汇总本轮分析'}).filter({hasText:'第 1 轮'}).first().waitFor()
+    await run.locator('.trace details[data-group=g1] summary').filter({hasText:/组内.*分析主题.*第 1 轮/}).first().waitFor()
+    await btn('关闭',run.locator('footer')).click()
+    await btn('保存',header).click()
+    await confirm()
+    await page.locator('.preview .loop-groups').getByText(/3 个流程.*持续循环/).waitFor()
+    const active=(await readLocal({action:'list'})).find(r=>r.uuid===background.uuid)
+    const saved=await readLocal({action:'get',uuid:active.uuid,version:active.version})
+    for(const n of saved.nodes){
+      assert.deepEqual(n.loop,n.id==='merge'?undefined:{group:'g1',count:0,interval_seconds:10})
+    }
+    background.version=active.version
+    await shot('loop-group')
+    await btn('启动循环',page.locator('main .detail')).click()
+    await overview.filter({hasText:/检查邮件.*分析主题.*判断优先级.*持续循环/}).waitFor()
+    await run.getByRole('textbox',{name:'text',exact:true}).fill(text)
+    const before=agreements.length
+    await btn('启动循环',run).click()
+    const task=page.getByRole('row').filter({hasText:background.name})
+    await task.getByText('运行中',{exact:true}).waitFor()
+    assert.equal(await page.locator('.resident-grid tbody tr').count(),1)
+    await btn('详情',task).click()
+    const rounds=detail.locator('li[data-status=loop_wait]')
+    await rounds.filter({hasText:'第 1 轮'}).first().waitFor({timeout:15000})
+    await rounds.filter({hasText:'第 2 轮'}).first().waitFor({timeout:25000})
+    await detail.locator('li[data-downstream=true]').filter({hasText:'汇总本轮分析'}).filter({hasText:'第 2 轮'}).first().waitFor()
+    assert.equal(await rounds.count(),2)
+    assert.equal(await rounds.filter({hasText:'循环组 1'}).count(),2)
+    await detail.locator('li[data-group=g1]').filter({hasText:/组内.*判断优先级.*第 2 轮/}).first().waitFor()
+    const job=(await readLocal({action:'residentList'})).find(j=>j.uuid===background.uuid)
+    for(const child of [poll,topic,priority,analysis]){
+      const completed=job.events.filter(e=>e.status==='success'&&e.name===child.name)
+      assert.deepEqual(completed.map(e=>e.iteration),[2,1])
+    }
+    const finish=job.events.find(e=>e.name===analysis.name&&e.status==='success'&&e.iteration===1)
+    const restart=job.events.find(e=>e.name===poll.name&&e.status==='running'&&e.iteration===2)
+    assert(restart.at-finish.at>=9900)
+    assert(!JSON.stringify(job).includes(text))
+    assert.deepEqual(agreements.slice(before),['启动长期运行助手'])
+    assert(!(await detail.innerText()).includes(text))
+    await shot('workflow-loop')
+    await btn('关闭详情',detail).click()
+    await btn('停止',task).click()
+    await btn('确认停止').click()
+    await stopped(background)
+    await task.waitFor({state:'detached'})
+    const [record]=await readLocal({action:'history',uuid:background.uuid,version:background.version})
+    assert.equal(record.events.find(e=>e.node_path.join('/')==='merge').iteration,2)
+    assert(!JSON.stringify(record).includes(text))
+    await page.getByText('暂无正在运行的循环助手').waitFor()
+
+    // A failed background run must not silently disappear or leave an idle row.
+    await readLocal({action:'residentStart',uuid:background.uuid,version:background.version,loop:true,inputs:{}})
+    const error=page.getByRole('alert').filter({hasText:'运行失败'})
+    await error.waitFor()
+    await stopped(background)
+    await task.waitFor({state:'detached'})
+    await btn('关闭',error).click()
+    await error.waitFor({state:'detached'})
+    await btn('前往助手库').click()
+    await page.locator('aside .list').getByText(background.name,{exact:true}).click()
+    await btn('启动循环',page.locator('main .detail')).click()
+    await run.locator('.run-history > summary').click()
+    const savedRun=run.locator('.run-history details').filter({hasText:'merge · 下游 · 第 2 轮'})
+    await savedRun.locator('summary').click()
+    await savedRun.locator('p[data-downstream=true]').filter({hasText:'merge · 下游 · 第 2 轮'}).first().waitFor()
+    await btn('关闭',run.locator('footer')).click()
     assert.equal(modelCalls,count)
-    console.log('Resident assistant exceeded its 1s step limit, isolated foreground run and UI stop passed')
+    console.log('Listener, foreground loop, two 10s mail group rounds, parallel analysis, same-round join, history and stop passed')
   }finally{
     const remaining=await readLocal({action:'residentList'})
-    if(remaining.some(j=>j.uuid===assistant.uuid&&!j.endedAt)){
-      await readLocal({action:'residentStop',...resource})
-      await stopped()
+    for(const resource of [assistant,background])if(remaining.some(j=>j.uuid===resource.uuid&&!j.endedAt)){
+      await readLocal({action:'residentStop',uuid:resource.uuid,version:resource.version})
+      await stopped(resource)
     }
   }
 }
@@ -616,9 +994,7 @@ async function checkResident(){
    await login()
    await page.locator('.empty h2').waitFor()
    await checkNavigation()
-   await btn('载入示例').click()
-   await btn('Excel 订单汇总').click()
-   await confirm()
+   await addTestData('file')
    await btn('本机运行').waitFor()
    await btn('本机运行').click()
    await page.waitForFunction(()=>document.querySelector('.file-picker input')?.value.endsWith('.xlsx'))
@@ -637,7 +1013,7 @@ async function checkResident(){
  stubGateway(url)
  vm.runInNewContext(fs.readFileSync(client+'/main.cjs','utf8'),{__dirname:client,process,require:k=>k==='electron'?electron:load(k),console})
  await ready
- browser=await chromium.launch({headless:true,channel:'chrome'})
+ browser=await chromium.launch({headless:true,...(chrome?{executablePath:chrome}:{channel:'chrome'})})
  page=await browser.newPage({viewport:{width:1280,height:720}})
  page.setDefaultTimeout(6000)
  page.on('pageerror',e=>errors.push(e.message))
@@ -665,6 +1041,7 @@ async function checkResident(){
    }
    window.workflow={
      request:req=>window.invoke(req),
+     onProgress:subscribe('wf:progress'),
      onModelProgress:subscribe('wf:model-progress'),
      onResidents:subscribe('wf:residents'),
      onCliProgress:subscribe('wf:cli-progress'),
@@ -684,7 +1061,13 @@ async function checkResident(){
  await btn('登录').click()
  await page.getByText('请输入密码',{exact:true}).waitFor()
  assert.equal(await page.evaluate(()=>document.activeElement.name),'password')
+ const marks=page.locator('.signin-panel label .required-mark')
+ assert.deepEqual(await marks.evaluateAll(nodes=>nodes.map(el=>getComputedStyle(el).color)),
+   ['rgb(173, 37, 60)','rgb(173, 37, 60)'])
  await shot('login')
+ await btn('OpenCode 接入').click()
+ await page.getByText('本机已启用',{exact:true}).waitFor()
+ await btn('关闭 OpenCode 接入').click()
  await btn('本机配置').click()
  await page.locator('#WF_URL').fill('http://foreign.test')
  await btn('保存并应用').click()
@@ -694,7 +1077,25 @@ async function checkResident(){
  await page.getByText('登录至 '+url).waitFor()
  await login()
  await page.locator('.empty h2').waitFor()
+ // Simulate a two-hour suspend in the main process. Renewal must use the
+ // disposable server's real API and keep the same account in the renderer.
+ const beforeSleep=await readLocal({action:'session'})
+ const now=Date.now
+ try{
+   Date.now=()=>now()+2*3600000
+   electron.powerMonitor.emit('resume')
+   assert.deepEqual(await readLocal({action:'session'}),beforeSleep)
+ }finally{Date.now=now}
+ assert.equal(await page.locator('nav button[aria-current=page]').getAttribute('title'),'助手库')
+ assert.deepEqual(await readLocal({action:'list'}),[])
  await shot('empty')
+ const blue='rgb(23, 42, 126)'
+ for(const selector of ['nav','aside .create .primary']){
+   assert.equal(await page.locator(selector).evaluate(el=>getComputedStyle(el).backgroundColor),blue)
+ }
+ const selected=page.locator('nav button[aria-current=page]')
+ assert.equal(await selected.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(255, 255, 255)')
+ assert.equal(await selected.evaluate(el=>getComputedStyle(el).color),blue)
  await checkNavigation()
  await btn('本机配置').click()
  assert.equal(await page.locator('#WF_LLM_TIMEOUT_SECONDS').getAttribute('placeholder'),'1800')
@@ -722,15 +1123,8 @@ async function checkResident(){
  await page.locator('.ai-settings').waitFor({state:'hidden'})
  await checkCreationPreviews()
  await checkEmptyAssistant()
- await btn('载入示例').click()
- await btn('Excel 订单汇总').click()
- await page.locator('.action-confirm button').first().click()
- await page.locator('.action-confirm').waitFor({state:'detached'})
+ await addTestData('file')
  assert.equal(calls.filter(x=>x==='seed').length,0)
- await btn('Excel 订单汇总').click()
- await confirm()
- await page.locator('main .detail').getByRole('heading',{name:'生成 Excel 订单样表',exact:true}).waitFor()
- assert.equal(calls.filter(x=>x==='seed').length,1)
  if(shots)await page.locator('.status-note').waitFor({state:'hidden'})
  for(const width of [1280,1440,940]){
    await page.setViewportSize({width,height:width===1440?900:720})
@@ -757,31 +1151,37 @@ async function checkResident(){
  assert((await output.inputValue()).endsWith('different.xlsx'))
  await page.keyboard.press('Escape')
  await confirm()
+ await page.locator('nav').getByTitle('流程库',{exact:true}).click()
  await btn('新增流程').click()
  await page.locator('.palette button').first().waitFor()
  await shot('editor')
  await btn('返回').click()
- await btn('载入示例').click()
- await btn('报表标题助手').click()
- await confirm()
- await page.locator('main .detail').getByRole('heading',{name:'报表标题助手',exact:true}).waitFor()
- assert.equal(calls.filter(x=>x==='seed').length,2)
+ await addTestData('text')
+ // The detail canvas navigates directly into the child's resource library.
+ await page.locator('.preview .card-drag').filter({hasText:'标题标准化'}).click()
+ await page.locator('aside header').getByRole('heading',{name:'流程库'}).waitFor()
+ await page.locator('.preview .card-drag').filter({hasText:'整理空格'}).click()
+ await page.locator('aside header').getByRole('heading',{name:'步骤库'}).waitFor()
+ await page.locator('main .detail').getByRole('heading',{name:'整理空格'}).waitFor()
+ assert.equal(calls.filter(x=>x==='seed').length,0)
  await checkNavigation(kinds)
- await checkRevisions()
+ if(process.platform!=='linux')await checkRevisions()
  await checkOpenCode()
  await checkPlatform()
+ if(process.platform==='linux')await checkRevisions()
  await checkResident()
  await btn('退出登录').click()
  await confirm()
  await btn('登录').waitFor()
  assert.deepEqual(errors,[])
- assert.deepEqual(agreements,['本机配置','本机配置','关键步骤确认','本机执行确认',
-   ...(process.platform==='win32'?[]:['交给 OpenCode CLI']),'启动长期运行助手','关键步骤确认','本机执行确认'])
+ assert.deepEqual(agreements,['本机配置','本机配置',...(process.platform==='linux'?[]:['关键步骤确认']),'本机执行确认',
+   ...(process.platform==='win32'?[]:['交给 OpenCode CLI']),'启动长期运行助手','本机执行确认','本机执行确认','启动长期运行助手','启动长期运行助手'])
  console.log('Desktop login, settings, credentials, confirmation, layout, output, navigation, AI revision and logout passed')
 })().catch(async e=>{console.log(errors,calls);console.error(e);if(page&&!page.isClosed())await shot('error');process.exitCode=1}).finally(async()=>{
   globalThis.fetch=realFetch
   await browser?.close()
   window?.emit('closed')
+  appEvents.emit('will-quit')
   if(server.pid&&server.exitCode===null&&server.signalCode===null){
     const stopped=once(server,'exit')
     server.kill()

@@ -23,13 +23,18 @@ async function boot({packaged=false,standalone,env={},settings,platform='darwin'
   if(venv)files.set(path.join(appPath,'.venv',platform==='win32'?'Scripts/python.exe':'bin/python'),'')
   if(settings!==undefined)files.set(config,settings)
   let ready,workspace,handler,window
-  const calls=[]
+  const calls=[],powerMonitor=new EventEmitter()
+  let resumes=0,started=false
   const overrides={
+    './mcp-service.cjs':{createMcp:()=>({
+      start(){started=true},close(){},cancelReview(){},
+      request:async()=>({ok:true,data:{enabled:started}})
+    })},
     './residents.cjs':load('../residents.cjs'),
     './package.json':{workflowStandalone:standalone},
     './workspace.cjs':{createWorkspace(opts){
       workspace=opts
-      return {request:async()=>({ok:false,code:'UNAVAILABLE',error:'未连接'})}
+      return {request:async()=>({ok:false,code:'UNAVAILABLE',error:'未连接'}),resume:()=>resumes++}
     }},
     'node:fs':{
       constants,mkdirSync(){},readdirSync:()=>[],existsSync:file=>files.has(file),
@@ -45,16 +50,15 @@ async function boot({packaged=false,standalone,env={},settings,platform='darwin'
     'node:child_process':{
       spawn(python,args,opts){
         calls.push({python,args,opts})
+        const response=args.at(-1)==='server.standalone'?
+          '{"ready":true,"port":18765,"publicKey":"local"}\n':'{"ok":true,"data":[]}\n'
         return Object.assign(new EventEmitter(),{
-          stdin:new PassThrough(),stdout:Readable.from(['{"ready":true,"port":18765,"publicKey":"local"}\n'])
+          pid:1,stdin:new PassThrough(),stdout:Readable.from([response]),stderr:new PassThrough()
         })
-      },
-      execFile(python,args,opts){
-        calls.push({python,args,opts})
-        return {pid:1,stdin:new PassThrough(),stdout:Readable.from(['{"ok":true,"data":[]}\n'])}
       }
     },
     electron:{
+      powerMonitor,
       app:{isPackaged:packaged,requestSingleInstanceLock:()=>true,getPath:()=>home,
         on(){},once(){},whenReady:()=>({then(cb){return ready=cb()}})},
       BrowserWindow:class extends EventEmitter{
@@ -75,6 +79,9 @@ async function boot({packaged=false,standalone,env={},settings,platform='darwin'
     }}
   })
   await ready
+  assert.ok(started)
+  powerMonitor.emit('resume')
+  assert.equal(resumes,1)
   const login=()=>handler({sender:window.webContents,senderFrame:window.webContents.mainFrame},{action:'login'})
   return {workspace,calls,config,root,login}
 }

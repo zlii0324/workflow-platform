@@ -137,6 +137,51 @@ test('助手混用已有流程与新流程，上层汇合和下层串行分别�
   })
 })
 
+test('助手支持给内联或复用的流程添加循环，单次下游保持原绑定，不允许给步骤设置循环',async t=>{
+  const flow=local('workflow')
+  const {send,state,validate}=await setup(t,[flow])
+  const plan=proposal({...inline(),loop:{}},{resource:'r1',depends_on:[1],bindings:{i1:mapping()}})
+  const result=await send(plan)
+  assert.deepEqual(result.value.nodes[0].loop,{count:0,interval_seconds:10})
+  assert.deepEqual(state.checked[0].spec.nodes[0].loop,result.value.nodes[0].loop)
+  assert(!Object.hasOwn(result.value.nodes[1],'loop'))
+  assert.deepEqual(result.value.nodes[1].bindings.private_input,{source:'node',node:'n1',path:'/result'})
+  const reused=loop=>send(proposal({resource:'r1',loop}))
+  assert.deepEqual((await reused({count:3})).value.nodes[0].loop,{count:3,interval_seconds:10})
+  assert.deepEqual((await reused({interval_seconds:30})).value.nodes[0].loop,{count:0,interval_seconds:30})
+  for(const invalid of [true,null,[],{count:null},{count:-1},{count:1.5},{interval_seconds:0},{interval_seconds:86401},{extra:true}])
+    await assert.rejects(reused(invalid))
+  await assert.rejects(send(proposal(inline([{step:examples.step,loop:{}}]))),/未声明/)
+  const graph=compileGraph('assistant',result.value.nodes,[...result.generatedWorkflows,flow])
+  const compiled={...result,value:{...result.value,...graph}}
+  const invalid=structuredClone(compiled)
+  invalid.value.nodes[0].loop.count=10001
+  await assert.rejects(validate(invalid),/次数/)
+  compiled.generatedWorkflows[0].nodes[0].loop={count:2,interval_seconds:5}
+  await assert.rejects(validate(compiled),/未声明.*loop/)
+  assert.equal(state.checked.length,1)
+})
+
+test('助手可将新流程和已有流程编成一组，生成和二次校验均检查分组约束',async t=>{
+  const flow=local('workflow')
+  const {send,state,validate}=await setup(t,[flow])
+  const after=node=>({resource:'r1',depends_on:[node],bindings:{i1:mapping(node)}})
+  const loop={group:'daily_1-A'}
+  const result=await send(proposal({...inline(),loop},{...after(1),loop},after(2)))
+  const expected={...loop,count:0,interval_seconds:10}
+  assert.deepEqual(result.value.nodes.map(n=>n.loop),[expected,expected,undefined])
+  assert.deepEqual(state.checked[0].spec.nodes.map(n=>n.loop),[expected,expected,undefined])
+  assert.deepEqual(result.value.nodes[2].bindings.private_input,{source:'node',node:'n2',path:'/private_output'})
+  const value={...compileGraph('assistant',result.value.nodes,[...result.generatedWorkflows,flow,flow]),...meta}
+  value.nodes[1].loop.count=2
+  await assert.rejects(validate({...result,value}),/循环组/)
+  const pair=(left,right=left)=>send(proposal({resource:'r1',loop:left},{...after(1),loop:right}))
+  for(const group of [null,1,'','1a','-a','a.b','a'.repeat(33)])await assert.rejects(pair({group}),/循环组/)
+  for(const patch of [{count:1},{interval_seconds:1},{group:'g2'}])await assert.rejects(pair(loop,{...loop,...patch}),/循环组/)
+  await assert.rejects(send(proposal({resource:'r1',loop},after(1),{...after(2),loop})),/相互依赖/)
+  assert.equal(state.checked.length,1)
+})
+
 test('禁止跨层候选、嵌套助手、双重来源、虚构版本、错误映射和环路',async t=>{
   const {send,state}=await setup(t,[local('step'),local('workflow')])
   for(const malformed of [

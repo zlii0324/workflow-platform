@@ -108,6 +108,7 @@ for(const kind of ['workflow','assistant']){
       {id:'old_a',...ref(first),x:150,y:90,confirm_required:true,depends_on:[],
         bindings:{private_input:{source:'input',path:'/internal_alias'}}},
       {id:'old_b',...ref(second),x:500,y:90,confirm_required:false,depends_on:['old_a'],
+        ...(kind==='assistant'?{loop:{count:0,interval_seconds:10}}:{}),
         bindings:{private_input:{source:'node',node:'old_a',path:'/private_output'},
           private_fixed:{source:'constant',value:'禁止外发常量'}}}
     ]}
@@ -119,7 +120,8 @@ for(const kind of ['workflow','assistant']){
     const {nodes}=wire(p).original
     assert.deepEqual(nodes,[
       {resource:'r1',depends_on:[],bindings:{}},
-      {resource:'r2',depends_on:[1],bindings:{i1:{node:1,field:'o1'}}}
+      {resource:'r2',depends_on:[1],bindings:{i1:{node:1,field:'o1'}},
+        ...(kind==='assistant'?{loop:{count:0,interval_seconds:10}}:{})}
     ])
     state.answer={...metadata,nodes}
     const {value}=await send(p)
@@ -145,6 +147,72 @@ for(const kind of ['workflow','assistant']){
     assert.equal(calls.length,1)
   })
 }
+
+test('助手修订按节点保留未指定的循环设置，支持局部修改和明确取消',async t=>{
+  const flow=item('workflow')
+  const original={...item('assistant'),nodes:[{id:'private_id',...ref(flow),depends_on:[],bindings:{},
+    loop:{count:5,interval_seconds:42}}]}
+  const {preview,send,state}=setup(t,original,[flow])
+  const p=await preview()
+  assert.deepEqual(wire(p).original.nodes[0].loop,{count:5,interval_seconds:42})
+  assert.doesNotMatch(p.body.messages[1].content,/private_id/)
+  const revise=async patch=>{
+    state.answer={...metadata,nodes:[{resource:'r1',...patch}]}
+    return (await send(p)).value.nodes[0]
+  }
+  assert.deepEqual((await revise({})).loop,original.nodes[0].loop)
+  assert.deepEqual((await revise({loop:{}})).loop,original.nodes[0].loop)
+  assert.deepEqual((await revise({loop:{count:0}})).loop,{count:0,interval_seconds:42})
+  assert.deepEqual((await revise({loop:{interval_seconds:11}})).loop,{count:5,interval_seconds:11})
+  assert(!Object.hasOwn(await revise({loop:null}),'loop'))
+  await assert.rejects(revise({loop:{interval_seconds:null}}),/间隔/)
+  assert.deepEqual(original.nodes[0].loop,{count:5,interval_seconds:42})
+})
+
+test('助手修订匿名传递循环组，同步局部修改，删除成员后保留剩余流程的循环',async t=>{
+  const flows=[item('workflow'),item('workflow'),item('workflow')]
+  const schedule={count:3,interval_seconds:60}
+  const loop={group:'private_batch',...schedule}
+  const original={...item('assistant'),nodes:flows.map((v,i)=>({
+    ...ref(v),id:'private_node_'+i,depends_on:[],bindings:{},...(i<2?{loop}:{})
+  }))}
+  const snapshot=structuredClone(original)
+  const {preview,send,state}=setup(t,original,flows)
+  const p=await preview()
+  assert.doesNotMatch(p.body.messages[1].content,/private_batch|private_node/)
+  const alias={group:'g1',...schedule}
+  assert.deepEqual(wire(p).original.nodes.map(n=>n.loop),[alias,alias,undefined])
+  const revise=async(...loops)=>{
+    state.answer={...metadata,nodes:loops.map((loop,i)=>({resource:'r'+(i+1),depends_on:[],loop}))}
+    return (await send(p)).value.nodes.map(n=>n.loop)
+  }
+  assert.deepEqual(await revise(alias,alias,undefined),[loop,loop,undefined])
+  assert.deepEqual(await revise(undefined,undefined),[loop,loop])
+  const updated={...loop,count:0,interval_seconds:75}
+  assert.deepEqual(await revise({count:0},{interval_seconds:75},{group:'g1'}),[updated,updated,updated])
+  assert.deepEqual(await revise(undefined),[schedule])
+  assert.deepEqual(await revise(null,alias),[undefined,schedule])
+  assert.deepEqual(await revise(null,null),[undefined,undefined])
+  await assert.rejects(revise({count:2},{count:4}),/循环组/)
+  await assert.rejects(revise({group:'g3'},undefined),/循环组/)
+  assert.deepEqual(original,snapshot)
+})
+
+test('修订新建循环组时避免与隐藏的原组重名，缺省为间隔 10 秒的持续循环',async t=>{
+  const flow=item('workflow')
+  const loop={group:'g2',count:4,interval_seconds:12}
+  const original={...item('assistant'),nodes:['left','right'].map(id=>({id,...ref(flow),depends_on:[],bindings:{},loop}))}
+  const {preview,send,state}=setup(t,original,[flow])
+  const p=await preview()
+  assert.deepEqual(wire(p).original.nodes.map(n=>n.loop.group),['g1','g1'])
+  const node={resource:'r1',depends_on:[]},extra={...node,loop:{group:'g2'}}
+  state.answer={...metadata,nodes:[node,node,extra,extra]}
+  const [a,b,c,d]=(await send(p)).value.nodes.map(n=>n.loop)
+  assert.deepEqual([a,b],[loop,loop])
+  assert.deepEqual(c,d)
+  assert.ok(c.group&&c.group!==loop.group)
+  assert.deepEqual(c,{group:c.group,count:0,interval_seconds:10})
+})
 
 test('助手保留并行分支和汇合顺序，重复引用同一流程按位置还原',async t=>{
   const branch=item('workflow'),join={...item('workflow'),input_schema:schema('left','right')}

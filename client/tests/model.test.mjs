@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {compose,initial,parseObject,nextPatch,isLocal} from '../src/model.ts'
+import {refreshDraftReferences} from '../src/generated.ts'
 const schema={type:'object',properties:{text:{type:'string',description:'text'}},required:['text']}
 const s={uuid:'id',version:'1.0.0',kind:'step',input_schema:schema,output_schema:schema}
 test('同版多次使用时区分节点实例并锁定版本',()=>{
@@ -34,4 +35,19 @@ test('只允许本地和生成的资源参与编辑和运行',()=>{
  assert.equal(isLocal({origin:'generated'}),true)
  assert.equal(isLocal({origin:'imported'}),false)
  assert.equal(isLocal({}),false)
+})
+
+test('恢复草稿时关联更新后的本机流程和步骤，保留循环、生成内容与只读引用',()=>{
+  const node={uuid:'flow',version:'1.0.0',loop:{count:3,interval_seconds:2}}
+  const generated={uuid:'generated',version:'1.0.0'}
+  const imported={uuid:'imported',version:'1.0.0'}
+  const draft={graph:[node,generated,imported],generatedWorkflows:[{...generated,nodes:[s]}]}
+  const library=[{...node,version:'1.0.1',origin:'local'},{...s,version:'1.0.2',origin:'generated'},
+    {...imported,version:'1.0.3',origin:'imported'}]
+  const result=refreshDraftReferences(draft,library)
+  assert.deepEqual(result.graph,[{...node,version:'1.0.1'},generated,imported])
+  assert.deepEqual(result.generatedWorkflows[0].nodes,[{...s,version:'1.0.2'}])
+  assert.equal(node.version,'1.0.0')
+  assert.equal(s.version,'1.0.0')
+  assert.equal(refreshDraftReferences(result,library),result)
 })

@@ -36,9 +36,9 @@ def create_app(home=None, password=None, *, standalone=False):
         TICKET_TTL=int(os.getenv("WF_TICKET_TTL", "300")),
         PACKAGE_TTL=int(os.getenv("WF_PACKAGE_TTL", "1800")),
     )
-    app.tokens = URLSafeTimedSerializer(
-        os.getenv("WF_SECRET") or secrets.token_hex(32), salt="workflow-login-v2"
-    )
+    secret = os.getenv("WF_SECRET") or secrets.token_hex(32)
+    app.tokens = URLSafeTimedSerializer(secret, salt="workflow-login-v2")
+    app.refresh_tokens = URLSafeTimedSerializer(secret, salt="workflow-desktop-refresh-v1")
     with app.db.session(True) as s:
         app.signing_key = signing_key(app.db.home)
         r = Unit(app.db, s)

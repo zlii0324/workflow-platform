@@ -1,6 +1,8 @@
 // One stream per assistant. Background tasks never occupy the foreground run
 // pipe. Store only bounded metadata, never parameters, output or provider keys.
 const {createInterface}=require('node:readline')
+const {debugScope,loopGroupError,loopSchedules,loopScheduleName}=require(
+  process.versions.electron?'./dist/graph.cjs':'./src/graph.ts')
 const key=r=>r.uuid+'@'+r.version
 const ref=({uuid,version})=>({uuid,version})
 const running=job=>!job.endedAt
@@ -9,8 +11,35 @@ const codes=new Set(['CONNECTION_REFUSED','DEPENDENCY_MISSING','EXECUTION_ERROR'
   'PERMISSION_DENIED','PLATFORM_UNSUPPORTED','RESULT_TOO_LARGE','RUNNER_BUSY','SERIALIZATION_ERROR',
   'STEP_FORMAT_ERROR','TIMEOUT','USER_CANCELLED'])
 const safeCode=value=>codes.has(value)?value:undefined
-const phases=new Set(['preparing','running','waiting','step_success','step_failed','success','failed','timeout','cancelled','heartbeat'])
+const phases=new Set(['preparing','running','waiting','loop_wait','step_success','step_failed','success','failed','timeout','cancelled','heartbeat'])
 const allowed=r=>r.status==='ready'&&['local','generated'].includes(r.origin)
+
+// Use the same grouping and reachability rules for consent and the run dialog.
+// Only the display schedule leaves the main process. Paths and bindings stay local.
+function reviewLoops(spec,items,debug){
+  const loops=[],loopNodes=new Map()
+  if(spec.kind!=='assistant'||debug?.mode==='only')return {loops,loopNodes}
+  const nodes=spec.nodes??[]
+  const error=loopGroupError(nodes.map(node=>({...node,depends_on:node.depends_on??[]})))
+  if(error)throw Error(error)
+  const active=debug?.mode==='from'?debugScope(spec,debug.node).active:undefined
+  const names=Object.fromEntries(items.filter(item=>item.kind==='workflow').map(item=>[key(item),item.name]))
+  for(const node of nodes)loopNodes.set(node.id,{repeated:false})
+  for(const schedule of loopSchedules(spec,active)){
+    const {count,interval_seconds,group,nodes:members}=schedule
+    if(!Number.isInteger(count)||count<0||count>10000||!Number.isInteger(interval_seconds)||interval_seconds<1||interval_seconds>86400)
+      throw Error('请检查助手的循环次数与间隔。')
+    const row={name:loopScheduleName(schedule,names),interval_seconds}
+    if(group)row.group=group
+    if(count)row.count=count
+    loops.push(row)
+    for(const node of members)loopNodes.set(node.id,{
+      repeated:count!==1,group,leader:node===members[0],workflow:key(node)
+    })
+  }
+  return {loops,loopNodes}
+}
+
 function createResidents({launch,confirmStart,confirmStep,publish}){
   let owner,expires=0,epoch=0,closing=false
   const jobs=new Map(),starting=new Set()
@@ -25,7 +54,13 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
     job.updatedAt=Date.now()
     if(event){
       job.events.unshift({at:job.updatedAt,...event})
-      job.events.length=Math.min(job.events.length,40)
+      if(job.events.length>40){
+        // Keep recent activity, then favour round boundaries and grouped or downstream
+        // workflow completions over individual step updates on large graphs.
+        const discard=job.loops?job.events.findLastIndex((e,i)=>
+          i>=8&&e.status!=='loop_wait'&&!((e.group||e.downstream)&&e.status==='success')):-1
+        job.events.splice(discard,1)
+      }
     }
     if(visible(entry.dir)&&jobs.get(key(job))===entry)publish(list(entry.dir))
   }
@@ -68,6 +103,14 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
     expires=until
     epoch++
   }
+  function renew(dir,until){
+    if(owner!==dir||!expires||closing)return
+    // Preserve pending starts and approvals. If we missed events during an
+    // outage, send a fresh snapshot even when all tasks have finished.
+    const missed=!visible(dir)
+    expires=until
+    if(missed)publish(list(dir))
+  }
   function detach(dir,keepRunning){
     if(owner!==dir)return
     expires=0
@@ -86,11 +129,17 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
     if(!item)return
     const heartbeat=event.status==='heartbeat'
     const status=event.status
-    if(!entry.confirming&&['running','waiting','heartbeat'].includes(status))
+    const iteration=Number.isSafeInteger(event.iteration)&&event.iteration>0?event.iteration:undefined
+    const loopNode=Array.isArray(event.node_path)&&event.node_path.length?entry.loopNodes?.get(event.node_path[0]):undefined
+    if(status==='loop_wait'&&(!iteration||!loopNode?.repeated||!loopNode.leader||
+        event.node_path.length!==1||loopNode.workflow!==key(item)||item.kind!=='workflow'))return
+    if(!entry.confirming&&['running','waiting','loop_wait','heartbeat'].includes(status))
       job.status=status==='waiting'?'waiting':'running'
     const error=safeCode(event.error_code)
     if(error&&event.node_path?.length===0)entry.error=error
-    update(entry,heartbeat?null:{status,name:item.name,error})
+    const group=loopNode?.group
+    const downstream=iteration&&loopNode&&!group&&!loopNode.repeated?true:undefined
+    update(entry,heartbeat?null:{status,name:item.name,error,iteration,group,downstream})
   }
   async function confirm(entry,message){
     const {job,child,dir}=entry
@@ -105,15 +154,16 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
     if(!accepted||!visible(dir)||!running(job)||job.status==='stopping')return cancel(entry)
     if(child.stdin.writable)child.stdin.write('{"accepted":true}\n')
   }
-  function execute(dir,item,step,known,inputs){
+  function execute(dir,item,mode,known,inputs,loopNodes){
     const startedAt=Date.now()
-    const job={...ref(item),name:item.name,step:{...ref(step),name:step.name},status:'starting',
-      startedAt,updatedAt:startedAt,events:[]}
-    const payload=JSON.stringify({action:'run',...ref(item),inputs,resident:ref(step),interactive:true,confirmed:true})
+    const job={...ref(item),name:item.name,...mode,status:'starting',startedAt,updatedAt:startedAt,events:[]}
+    const execution=mode.step?{resident:ref(mode.step)}:{loop:true}
+    const approvedHashes=[...known.values()].map(i=>i.hash)
+    const payload=JSON.stringify({action:'run',...ref(item),inputs,...execution,approvedHashes,interactive:true,confirmed:true})
     if(Buffer.byteLength(payload)>8*1024*1024)throw Error('启动参数超过 8 MiB，请缩小输入。')
     const child=launch(dir)
     const {promise:done,resolve}=Promise.withResolvers()
-    const entry={dir,job,child,known,done,resolve}
+    const entry={dir,job,child,known,done,resolve,loopNodes}
     jobs.set(key(item),entry)
     for(const [id,record] of jobs)if(jobs.size>60&&!running(record.job))jobs.delete(id)
     let success=false,transportError=false
@@ -146,11 +196,13 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
   }
   async function start(dir,request,read,authorize){
     if(!visible(dir)||closing)throw Error('请重新登录后启动。')
-    const {uuid,version,inputs,step}=request
-    if(!uuid||!version||!step?.uuid||!step.version||!inputs||typeof inputs!=='object'||Array.isArray(inputs))
-      throw Error('请指定已保存的助手版本、监听步骤和输入参数。')
+    const {uuid,version,inputs,step,loop}=request
+    if(!uuid||!version||!inputs||typeof inputs!=='object'||Array.isArray(inputs))
+      throw Error('请指定已保存的助手和输入参数。')
+    if(loop===true?step!==undefined:loop!==undefined||!step?.uuid||!step.version)
+      throw Error('请选择流程循环或一个监听步骤。')
     if(starting.has(uuid)||active().some(entry=>entry.job.uuid===uuid))
-      throw Error('此助手已有版本正在运行或启动，请先停止。')
+      throw Error('此助手正在运行或启动，请先停止。')
     if(active().length+starting.size>=5)throw Error('最多同时运行 5 个长期助手，请先停止一个。')
     const generation=epoch
     const valid=()=>generation===epoch&&visible(dir)&&!closing
@@ -161,19 +213,42 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
       if(!item)throw Error('仅可启动本机已保存且可用的助手。')
       const {items}=await read({action:'inspect',uuid,version})
       const known=new Map(items.map(r=>[key(r),r]))
-      const selected=known.get(key(step))
-      if(selected?.kind!=='step'||selected.uuid!==step.uuid||selected.version!==step.version)
-        throw Error('请从该助手引用的步骤中选择监听步骤。')
-      const local=new Set(rows.filter(allowed).map(key))
-      if(items.some(r=>!local.has(key(r))))throw Error('长期运行只支持全部依赖均在本机创建的助手。')
+      let mode,loopNodes,loops=[]
+      if(loop||items.some(r=>r.loops?.length)){
+        // Never trust renderer-supplied schedules or names for launch consent.
+        const spec=await read({action:'get',uuid,version})
+        if(spec?.kind!=='assistant'||key(spec)!==key(item))throw Error('助手已变化，请刷新重试。')
+        if(spec.nodes?.some(node=>node.loop&&known.get(key(node))?.kind!=='workflow'))
+          throw Error('请检查助手的循环流程。')
+        const review=reviewLoops(spec,items)
+        loops=review.loops
+        loopNodes=review.loopNodes
+      }
+      const continuous=loops.some(row=>!row.count)
+      if(loop){
+        if(!continuous)throw Error('该助手没有持续循环的流程，请使用普通运行。')
+        mode={loops}
+      }else{
+        if(continuous)throw Error('已设置持续循环，请使用启动循环。')
+        const selected=known.get(key(step))
+        if(selected?.kind!=='step'||selected.uuid!==step.uuid||selected.version!==step.version)
+          throw Error('请从该助手引用的步骤中选择监听步骤。')
+        mode={step:{...ref(selected),name:selected.name}}
+      }
+      // A pinned dependency can be absent from the latest-only catalog. Inspect
+      // provides its provenance, and the engine checks status at execution.
+      const catalog=new Map(rows.map(row=>[key(row),row]))
+      if(items.some(r=>!['local','generated'].includes(r.origin)||
+          (catalog.has(key(r))&&!allowed(catalog.get(key(r))))))
+        throw Error('长期运行只支持全部依赖均在本机创建的助手。')
       if(items.some(r=>r.capabilities?.some(c=>['desktop_control','clipboard'].includes(c))))
         throw Error('长期运行不支持桌面控制或剪贴板，请改用普通运行。')
       if(!valid())throw Error('登录状态已变化，未启动助手。')
-      if(!await confirmStart({name:item.name,version,step:selected,items}))throw Error('已取消启动，未运行助手。')
+      if(!await confirmStart({name:item.name,loops,...mode,items}))throw Error('已取消启动，未运行助手。')
       if(!valid()||!await authorize()||!valid())throw Error('无法核实当前登录，请重新登录后启动。')
-      return execute(dir,item,selected,known,inputs)
+      return execute(dir,item,mode,known,inputs,loopNodes)
     }finally{starting.delete(uuid)}
   }
-  return {start,stop,list,attach,detach,shutdown,halt,count:()=>active().length}
+  return {start,stop,list,attach,renew,detach,shutdown,halt,count:()=>active().length}
 }
-module.exports={createResidents}
+module.exports={createResidents,reviewLoops}

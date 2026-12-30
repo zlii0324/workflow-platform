@@ -2,6 +2,7 @@
 
 from uuid import UUID
 
+from client.engine.latest import latest_rows
 from client.engine.sync import Remote
 from shared.database import now, uid
 from shared.protocol import digest, ensure, key
@@ -139,7 +140,7 @@ def library(conn, app):
             permit = s.get(db.tables["t_execution_permit"], (profile, local["id"]))
             if permit and not permit.revoked_at:
                 permit.revoked_at = now()
-    return rows
+    return latest_rows(rows)
 
 
 def run_imported(conn, app, req, confirm, offline):

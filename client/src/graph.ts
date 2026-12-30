@@ -1,8 +1,12 @@
+import {loopGroupError} from './loopGroups.ts'
 import {fileOptions} from './inputModel.ts'
-import type {Binding,Property,Ref,Schema,Spec} from './model.ts'
+import type {Binding,Property,Ref,Schema,Spec,WorkflowLoop} from './model.ts'
+
+export {loopScope,loopGroupError} from './loopGroups.ts'
+export {debugScope,loopSchedules,loopScheduleName} from './debug.ts'
 
 export type Card=Ref & {
-  id:string;x:number;y:number;depends_on:string[];bindings:Record<string,Binding>;confirm_required?:boolean
+  id:string;x:number;y:number;depends_on:string[];bindings:Record<string,Binding>;confirm_required?:boolean;loop?:WorkflowLoop
 }
 type Field=Property & {
   title?:string
@@ -27,6 +31,16 @@ function ordered(kind:Layer,cards:Card[],parts:Spec[]){
     if(!p||p.uuid!==c.uuid||p.version!==c.version||p.status&&p.status!=='ready')
       throw Error(c.id+' 的锁定版本不可用。')
     if(p.kind!==(kind==='workflow'?'step':'workflow'))throw Error(c.id+' 的节点类型与编排层级不符。')
+    if(c.loop!==undefined){
+      if(kind!=='assistant')throw Error('只能在助手中循环执行流程。')
+      if(!c.loop||Object.keys(c.loop).some(k=>k!=='count'&&k!=='interval_seconds'&&k!=='group'))
+        throw Error(c.id+' 的循环设置无效。')
+      const {count,interval_seconds}=c.loop
+      if(!Number.isInteger(count)||count<0||count>10000)
+        throw Error(c.id+' 的执行次数应为 1 至 10000 的整数，持续循环使用 0。')
+      if(!Number.isInteger(interval_seconds)||interval_seconds<1||interval_seconds>86400)
+        throw Error(c.id+' 的循环间隔应为 1 至 86400 的整数秒。')
+    }
     index.set(c.id,p)
   })
   for(const c of cards){
@@ -46,6 +60,8 @@ function ordered(kind:Layer,cards:Card[],parts:Spec[]){
   }
   if(kind==='workflow'&&sorted.some((c,i)=>i>0&&(c.depends_on.length!==1||c.depends_on[0]!==sorted[i-1].id)))
     throw Error('流程须连成一条单链，不能并行、分叉或存在孤立节点。')
+  const issue=loopGroupError(cards)
+  if(issue)throw Error(issue)
   return {index,sorted,ends:sorted.filter(c=>!used.has(c.id))}
 }
 
@@ -205,7 +221,8 @@ export function compileGraph(kind:Layer,cards:Card[],parts:Spec[]):Pick<Spec,'no
       return input(name,goal,!!spec.required?.includes(name),c.id,false)
     }
     const bindings=Object.fromEntries(Object.entries(properties(spec)).map(([name,p])=>[name,bind(name,p)]))
-    return {id:c.id,uuid:c.uuid,version:c.version,x:c.x,y:c.y,depends_on:[...c.depends_on],bindings,confirm_required:!!c.confirm_required}
+    return {id:c.id,uuid:c.uuid,version:c.version,x:c.x,y:c.y,depends_on:[...c.depends_on],bindings,
+      confirm_required:!!c.confirm_required,...(c.loop?{loop:{...c.loop}}:{})}
   })
   const counts=new Map<string,number>()
   for(const {id} of ends)for(const name of Object.keys(properties(index.get(id)!.output_schema)))

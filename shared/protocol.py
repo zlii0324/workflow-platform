@@ -184,6 +184,67 @@ def _statement_kind(item):
     return f"{type(item).__name__} 语句"
 
 
+def validate_loop(kind, node):
+    if "loop" not in node:
+        return
+    loop = node["loop"]
+    ensure(kind == "assistant", "仅可在助手中配置流程循环")
+    ensure(
+        isinstance(loop, dict) and set(loop) - {"group"} == {"count", "interval_seconds"}
+        and type(loop["count"]) is int and 0 <= loop["count"] <= 10000
+        and type(loop["interval_seconds"]) is int
+        and 1 <= loop["interval_seconds"] <= 86400,
+        "循环次数须为 0–10000 的整数（0 表示持续循环），间隔须为 1–86400 秒的整数",
+    )
+    if "group" in loop:
+        ensure(
+            isinstance(loop["group"], str)
+            and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,31}", loop["group"]),
+            "循环组标识须以英文字母开头，限 32 位英文字母、数字、下划线或短横线",
+        )
+
+
+def loop_units(nodes):
+    """Index each unit by its first member in graph order, including singletons."""
+    units, leaders = {}, {}
+    for node in nodes:
+        name = node.get("loop", {}).get("group")
+        member = node["id"]
+        leader = leaders.setdefault(name, member) if name else member
+        units.setdefault(leader, []).append(member)
+    return units
+
+
+def group_dependencies(nodes, dependencies):
+    """Expand inter-group barriers without changing bindings or internal edges."""
+    settings = {n["id"]: n.get("loop", {}) for n in nodes}
+    if not any("group" in loop for loop in settings.values()):
+        return dependencies
+    members = {}
+    for leader, unit in loop_units(nodes).items():
+        loop = settings[leader]
+        if "group" in loop:
+            ensure(len(unit) >= 2, "循环组至少需要两个流程节点")
+            ensure(
+                all(settings[k] == loop for k in unit),
+                "同一循环组的执行次数和间隔必须一致",
+            )
+        members.update(dict.fromkeys(unit, unit))
+    expanded = {key: parents.copy() for key, parents in dependencies.items()}
+    for key, parents in dependencies.items():
+        for parent in parents:
+            if parent not in members[key]:
+                for target in members[key]:
+                    expanded[target].update(members[parent])
+    # An acyclic graph can become cyclic after grouping A and C in A → B → C.
+    done = set()
+    while len(done) < len(nodes):
+        ready = {k for k, parents in expanded.items() if parents <= done} - done
+        ensure(ready, "循环组与组外节点形成环路，请调整分组或连线")
+        done.update(ready)
+    return expanded
+
+
 def validate(spec, resolve):
     ensure(type(spec) == dict, "缺少定义")
     try:
@@ -344,6 +405,7 @@ def validate(spec, resolve):
             binding(b, props[k], can_use)
 
     for node in nodes:
+        validate_loop(kind, node)
         ensure(type(node.get("confirm_required", False)) == bool, "节点确认标记无效")
         ensure(
             node.get("join_policy", "all_success") == "all_success"
@@ -372,6 +434,8 @@ def validate(spec, resolve):
             prior if kind == "workflow" else set(deps),
         )
         prior[nid] = child
+    if kind == "assistant":
+        group_dependencies(nodes, {n["id"]: set(n.get("depends_on", [])) for n in nodes})
     connect(spec.get("outputs", {}), spec["output_schema"], prior)
 
 

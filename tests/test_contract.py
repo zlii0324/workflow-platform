@@ -62,7 +62,7 @@ class ContractTests(unittest.TestCase):
             self.local.action(req, lambda spec: True), {"result": "check one"}
         )
 
-    def test_new_revision_does_not_change_existing_assistant(self):
+    def test_new_revision_advances_compatible_local_assistant(self):
         self.local.action({"action": "seed"})
         updated = dict(
             self.a,
@@ -70,7 +70,14 @@ class ContractTests(unittest.TestCase):
             code='def execute(inputs, context):\n    return {"result": "new"}',
         )
         self.local.action(dict(action="save", spec=updated))
-        for spec, expected in [(updated, "new"), (self.root, "OLD TEXT")]:
+        rows = self.local.action({"action": "list"})
+        self.assertEqual(len(rows), 4)
+        assistant = next(row for row in rows if row["kind"] == "assistant")
+        self.assertEqual(assistant["version"], "1.0.1")
+        for old in (self.a, self.w, self.root):
+            with self.assertRaises(KeyError):
+                self.local.action(dict(action="get", uuid=old["uuid"], version=old["version"]))
+        for spec, expected in [(updated, "new"), (assistant, "NEW")]:
             result = self.local.action(
                 dict(
                     action="run",

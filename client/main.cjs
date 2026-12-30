@@ -1,7 +1,7 @@
-const {app, BrowserWindow, ipcMain, dialog, session, shell, safeStorage} = require('electron')
+const {app, BrowserWindow, ipcMain, dialog, session, shell, safeStorage, powerMonitor} = require('electron')
 const path = require('node:path')
 const {pathToFileURL} = require('node:url')
-const {execFile,spawn} = require('node:child_process')
+const {spawn} = require('node:child_process')
 const {createInterface} = require('node:readline')
 const entry = path.join(__dirname, 'dist', 'index.html')
 const {createWorkspace} = require('./workspace.cjs')
@@ -56,7 +56,7 @@ const python=packaged
   :config.WF_PYTHON||(existsSync(localPython)?localPython:'python3.13')
 const flags=['-E','-s','-B','-X','utf8','-m']
 const home=path.resolve(root,config.WF_CLIENT_HOME || (packaged?path.join(data,'client'):path.join(app.getPath('home'),'.workflow-local')))
-let win,workspace,runPipe,service,setup
+let win,workspace,runPipe,service,setup,mcp
 const settings=()=>require('./local-settings.cjs')
 const defaultAddress=()=>standalone?'http://127.0.0.1:'+(config.WF_LOCAL_PORT||'18765'):'http://127.0.0.1:'+(config.WF_PORT||'8001')
 let reader
@@ -119,18 +119,29 @@ async function localSettings(req,admin,dir,authorize){
   }
   return {reconnect}
 }
-const residents=require('./residents.cjs').createResidents({
+const {createResidents,reviewLoops}=require('./residents.cjs')
+function loopNotice(loops,background){
+  if(!loops.length)return ''
+  const schedule=loops.map(row=>row.name+' · '+(row.count?row.count+' 轮':background?'持续循环':'调试 1 轮')+
+    ' · 间隔 '+row.interval_seconds+' 秒')
+  if(loops.some(row=>row.group))schedule.push('组内流程按依赖各执行一次，全组完成后再执行组外下游。')
+  schedule.push('每轮都会执行相连的下游流程，包括写文件、发送消息等操作。请检查去重规则。')
+  return schedule.join('\n')+'\n'
+}
+const residents=createResidents({
   launch:dir=>spawn(python,[...flags,'client.engine.cli','ipc'],{
     cwd:root,windowsHide:true,env:engineEnv(dir),stdio:['pipe','pipe','ignore']
   }),
   publish:jobs=>{if(win&&!win.isDestroyed())win.webContents.send('wf:residents',jobs)},
   confirmStep,
-  async confirmStart({name,version,step,items}){
+  async confirmStart({name,loops,step,items}){
+    const schedule=step?'仅「'+step.name+'」可持续执行，其他步骤保留超时限制。':
+      '所有步骤均保留超时限制。下游处理完后再等待下一轮。'
     const capabilities=[...new Set(items.flatMap(i=>i.capabilities||[]))]
     const answer=await dialog.showMessageBox(win,{type:'warning',title:'启动长期运行助手',
-      message:'允许「'+name+'」v'+version+' 在后台运行？',
-      detail:'仅「'+step.name+'」v'+step.version+' 可持续执行，其他步骤保留超时限制。\n声明的能力：'+(capabilities.join('、')||'无')+
-        '\n脚本拥有本机用户权限。请先核对代码和资源占用。登录自然到期后继续运行，手动停止、退出账号或关闭窗口时结束。不会自动重启。',
+      message:'允许「'+name+'」在后台运行？',
+      detail:schedule+'\n'+loopNotice(loops,true)+'本次授权覆盖整个助手及所有循环轮次。\n声明的能力：'+(capabilities.join('、')||'无')+
+        '\n脚本拥有本机用户权限。请先核对代码和资源占用。客户端打开期间会自动续期。手动停止、退出账号或关闭窗口时任务结束，不会自动重启。',
       buttons:['取消','确认启动'],defaultId:0,cancelId:0,noLink:true})
     return answer.response===1
   }
@@ -158,22 +169,7 @@ const cli={
 }
 function connect(url,publicKey) {
   workspace=createWorkspace({url,publicKey,home,send,dispatchEngine,stopReader,confirmRun,chooseFile,localSettings,residents,cli,
-    openMcp(options){
-      return require('./mcp-service.cjs').openMcp({...options,root,data,python,
-        publish(review){
-          if(!win||win.isDestroyed())return
-          if(review){
-            if(win.isMinimized())win.restore()
-            win.show()
-            win.focus()
-          }
-          win.webContents.send('wf:mcp-review',review)
-        },
-        refresh(){
-          if(win&&!win.isDestroyed())win.webContents.send('wf:mcp-refresh')
-        }
-      })
-    },
+    mcp,
     onModelProgress(data){
       if(win&&!win.isDestroyed())win.webContents.send('wf:model-progress',data)
     },
@@ -269,20 +265,49 @@ async function chooseFile({save,extensions},dir){
   return result.canceled?null:result.filePaths[0]
 }
 
-async function confirmRun(req) {
+async function confirmRun(req,dir) {
+  let name=req.draft?.name,scope,detail='',critical=false
+  let spec=req.draft,resources=[]
+  if(!req.draft){
+    const result=await dispatchEngine({action:'inspect',uuid:req.uuid,version:req.version},dir)
+    if(!result.ok)throw Error(result.error)
+    const {items}=result.data
+    const root=items.find(i=>i.root)
+    name=root.name
+    if(root.loops?.length&&req.debug?.mode!=='only'){
+      const saved=await dispatchEngine({action:'get',uuid:req.uuid,version:req.version},dir)
+      if(!saved.ok)throw Error(saved.error)
+      spec=saved.data
+      resources=items
+    }
+    if(items.every(i=>['local','generated'].includes(i.origin))){
+      scope=items.map(i=>i.hash)
+      critical=items.some(i=>i.critical)
+      const steps=items.filter(i=>i.kind==='step')
+      const capabilities=[...new Set(steps.flatMap(i=>i.capabilities))]
+      detail='共 '+steps.length+' 个步骤，声明能力 '+(capabilities.join('、')||'无')+'。\n'
+    }
+  }else if(req.debug?.mode!=='only'&&spec.nodes?.some(node=>node.loop)){
+    const catalog=await dispatchEngine({action:'list'},dir)
+    if(!catalog.ok)throw Error(catalog.error)
+    resources=[...catalog.data,...(req.generatedWorkflows??[])]
+  }
+  if(req.debug?.mode==='from')detail+='仅执行起点和下游。\n'
+  if(spec)detail+=loopNotice(reviewLoops(spec,resources,req.debug).loops,false)
+  if(scope)detail+='「信任并运行」仅授权本次运行，包含所有步骤和循环轮次。\n'
   const {response}=await dialog.showMessageBox(win,{
-    type:'warning',title:'本机执行确认',message:'确认运行此版本及其引用的所有步骤？',
-    detail:(req.draft?'未发布的本机草稿 · ':'资源 ')+String(req.name||req.draft?.name||'当前版本')+'  v'+String(req.version)+'\n脚本以当前用户权限操作本机，可能访问文件、网络和桌面。仅在审阅并信任代码后继续。',
-    buttons:['取消','信任并运行'],cancelId:0,defaultId:0,noLink:true
+    type:'warning',title:'本机执行确认',message:'确认运行「'+String(name||'当前资源')+'」？',
+    detail:detail+(req.draft?'本机草稿尚未保存。':'')+'脚本以当前用户权限操作本机，可能访问文件、网络和桌面。仅在审阅并信任代码后继续。',
+    buttons:critical?['取消','信任并运行','逐步确认关键操作']:['取消','信任并运行'],cancelId:0,defaultId:0,noLink:true
   })
-  return response===1
+  return response===1 ? {scope} : response===2
 }
 
 async function confirmStep(event) {
   const {response}=await dialog.showMessageBox(win,{
     type:'warning',title:'关键步骤确认',message:'允许执行此步骤？',
-    detail:(event.assistant?'长期运行助手 · '+event.assistant+'\n':'')+event.name+'   v'+event.version+
-      '\n本次确认仅对当前步骤有效。拒绝不会回滚已经完成的操作。',
+    detail:(event.assistant?'长期运行助手 · '+event.assistant+'\n':'')+event.name+
+      '\n本次确认适用于此节点的所有轮次。拒绝不会回滚已经完成的操作。',
     buttons:['拒绝','执行此步骤'],cancelId:0,defaultId:0,noLink:true
   })
   return response===1
@@ -291,14 +316,16 @@ async function confirmStep(event) {
 function send(req,dir) {
   return new Promise(resolve=>{
     const env=engineEnv(dir)
-    const child=execFile(python,[...flags,'client.engine.cli','ipc'], {
-      cwd:root, windowsHide:true,
-      env,encoding:'utf8',maxBuffer:128*1024*1024
-    }, (err,stdout,stderr)=>{
-      if(!err)return
-      resolve({ok:false,error:err.code==='ENOENT'?'找不到解释器，请用 WF_PYTHON 指定本项目的 Python 3.13 路径。':
-        '本地服务无响应。请检查 Python 路径、依赖及客户端配置。'+(stderr?.trim().split('\n').pop()||'').slice(0,300)})
+    // Repeated workflows can produce more progress than an execFile buffer.
+    // Consume stdout once, line by line, and keep only the end of stderr.
+    const child=spawn(python,[...flags,'client.engine.cli','ipc'],{
+      cwd:root,windowsHide:true,env,stdio:['pipe','pipe','pipe']
     })
+    let stderr=''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data',data=>{stderr=(stderr+data).slice(-1024)})
+    child.once('error',err=>resolve({ok:false,error:err.code==='ENOENT'?
+      '找不到解释器，请用 WF_PYTHON 指定本项目的 Python 3.13 路径。':'本地服务启动失败。'}))
     child.stdin.on('error',()=>{})
     if(req.interactive){
       runPipe=child.stdin
@@ -324,12 +351,12 @@ function send(req,dir) {
           const accepted=await confirmStep(msg).catch(()=>false)
           child.stdin.write(JSON.stringify({accepted})+'\n')
         }
-        // execFile reports a more specific message if launching Python failed.
+        // The launch error handler reports a missing Python interpreter.
         if(!child.pid)return
       }catch{
         child.kill()
       }
-      resolve({ok:false,error:'本地服务响应无效或意外中止。'})
+      resolve({ok:false,error:'本地服务响应无效或意外中止。'+(stderr.trim().split('\n').pop()||'').slice(0,300)})
     }
     receive()
     const body=JSON.stringify(req)+'\n'
@@ -361,11 +388,11 @@ async function closeWindow(event){
 function createWindow() {
 
   win = new BrowserWindow({width:1280,height:850,minWidth:940,minHeight:670,
-    backgroundColor:'#f7f8fb',autoHideMenuBar:true,
+    backgroundColor:'#f5f7ff',autoHideMenuBar:true,
     webPreferences:{contextIsolation:true,sandbox:true,nodeIntegration:false,webSecurity:true,preload:path.join(__dirname,'preload.cjs')}})
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-navigate',e=>e.preventDefault())
-  win.webContents.on('did-start-loading',()=>{void workspace?.request({action:'mcpDisable'});void workspace?.stopCli()})
+  win.webContents.on('did-start-loading',()=>{mcp.cancelReview();void workspace?.stopCli()})
   win.on('close',closeWindow)
   win.on('closed',()=>{void workspace?.logout()})
   win.loadFile(entry)
@@ -374,12 +401,30 @@ function createWindow() {
 if(packaged&&!app.requestSingleInstanceLock())app.quit()
 else app.whenReady().then(async()=>{
   app.on('second-instance',()=>{if(win&&!win.isDestroyed()){win.show();win.focus()}})
+  mcp=require('./mcp-service.cjs').createMcp({root,data,python,
+    publish(review){
+      if(!win||win.isDestroyed())return
+      if(review){
+        if(win.isMinimized())win.restore()
+        win.show()
+        win.focus()
+      }
+      win.webContents.send('wf:mcp-review',review)
+    },
+    refresh(){
+      if(win&&!win.isDestroyed())win.webContents.send('wf:mcp-refresh')
+    }
+  })
+  app.once('will-quit',()=>mcp.close())
+  await mcp.start()
   await startService()
+  powerMonitor.on('resume',()=>void workspace?.resume())
   session.defaultSession.setPermissionRequestHandler((_contents,_permission,done)=>done(false))
   ipcMain.handle('wf:local',async(e,req)=>{
     if(!win || win.isDestroyed() || e.sender!==win.webContents || !e.senderFrame ||
       e.senderFrame!==win.webContents.mainFrame || e.senderFrame.url!==pathToFileURL(entry).href)
       throw Error('拒绝请求')
+    if(['mcpStatus','mcpEnable','mcpDisable','mcpDecision'].includes(req?.action))return mcp.request(req)
     if(setup)return setup(req)
     const reply=await workspace.request(req)
     if(req?.action==='login'&&reply.code==='UNAVAILABLE'&&!service){

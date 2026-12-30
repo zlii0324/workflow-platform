@@ -128,6 +128,7 @@ def common(resources, site, target, cache, ui=CLIENT, *, standalone=False):
         "mcp-transport.cjs",
         "residents.cjs",
         "opencode-cli.cjs",
+        "opencode-config.cjs",
         "llm.cjs",
         "prompts.cjs",
         "preload.cjs",

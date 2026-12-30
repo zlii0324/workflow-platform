@@ -143,32 +143,23 @@ test('审批期间排斥重复写入，取消后不保存',async()=>{
   assert.equal(state.writes.length,0)
 })
 
-test('MCP 仅在登录后主动开启，离线阻止工具，切换账号旧连接不可用',async()=>{
+test('本机 MCP 随账号切换授权范围，离线或已退出时旧操作无法读取资源',async()=>{
   const user={uuid:'08e82bec-6167-4c85-9e4a-308ae30d0738',is_active:true}
-  const leases=[]
-  let offline=false,closed=0
+  let offline=false,access
   const {request}=createWorkspace({
     url:'http://127.0.0.1:8012',home:'local',
     async fetchImpl(){
       if(offline)throw Error('offline')
       return Response.json({user,token:'private'})
     },
-    async openMcp({access}){
-      leases.push(access)
-      return {status:{enabled:true},close(){closed++},decide(){return false}}
-    },
+    mcp:{bind(next){access=next}},
     async send(req){assert.equal(req.action,'list');return {ok:true,data:[]}},
     confirmRun:async()=>false
   })
   const go=(action,extra={})=>request({action,...extra})
   const login=()=>go('login',{login:'sample',password:'test'})
-  assert.equal((await go('mcpEnable')).code,'AUTH_REQUIRED')
   await login()
-  assert.equal((await go('mcpStatus')).data.enabled,false)
-  assert.equal((await go('mcpEnable')).data.enabled,true)
-  assert.equal((await go('mcpEnable')).data.enabled,true)
-  assert.equal(leases.length,1)
-  const ask=(action='list')=>leases[0]({action},new AbortController().signal)
+  const first=access,ask=(action='list')=>first({action},new AbortController().signal)
   assert.equal((await ask('upload')).ok,false)
   assert.equal((await ask()).ok,true)
   assert.equal((await go('validate',{external:true})).ok,false)
@@ -176,13 +167,91 @@ test('MCP 仅在登录后主动开启，离线阻止工具，切换账号旧连�
   offline=true
   assert.equal((await ask()).code,'UNAVAILABLE')
   offline=false
-  await go('mcpDisable')
-  assert.equal(closed,1)
-  await go('mcpEnable')
-  assert.equal((await ask()).ok,false)
   await go('logout')
-  assert.equal(closed,2)
-  await login()
-  assert.equal((await go('mcpStatus')).data.enabled,false)
+  assert.equal(access,null)
   assert.equal((await ask()).ok,false)
+  await login()
+  assert.equal((await ask()).ok,false)
+  assert.equal((await access({action:'list'},new AbortController().signal)).ok,true)
+})
+
+test('MCP 创建、仅校验和描述均展示实际循环参数，普通下游只绑定本轮输出',async()=>{
+  const {state,send}=setup()
+  const source=await send('create_workflow',flow)
+  const args={...assistant,nodes:[{resource:source.ref,...first,loop:{}},{workflow:flow,...second}]}
+  const expected=[{node:1,count:0,interval_seconds:10}]
+  const check=await send('create_assistant',{...args,validate_only:true})
+  assert.deepEqual(check.loops,expected)
+  assert.equal(state.writes.length,1)
+  const saved=await send('create_assistant',args)
+  assert.deepEqual(saved.loops,expected)
+  const detail=await send('describe_resource',{resource:saved.ref})
+  assert.deepEqual(detail.loops,expected)
+  assert.equal(detail.can_run,false)
+  const {nodes}=state.writes.at(-1).spec
+  assert.deepEqual(nodes[0].loop,{count:0,interval_seconds:10})
+  assert(!Object.hasOwn(nodes[1],'loop'))
+  assert.deepEqual(nodes[1].bindings.text,{source:'node',node:'n1',path:'/result'})
+  assert.match(state.reviews.at(-1).detail,/持续循环.*10 秒.*下游流程/)
+  assert.equal(state.runs.length,0)
+  for(const loop of [null,true,{count:10001},{count:1.5},{interval_seconds:0},{extra:true}])
+    await assert.rejects(send('create_assistant',{...assistant,nodes:[{workflow:flow,...first,loop}]}))
+  await assert.rejects(send('create_workflow',{...flow,nodes:[{step,...first,loop:{}}]}))
+  assert.equal(state.writes.length,2)
+})
+
+test('MCP 每个循环组只列出一次，独立循环仍用单个序号，审批展示所有组员',async()=>{
+  const {state,send}=setup()
+  const loop={group:'g1',count:3,interval_seconds:15}
+  const args={...assistant,nodes:[
+    {workflow:flow,...first,loop},{workflow:flow,...first,loop:{count:2}},{workflow:flow,...second,loop}
+  ]}
+  const expected=[{...loop,nodes:[1,3]},{node:2,count:2,interval_seconds:10}]
+  const check=await send('create_assistant',{...args,validate_only:true})
+  assert.deepEqual(check.loops,expected)
+  assert.equal(state.writes.length,0)
+  const saved=await send('create_assistant',args)
+  assert.deepEqual(saved.loops,expected)
+  const detail=await send('describe_resource',{resource:saved.ref})
+  assert.deepEqual(detail.loops,expected)
+  assert.equal(detail.can_run,true)
+  await send('run_assistant',{resource:saved.ref,inputs:{text:'text'}})
+  for(const review of state.reviews.slice(0,2)){
+    assert.equal(review.detail.match(/循环组/g).length,1)
+    assert.match(review.detail,/循环组 g1（流程 1、3） 循环 3 次，间隔 15 秒/)
+    assert.match(review.detail,/流程 2 循环 2 次，间隔 10 秒/)
+  }
+  const group={group:'g2'}
+  const continuous=await send('create_assistant',{...assistant,nodes:[
+    {workflow:flow,...first,loop:group},{workflow:flow,...second,loop:group}
+  ]})
+  assert.deepEqual(continuous.loops,[{...group,nodes:[1,2],count:0,interval_seconds:10}])
+  assert.equal((await send('describe_resource',{resource:continuous.ref})).can_run,false)
+  await assert.rejects(send('run_assistant',{resource:continuous.ref,inputs:{text:'text'}}),{code:'REQUIRES_DESKTOP'})
+})
+
+test('MCP 在保存审批前拦截非法组名、单成员组、冲突设置和折叠后的环',async()=>{
+  const {state,send}=setup()
+  const node=(loop,depends_on=[])=>({workflow:flow,...first,depends_on,loop})
+  const create=(...nodes)=>send('create_assistant',{...assistant,nodes})
+  for(const group of ['','1g','a b','a'.repeat(33),null,1])
+    await assert.rejects(create(node({group}),node({group})),{code:'INVALID_ARGUMENT'})
+  const loop={group:'g1'}
+  await assert.rejects(create(node(loop)),/循环组/)
+  await assert.rejects(create(node(loop),node({...loop,count:4})),/循环组/)
+  await assert.rejects(create(node(loop),{workflow:flow,...second},node(loop,[2])),/相互依赖/)
+  assert.equal(state.reviews.length,0)
+  assert.equal(state.writes.length,0)
+})
+
+test('持续循环只能在桌面端启动，有限循环须在运行审批中展示',async()=>{
+  const {state,send}=setup()
+  const {ref:resource}=await send('create_assistant',{...assistant,nodes:[{...first,workflow:flow,loop:{interval_seconds:10}}]})
+  assert.equal((await send('describe_resource',{resource})).can_run,false)
+  await assert.rejects(send('run_assistant',{resource,inputs:{text:'text'}}),{code:'REQUIRES_DESKTOP'})
+  assert.equal(state.runs.length,0)
+  assert.deepEqual(state.reviews.map(r=>r.action),['save'])
+  const finite=await send('create_assistant',{...assistant,nodes:[{...first,workflow:flow,loop:{count:3}}]})
+  await send('run_assistant',{resource:finite.ref,inputs:{text:'text'}})
+  assert.match(state.reviews[2].detail,/循环 3 次，间隔 10 秒/)
 })

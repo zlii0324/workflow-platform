@@ -1,6 +1,22 @@
-import {key,type Kind,type Ref,type Spec} from './model.ts'
+import {isLocal,key,type Kind,type Meta,type Ref,type Spec} from './model.ts'
 
 export type Generated={generatedSteps?:Spec[];generatedWorkflows?:Spec[]}
+
+// A draft can outlive a dependency replaced in another editor. Only update
+// draft references. Definitions already in the library belong to the engine.
+export function refreshDraftReferences<T extends Generated & {graph?:Ref[]}>(draft:T,library:Meta[]):T{
+  const local=new Map(library.filter(isLocal).map(m=>[m.uuid,m.version]))
+  let changed=false
+  function refresh<N extends Ref>(node:N){
+    const version=local.get(node.uuid)
+    if(!version||version===node.version)return node
+    changed=true
+    return {...node,version}
+  }
+  const graph=draft.graph?.map(refresh)
+  const generatedWorkflows=draft.generatedWorkflows?.map(flow=>({...flow,nodes:flow.nodes?.map(refresh)}))
+  return changed?{...draft,graph,generatedWorkflows}:draft
+}
 
 // Resolve only the unsaved children reachable from the current, versioned graph.
 // A saved workflow already owns its dependencies. Never supply replacement steps for it.

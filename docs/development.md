@@ -22,19 +22,36 @@
 | name / description / scenarios | 名称、区别于名称的任务说明和至少一条使用场景 |
 | input_schema / output_schema | 根类型 object，字段需带类型和说明。空对象须说明原因。限制外部引用 |
 | code | 仅步骤可包含此字段。入口为 execute(inputs, context)，返回 JSON 对象 |
-| dependencies / capabilities / confirm_required | 精确包名与版本、声明的系统能力、是否在执行该实例前确认 |
+| dependencies / capabilities / confirm_required | 精确包名与版本、声明的系统能力、逐步授权时是否确认该实例 |
 | nodes | 引用目标 uuid 和 version，实例 id、前驱 depends_on、入参 bindings |
+| nodes[].loop | 仅助手的流程节点可选。count 为 1–10000 的总轮次或 0 表示持续循环，interval_seconds 为 1–86400 秒。可选的 group 标识循环组。省略 loop 时跟随上游执行 |
 | outputs | 组合资源对外输出。支持 input、node、constant 来源。节点来源通过节点 ID 和字段路径定位 |
 
 流程按节点数组顺序执行。助手根据前驱关系并行调度，最多 5 个工作线程。只有全部必需前驱完成后才启动后续流程。桌面操作互斥锁仅在同一个宿主进程内有效。脚本默认超时 60 秒，最多 3600 秒，默认不重试。当前重试仅适用于标记幂等的连接被拒绝错误。并行分支已有外部副作用时不提供事务回滚。
 
+同组成员使用相同的 `loop`，例如 `{"group":"g1","count":3,"interval_seconds":10}`。`group` 必须匹配 `^[a-zA-Z][a-zA-Z0-9_-]{0,31}$`。每组至少两个成员，共用一个计数器和一次轮间等待。组内沿用原始依赖，跨组依赖要求前一组的所有成员完成后下一组才能开始。执行前检查合并后的依赖图不含环。分组不会修改保存的输入映射或增添可供绑定的端口。
+
+助手中的 `loop` 节点每轮执行后，所有相连的下游流程都会按依赖顺序执行，并按已有的 `bindings` 读取本轮输出。等本轮下游全部完成后，若仍有下一轮，再等待 `interval_seconds` 秒。独立分支不会随该循环重跑。循环内的流程及下游步骤可通过 `context.get("iteration")` 读取从 1 开始的轮次。嵌套时内层按每份新输入从 1 重新计数，轮次不能用作跨运行的业务标识。事件中的 `iteration` 标记本轮，`loop_wait` 表示本轮及其下游已结束、正在等待下一轮。
+
+按次数循环在最后一轮完成后，按 `outputs` 返回最终结果。草稿中的持续循环连同下游只试跑一轮。下游写文件、发送消息等操作每轮都会执行，业务去重由流程负责。
+
+客户端首次打开账号库时执行数据升级，将 SQLite 的 `user_version` 从 12 更新到 13，表结构不变。升级、保存与下载都在写事务内按 UUID 比较三段数字版本。兼容的本机依赖从步骤向流程、助手逐层同步。仍被引用的签名或接口不兼容的依赖仅供原编排使用。提交成功后删除已清理版本对应的本机文件，服务端继续采用不可变版本。
+
 ## HTTP 接口
 
-通过 `POST /api/login` 提交 login 和 password，后续使用 `Authorization: Bearer <token>`。登录会话有效期 1 小时。桌面端令牌只留在主进程内存，管理台在当前标签页 sessionStorage 保存令牌，刷新时通过 `GET /api/me` 复核权限。服务器按账号和会话核对审计表中的签发与注销记录。注销只撤销当前会话，修改账号资料、重置密码、停用或删除用户会使该账号所有旧会话失效。路径中的 id 为目标服务器内部主键。
+通过 `POST /api/login` 提交 `login` 和 `password`。访问令牌有效期为 1 小时，业务请求使用 `Authorization: Bearer <token>`。浏览器管理台沿用 1 小时登录有效期，在当前标签页的 `sessionStorage` 保存访问令牌，刷新时通过 `GET /api/me` 复核权限。
+
+桌面端登录时附加请求头 `X-Workflow-Desktop: 1`，响应会额外返回 `refresh_token`。主进程在访问令牌过期前使用 `Authorization: Bearer <refresh_token>` 请求 `POST /api/session/refresh`。成功后使用响应中的 `token`、`refresh_token` 和 `user` 更新同一会话。每次续期后，新的访问令牌有效期为 1 小时，续期凭据有效期从该次续期起重新计算 30 天。
+
+窗口最小化或运行任务期间，主进程仍会自动续期。网络恢复或系统唤醒后会重试。访问令牌已过期时，须联网续期成功才能恢复工作区访问。主进程仅在内存中保留续期凭据，不保存密码。手动退出或关闭工作区后需要重新登录。
+
+服务器按账号和会话核对审计表中的签发与注销记录。注销只撤销当前会话，修改账号资料、重置密码、停用或删除用户会使该账号所有旧会话失效，失效的会话无法续期。路径中的 id 为目标服务器内部主键。
 
 | 方法 | 路径 | 功能 |
 |---|---|---|
 | GET | /api/health | 版本、表数量和健康状态 |
+| POST | /api/login | 登录，桌面端可请求续期凭据 |
+| POST | /api/session/refresh | 使用续期凭据更新同一桌面会话 |
 | GET | /api/me | 校验会话，返回当前用户 user |
 | POST | /api/logout | 撤销本次登录的会话 |
 | GET, POST | /api/departments | 管理员查询、创建一二级部门 |

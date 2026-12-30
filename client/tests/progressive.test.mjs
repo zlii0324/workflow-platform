@@ -93,6 +93,40 @@ test('渐进式助手先校验接口，再逐步实现和校验，匿名字段�
   assert.equal(state.calls.length,3)
 })
 
+test('渐进式生成在实现前检查循环，保留助手流程间隔，不把调度字段传给脚本模型',async t=>{
+  const {state,send}=await setup(t)
+  const pipeline=structuredClone(plan)
+  pipeline.nodes[0].loop={interval_seconds:0}
+  await assert.rejects(send([pipeline]),/规划.*间隔/)
+  assert.equal(state.checks.length,0)
+  pipeline.nodes[0].loop={interval_seconds:7}
+  pipeline.nodes[0].workflow.nodes[0].loop={}
+  await assert.rejects(send([pipeline]),/规划.*未声明/)
+  delete pipeline.nodes[0].workflow.nodes[0].loop
+  const result=await send([pipeline,add,report])
+  const loop={count:0,interval_seconds:7}
+  assert.deepEqual(result.value.nodes[0].loop,loop)
+  assert.deepEqual(state.checks.at(-1).spec.nodes[0].loop,loop)
+  for(const call of state.calls.slice(-2))assert.doesNotMatch(call.messages[1].content,/interval_seconds/)
+})
+
+test('渐进式生成只在助手层保留循环组，组配置冲突时不请求脚本实现',async t=>{
+  const flow={...source,kind:'workflow',input_schema:schema({report:text}),output_schema:schema({result:text})}
+  const {state,send}=await setup(t,'assistant',[source,flow])
+  const pipeline=structuredClone(plan)
+  const loop={group:'daily_batch',count:2,interval_seconds:15}
+  pipeline.nodes[0].loop=loop
+  pipeline.nodes.push({resource:'r1',...after(1),loop:{...loop,count:3}})
+  await assert.rejects(send([pipeline]),/规划.*循环组/)
+  assert.equal(state.calls.length,1)
+  assert.equal(state.checks.length,0)
+  pipeline.nodes[1].loop=loop
+  const result=await send([pipeline,add,report])
+  assert.deepEqual(result.value.nodes.map(n=>n.loop),[loop,loop])
+  assert.deepEqual(state.checks.at(-1).spec.nodes.map(n=>n.loop),[loop,loop])
+  for(const call of state.calls.slice(-2))assert.doesNotMatch(call.messages[1].content,/daily_batch|interval_seconds/)
+})
+
 test('计划中候选的嵌套字段类型不符，在请求实现之前拦截',async t=>{
   const {state,send}=await setup(t)
   const invalid=structuredClone(plan)

@@ -1,7 +1,8 @@
 import {useEffect,useRef,useState,useImperativeHandle,type RefObject} from 'react'
 import {FileSpreadsheet,Play,Save,SquareTerminal,X} from 'lucide-react'
+import {RequiredMark} from './RequiredMark.tsx'
 import {ref,kinds,nextPatch,pretty,parseObject,type Spec,type Kind,type Meta} from './model.ts'
-import {generatedSummary,referencedGenerated,type Generated} from './generated.ts'
+import {generatedSummary,referencedGenerated,refreshDraftReferences,type Generated} from './generated.ts'
 import type {Card} from './graph.ts'
 import {useSession} from './session.tsx'
 import {Composer,GeneratedResources} from './Composer.tsx'
@@ -19,7 +20,7 @@ function initial(base?:Spec & Settings){
   return {uuid:base?.uuid??crypto.randomUUID(),name:base?.name??'',description:base?.description??'',scenes:base?.scenarios.join('\n')??'',
     category:base?.category??'general',tags:base?.tags?.join('，')??'',changelog:'',
     input:pretty(base?.input_schema??schema('输入文本')),output:pretty(base?.output_schema??schema('处理后的文本')),
-    code:base?.code??template,timeout:base?.timeout_seconds??60,confirm:base?!!base.confirm_required:true,
+    code:base?.code??template,timeout:base?.timeout_seconds??60,confirm:!!base?.confirm_required,
     platforms:base?.platforms??['windows','macos'],abilities:base?.capabilities??[],
     deps:base?.dependencies?.map(d=>d.name+'=='+d.version).join('\n')??'',
     idempotent:base?.idempotent??false,retries:base?.max_retries??0,interval:base?.retry_interval_seconds??3}
@@ -46,8 +47,9 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
   const {kind,base,library,done,cancel,stored,discard}=props
   const {call}=useSession()
   const version=base?nextPatch(base,library):'1.0.0'
-  const [doc,update]=useState<Draft>(()=>stored?.document??initial(base))
-  const [error,fail]=useState(''),[busy,setBusy]=useState(false),[note,notify]=useState(stored?'已恢复本机草稿':'')
+  const [doc,update]=useState<Draft>(()=>stored?refreshDraftReferences(stored.document,library):initial(base))
+  const [error,fail]=useState(''),[busy,setBusy]=useState(false),[note,notify]=useState(
+    !stored?'':doc===stored.document?'已恢复本机草稿':'草稿已关联最新资源，请核对映射')
   const [revision,remount]=useState(0)
   const [test,setTest]=useState<Spec>()
   const locked=useRef(false),root=useRef<HTMLElement>(null)
@@ -137,8 +139,9 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
       if(doc.deps.split(/\r?\n/).some(s=>s.trim()&&!/^[A-Za-z0-9][A-Za-z0-9._-]*\s*==\s*\d[A-Za-z0-9._+!-]*$/.test(s.trim())))return focusField('deps','请逐行填写包名和精确版本，例如 openpyxl==3.1.5。')
     }
     const additions=generatedSummary(pending,true)
-    if(!debug&&!await confirmAction('保存'+kinds[kind]+'版本？','将写入本机「'+doc.name.trim()+'」v'+version+'，已保存的版本不可原位修改。'+
-      (additions?'同时保存 '+additions+'。请确认已核对编排、代码和权限。':''),'保存版本'))return
+    if(!debug&&(base||additions)&&!await confirmAction('保存'+kinds[kind]+'？','将保存「'+doc.name.trim()+'」。'+
+      (base?'本机将更新引用此资源的兼容编排，并删除不再使用的旧版。':'')+
+      (additions?'同时保存 '+additions+'。请确认已核对编排、代码和权限。':''),'保存'))return
     setBusy(true);fail('')
     try{
       if(kind!=='step'&&!canvas.current)throw Error('画布尚未就绪。')
@@ -162,8 +165,11 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
         if(note)await persist()
         setTest(spec as Spec);setBusy(false);return
       }
-      const saved=await call<Meta>('save',{spec,generated:doc.generated===true,...pending})
-      try{await call('draftDelete',slot(props))}catch{window.alert('版本已保存，草稿清理失败。')}
+      const saved=await call<Meta>('save',{spec,...(base?{base:ref(base)}:{}),generated:doc.generated===true,...pending})
+      // Editing consumes the previous resource and its draft in one transaction.
+      if(!base){
+        try{await call('draftDelete',slot(props))}catch{window.alert('已保存，草稿清理失败。')}
+      }
       done(saved)
     }catch(e){fail(String(e));setBusy(false)}
   }
@@ -172,16 +178,16 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
     change({[key]:list.includes(item)?list.filter(x=>x!==item):[...list,item]})
   }
   async function setConfirmation(enabled:boolean){
-    if(enabled||await confirmAction('关闭此步骤的执行确认？','在流程或助手中执行时，此步骤将不再单独要求确认。请先核对脚本、权限及写入范围。','关闭确认'))change({confirm:enabled})
+    if(enabled||await confirmAction('取消关键步骤标记？','逐步确认时，此步骤可能不再单独询问。请先核对脚本、权限及写入范围。','取消标记'))change({confirm:enabled})
   }
   async function setRetryable(enabled:boolean){
     if(!enabled||await confirmAction('允许此步骤重试？','请先确认重复运行不会重复写入或提交业务数据。开启后可设置连接被拒绝时的重试次数。','允许重试'))change({idempotent:enabled})
   }
   return <section ref={root} aria-busy={busy} className={'editor studio '+(kind==='step'?'script-editor':'graph-editor')}>
-    <header><h2>{base?'修订':'新建'}{kinds[kind]}</h2><code>v{version}</code>
+    <header><h2>{base?'编辑':'新建'}{kinds[kind]}</h2>
       <small className="grow" role="status">{note}</small>
       {!base&&kind==='step'&&<button disabled={busy} onClick={()=>once(applyExcelTemplate)} title="读取 .xlsx，整理首张表并另存为新文件"><FileSpreadsheet/>Excel 模板</button>}
-      {!busy&&<Composer initialPrompt={props.aiPrompt} consumed={props.consumed} kind={kind} base={base} version={version} draft={doc} onApply={patch=>{
+      {!busy&&<Composer initialPrompt={props.aiPrompt} consumed={props.consumed} kind={kind} base={base} draft={doc} onApply={patch=>{
         if(base){
           patch.changelog=doc.changelog.trim()||'基于 '+base.version+' 的 AI 辅助修订'
         }
@@ -191,28 +197,28 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
       <button disabled={busy} onClick={()=>once(()=>save(true))}><Play/>调试</button>
       {note&&<button disabled={busy} onClick={()=>once(clear)}>丢弃草稿</button>}
       <button disabled={busy} onClick={()=>once(exit)}><X/>返回</button>
-      <button className="primary" disabled={busy} onClick={()=>once(save)}><Save/>{busy?'处理中…':'保存版本'}</button>
+      <button className="primary" disabled={busy} onClick={()=>once(save)}><Save/>{busy?'处理中…':'保存'}</button>
     </header>
     {error&&<div className="error" role="alert" id="editor-error">{error}</div>}
     <div inert={busy}>
       <div className="meta-fields">
-        <label>名称 *<input autoFocus {...required('name','名称')} value={doc.name} placeholder={kinds[kind]+'名称'} onChange={e=>change({name:e.target.value})}/></label>
-        <label>功能描述 *<input {...required('description','功能描述')} value={doc.description} placeholder="说明用途和处理结果" onChange={e=>change({description:e.target.value})}/></label>
-        <label>使用场景 *<textarea {...required('scenes','使用场景')} rows={1} value={doc.scenes} placeholder="每行一个场景" onChange={e=>change({scenes:e.target.value})}/></label>
+        <label>名称<RequiredMark/><input autoFocus {...required('name','名称')} value={doc.name} placeholder={kinds[kind]+'名称'} onChange={e=>change({name:e.target.value})}/></label>
+        <label>功能描述<RequiredMark/><input {...required('description','功能描述')} value={doc.description} placeholder="说明用途和处理结果" onChange={e=>change({description:e.target.value})}/></label>
+        <label>使用场景<RequiredMark/><textarea {...required('scenes','使用场景')} rows={1} value={doc.scenes} placeholder="每行一个场景" onChange={e=>change({scenes:e.target.value})}/></label>
       </div>
       <details className="settings">
-        <summary>分类、标签与版本说明{kind==='step'?' · 运行设置与依赖':''}</summary>
+        <summary>分类、标签与变更说明{kind==='step'?' · 运行设置与依赖':''}</summary>
         <div className="meta-fields">
-          <label>分类 *<input {...required('category','分类')} value={doc.category} onChange={e=>change({category:e.target.value})}/></label>
+          <label>分类<RequiredMark/><input {...required('category','分类')} value={doc.category} onChange={e=>change({category:e.target.value})}/></label>
           <label>标签<input value={doc.tags} placeholder="逗号分隔" onChange={e=>change({tags:e.target.value})}/></label>
           <label>变更说明<input value={doc.changelog} onChange={e=>change({changelog:e.target.value})}/></label>
         </div>
         {kind==='step'&&<>
           <div className="options">{['windows','macos'].map(os=><label key={os}><input type="checkbox" checked={doc.platforms.includes(os)} onChange={()=>toggle('platforms',os)}/>{os==='windows'?'Windows':'macOS'}</label>)}
-          <label><input type="checkbox" checked={doc.confirm} onChange={e=>{const enabled=e.target.checked;void once(()=>setConfirmation(enabled))}}/>每次执行前确认</label>
+          <label title="选择「逐步确认关键操作」时单独询问"><input type="checkbox" checked={doc.confirm} onChange={e=>{const enabled=e.target.checked;void once(()=>setConfirmation(enabled))}}/>标记为关键步骤</label>
           <label><input type="checkbox" checked={doc.idempotent} onChange={e=>{const enabled=e.target.checked;void once(()=>setRetryable(enabled))}}/>可安全重复执行</label></div>
           <div className="meta-fields">
-            <label>超时（秒） *<input {...required('timeout','超时时间')} type="number" min={1} max={3600} value={doc.timeout} onChange={e=>change({timeout:Number(e.target.value)})}/></label>
+            <label>超时（秒）<RequiredMark/><input {...required('timeout','超时时间')} type="number" min={1} max={3600} value={doc.timeout} onChange={e=>change({timeout:Number(e.target.value)})}/></label>
             <label>连接被拒绝时重试次数<input type="number" disabled={!doc.idempotent} min={0} value={doc.idempotent?doc.retries:0} onChange={e=>change({retries:Number(e.target.value)})}/></label>
             <label>重试间隔（秒）<input type="number" min={0} disabled={!doc.idempotent} value={doc.interval} onChange={e=>change({interval:Number(e.target.value)})}/></label>
           </div>
@@ -222,11 +228,11 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
         </>}
       </details>
       {kind==='step'?<>
-        <div className="sheet"><h3><SquareTerminal/>Python 脚本 *</h3><textarea {...required('code','Python 脚本')} className="code dark" spellCheck={false} aria-label="代码" value={doc.code} onChange={e=>change({code:e.target.value})}/></div>
+        <div className="sheet"><h3><SquareTerminal/><span>Python 脚本<RequiredMark/></span></h3><textarea {...required('code','Python 脚本')} className="code source-code" spellCheck={false} aria-label="代码" value={doc.code} onChange={e=>change({code:e.target.value})}/></div>
         <p className="file-hint">文件路径使用 string 类型。选择已有文件或返回生成的文件用 <code>"format": "file"</code>，选择另存位置用 <code>"format": "save-file"</code>。</p>
         <div className="columns">
-          <label className="sheet">输入 JSON Schema *<textarea {...required('input','输入结构')} className="code" spellCheck={false} value={doc.input} onChange={e=>change({input:e.target.value})}/></label>
-          <label className="sheet">输出 JSON Schema *<textarea {...required('output','输出结构')} className="code" spellCheck={false} value={doc.output} onChange={e=>change({output:e.target.value})}/></label>
+          <label className="sheet">输入 JSON Schema<RequiredMark/><textarea {...required('input','输入结构')} className="code" spellCheck={false} value={doc.input} onChange={e=>change({input:e.target.value})}/></label>
+          <label className="sheet">输出 JSON Schema<RequiredMark/><textarea {...required('output','输出结构')} className="code" spellCheck={false} value={doc.output} onChange={e=>change({output:e.target.value})}/></label>
         </div>
       </>:<>
         <GeneratedResources target={kind} generated={pending} library={library}/>

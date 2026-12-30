@@ -32,16 +32,21 @@ class Control:
             self.condition.notify_all()
 
     def enter(self, waiting):
-        with self.condition:
-            reported = False
-            while self.paused and not self.cancelled.is_set():
+        reported = False
+        while True:
+            with self.condition:
+                if not self.paused or self.cancelled.is_set():
+                    return
                 if self.permits:
                     self.permits -= 1
                     return
-                if not reported:
-                    reported = True
-                    waiting()
-                self.condition.wait()
+                if reported:
+                    self.condition.wait()
+                    continue
+            # Publishing can synchronously deliver step/resume/cancel. Recheck
+            # state before waiting, without holding the control lock during I/O.
+            reported = True
+            waiting()
 
     def listen(self, stream):
         try:
@@ -149,6 +154,7 @@ def history(directory, version):
         "version",
         "duration_ms",
         "attempt",
+        "iteration",
         "error_code",
         "script_line",
         "input_count",
@@ -164,6 +170,14 @@ def history(directory, version):
                 for line in stream:
                     event = json.loads(line)
                     path = tuple(event["node_path"])
+                    # A new round or retry must not inherit a prior result,
+                    # duration, script line or error for the same graph path.
+                    if (
+                        event.get("snapshot")
+                        or event["status"] in ("running", "paused", "waiting")
+                        or latest.get(path, {}).get("iteration") != event.get("iteration")
+                    ):
+                        latest[path] = {}
                     latest.setdefault(path, {}).update(
                         {k: event[k] for k in fields if k in event}
                     )

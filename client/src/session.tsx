@@ -1,6 +1,8 @@
 import {createContext,useContext,useEffect,useRef,useState,type FormEvent,type ReactNode} from 'react'
 import {ArrowRight,Eye,EyeOff,RefreshCw,Workflow} from 'lucide-react'
 
+import {RequiredMark} from './RequiredMark.tsx'
+import {OpenCodeButton} from './OpenCode.tsx'
 import {LocalSettingsButton} from './LocalSettings.tsx'
 import {confirmAction} from './confirm.ts'
 type User={setup?:boolean;offline?:boolean;id:string;uuid:string;login:string;display_name:string;employee_no:string|null;admin:boolean;is_active:boolean}
@@ -17,17 +19,18 @@ declare global {
   }}
 }
 export type ResidentJob={
-  uuid:string;version:string;name:string;step:{name:string;uuid:string;version:string}
+  uuid:string;version:string;name:string
+  step?:{name:string;uuid:string;version:string}
+  loops?:{name:string;interval_seconds:number;group?:string;count?:number}[]
   status:'starting'|'running'|'waiting'|'stopping'|'stopped'|'completed'|'failed'
   startedAt:number;updatedAt:number;endedAt?:number;error?:string
-  events:{at:number;status:string;name:string;error?:string}[]
+  events:{at:number;status:string;name:string;error?:string;iteration?:number;group?:string;downstream?:boolean}[]
 }
 export type McpReview={id:string;action:'save'|'run'|'output';title:string;detail:string;content:string}
 export type ModelProgress={phase:'plan'|'implement'|'validate'|'assemble';calls:number;completed:number;total:number}
-export type RunEvent={name:string;node_path:string[];status:string;duration_ms?:number;script_line?:number;error_code?:string;attempt?:number;inputs?:unknown;outputs?:unknown;execution_id?:string;at?:string}
-type Action='browse'|'outputFile'|'llmSettingsOpenCode'|'chooseFile'|'config'|'llmTest'|'history'|'admin'|'llmPreview'|'llmGenerate'|'llmValidate'|'control'|'list'|'get'|'save'|'seed'|'run'|'inspect'|'draftPut'|'draftGet'|'draftDelete'
+export type RunEvent={name:string;iteration?:number;node_path:string[];status:string;duration_ms?:number;script_line?:number;error_code?:string;attempt?:number;inputs?:unknown;outputs?:unknown;execution_id?:string;at?:string}
+type Action='browse'|'outputFile'|'llmSettingsOpenCode'|'chooseFile'|'config'|'llmTest'|'history'|'admin'|'llmPreview'|'llmGenerate'|'llmValidate'|'control'|'list'|'get'|'save'|'run'|'inspect'|'draftPut'|'draftGet'|'draftDelete'
   |'llmSettings'|'llmSettingsSave'|'llmSettingsReset'|'llmSettingsTest'|'llmCancel'
-  |'mcpStatus'|'mcpEnable'|'mcpDisable'|'mcpDecision'
   |'residentList'|'residentStart'|'residentStop'
   |'llmAssistPreview'|'llmAssist'|'cliPaths'|'cliPick'|'cliRun'|'cliCancel'
   |'preflight'|'upload'|'library'|'download'|'access'|'recipients'|'share'|'delegate'
@@ -91,9 +94,9 @@ function Login({message,onLogin,setup}:{setup:boolean;message:string;onLogin:(us
       <h1 id="login-heading">{setup?'初始化本机工作区':'登录工作区'}</h1>
       <p>{setup?'首次使用，请设置本机管理员密码。登录后可在管理后台创建用户。':'请使用管理员分配的账号和密码。'}</p>
       {target&&<p className="login-target" title={target}>登录至 {target}</p>}
-      <label>账号 *<input autoFocus required onBlur={e=>{if(!(e.relatedTarget instanceof HTMLButtonElement))validate(e.target,'请输入账号')}} aria-invalid={invalid==='login'} aria-describedby={invalid==='login'?'signin-error':undefined} name="login" autoComplete="username" autoCapitalize="none" spellCheck={false}
+      <label>账号<RequiredMark/><input autoFocus required onBlur={e=>{if(!(e.relatedTarget instanceof HTMLButtonElement))validate(e.target,'请输入账号')}} aria-invalid={invalid==='login'} aria-describedby={invalid==='login'?'signin-error':undefined} name="login" autoComplete="username" autoCapitalize="none" spellCheck={false}
         defaultValue={setup?'admin':''} readOnly={pending||setup} placeholder="输入账号" /></label>
-      <label htmlFor="password">密码 *</label>
+      <label htmlFor="password">密码<RequiredMark/></label>
       <div className="password-input">
         <input id="password" onBlur={e=>{if(!(e.relatedTarget instanceof HTMLButtonElement))validate(e.target,'请输入密码')}} aria-invalid={invalid==='password'} aria-describedby={invalid==='password'?'signin-error':undefined} name="password" type={show?'text':'password'} ref={password} readOnly={pending}
           required autoComplete={setup?'new-password':'current-password'} placeholder={setup?'设置 8–128 位密码':'输入密码'}/>
@@ -101,10 +104,10 @@ function Login({message,onLogin,setup}:{setup:boolean;message:string;onLogin:(us
           {show?<EyeOff/>:<Eye/>}
         </button>
       </div>
-      {setup&&<label>确认密码 *<input aria-invalid={invalid==='repeat'} type="password" name="repeat" autoComplete="new-password" required readOnly={pending} placeholder="再次输入密码"/></label>}
+      {setup&&<label>确认密码<RequiredMark/><input aria-invalid={invalid==='repeat'} type="password" name="repeat" autoComplete="new-password" required readOnly={pending} placeholder="再次输入密码"/></label>}
       {error&&<div id="signin-error" className="error" role="alert">{error}</div>}
       <button className="primary" type="submit" disabled={pending}>{pending?'登录中…':setup?'创建并登录':'登录'}<ArrowRight/></button>
-    {!setup&&<LocalSettingsButton disabled={pending}/>}
+      {!setup&&<div className="signin-settings"><LocalSettingsButton disabled={pending}/><OpenCodeButton disabled={pending}/></div>}
     </form>
   </main>
 }

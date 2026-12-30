@@ -15,8 +15,8 @@ const toolResult=(value,isError=false)=>({
   content:[{type:'text',text:JSON.stringify(value)}],structuredContent:value,isError
 })
 
-function publish(descriptor,lease){
-  // The parent is a private directory in the current account's workspace.
+function writePrivate(descriptor,lease){
+  // The parent is a private directory in the desktop data directory.
   fs.mkdirSync(path.dirname(descriptor),{recursive:true,mode:0o700})
   const temporary=descriptor+'.'+randomBytes(12).toString('hex')+'.tmp'
   try{
@@ -156,10 +156,10 @@ async function startMcp({descriptor,tools,call}){
     await once(server,'listening')
     port=server.address().port
     lease=JSON.stringify({port,token})
-    publish(descriptor,lease)
+    writePrivate(descriptor,lease)
     server.on('error',close)
     return {close}
   }catch(error){close();throw error}
 }
 
-module.exports={startMcp}
+module.exports={startMcp,writePrivate}

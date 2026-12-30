@@ -2,22 +2,31 @@ import {useEffect,useRef,useState} from 'react'
 import {createPortal} from 'react-dom'
 import {Check,Copy,Plug,ShieldAlert,X} from 'lucide-react'
 import {confirmAction} from './confirm.ts'
-import {useSession,type McpReview} from './session.tsx'
+import type {McpReview} from './session.tsx'
 import './opencode.css'
 
-type Status={enabled:boolean;v1?:object;v2?:object}
+type Status={enabled:boolean;v1?:object;v2?:object;configured?:boolean;message?:string}
 type Operation='mcpStatus'|'mcpEnable'|'mcpDisable'
 const text=(error:unknown)=>error instanceof Error?error.message:'操作失败，请重试。'
+
+async function request<T>(action:Operation|'mcpDecision',args?:object){
+  const reply=await window.workflow?.request<T>({action,...args})
+  if(!reply?.ok)throw Error(reply?.error||'无法连接本机工作流平台。')
+  return reply.data
+}
 
 export function OpenCodeButton({disabled}:{disabled:boolean}){
   const [open,show]=useState(false),[enabled,mark]=useState(false)
   const [review,receive]=useState<McpReview|null>(null)
-  useEffect(()=>window.workflow?.onMcpReview?.(receive),[])
+  useEffect(()=>{
+    void request<Status>('mcpStatus').then(status=>mark(status.enabled)).catch(()=>mark(false))
+    return window.workflow?.onMcpReview?.(receive)
+  },[])
   return <>
     <button type="button" title="OpenCode 接入" aria-label="OpenCode 接入"
-      aria-description={enabled?'本次会话已启用':undefined} disabled={disabled}
+      aria-description={enabled?'本机已启用':undefined} disabled={disabled}
       className={enabled?'mcp-enabled':''} onClick={()=>show(true)}>
-      <Plug/>OpenCode 接入{enabled&&<small title="本次会话已启用"/>}
+      <Plug/>OpenCode 接入{enabled&&<small title="本机已启用"/>}
     </button>
     {open&&createPortal(<Connection close={()=>show(false)} onStatus={mark}/>,document.body)}
     {review&&createPortal(<Review key={review.id} review={review}
@@ -26,7 +35,6 @@ export function OpenCodeButton({disabled}:{disabled:boolean}){
 }
 
 function Connection({close,onStatus}:{close:()=>void;onStatus:(enabled:boolean)=>void}){
-  const {call,user}=useSession()
   const dialog=useRef<HTMLDialogElement>(null),locked=useRef(false)
   const [status,setStatus]=useState<Status>()
   const [busy,wait]=useState<Operation|null>('mcpStatus'),[error,fail]=useState('')
@@ -38,13 +46,10 @@ function Connection({close,onStatus}:{close:()=>void;onStatus:(enabled:boolean)=
     if(locked.current)return
     locked.current=true
     try{
-      if(action==='mcpEnable'&&!await confirmAction('允许 OpenCode 访问本机工作区？',
-        '本次登录期间，接入的客户端可读取资源名称、说明及参数结构，这些信息可能发往其模型。保存资源、运行助手和发送运行结果仍需分别确认。仅在信任本机客户端及其模型服务时启用。',
-        '确认启用'))return
       if(action==='mcpDisable'&&!await confirmAction('停用 OpenCode 接入？',
-        '当前连接将断开，后续请求将被拒绝。停用不会撤销已完成的操作。','确认停用'))return
+        '本机将停止接入，重启后仍会保持停用。已完成的操作不会撤销。','确认停用'))return
       wait(action);fail('')
-      const next=await call<Status>(action)
+      const next=await request<Status>(action)
       setStatus(next);onStatus(next.enabled)
     }catch(e){fail(text(e))}
     finally{locked.current=false;wait(null)}
@@ -53,20 +58,15 @@ function Connection({close,onStatus}:{close:()=>void;onStatus:(enabled:boolean)=
     onCancel={event=>{event.preventDefault();if(!busy)close()}}>
     <header>
       <h2>OpenCode 接入 · MCP</h2>
-      {status&&<span role="status" className={status.enabled?'mcp-on':''}>{status.enabled?'本次会话已启用':'未启用'}</span>}
+      {status&&<span role="status" className={status.enabled?'mcp-on':''}>{status.enabled?'本机已启用':'未启用'}</span>}
       <div className="grow"/>
       <button type="button" aria-label="关闭 OpenCode 接入" disabled={!!busy} onClick={close}><X/></button>
     </header>
     {!status&&busy&&<div role="status" className="skeleton">正在检查本机接入状态…</div>}
     {status&&<>
-      <p>在同一台电脑上，让 OpenCode 调用已有助手，或用它的模型创建步骤、流程和助手。无需另配模型密钥。</p>
-      {user.offline&&<p role="alert">登录服务暂时离线。请恢复连接并验证账号后再启用或调用工具。</p>}
-      {status.enabled?<Config status={status}/>:<>
-        <div className="mcp-warning">
-          <ShieldAlert/><div>启用后，客户端可读取当前账号的资源名称、说明和参数结构。请先核对 OpenCode 使用的模型服务。</div>
-        </div>
-        <p>每次保存、运行和回传结果都需在这里确认。退出登录后接入失效。</p>
-      </>}
+      <p>接入在本机持续生效，切换账号无需重连。登录后 OpenCode 可读取当前账号的资源说明和参数结构。保存、运行和回传结果仍需确认。</p>
+      {status.message&&<div className="mcp-warning"><ShieldAlert/>{status.message}</div>}
+      {status.enabled&&<Config status={status}/>}
     </>}
     {error&&<div className="error" role="alert">MCP · {error}</div>}
     <footer>
@@ -75,14 +75,14 @@ function Connection({close,onStatus}:{close:()=>void;onStatus:(enabled:boolean)=
         {busy==='mcpDisable'?'停用中…':'停用接入'}</button>}
       <div className="grow"/>
       <button disabled={!!busy} onClick={close}>关闭</button>
-      {status&&!status.enabled&&<button className="primary" disabled={!!busy||user.offline} onClick={()=>change('mcpEnable')}>
-        {busy==='mcpEnable'?'启用中…':'启用本次会话'}</button>}
+      {status&&!status.enabled&&<button className="primary" disabled={!!busy} onClick={()=>change('mcpEnable')}>
+        {busy==='mcpEnable'?'启用中…':'启用接入'}</button>}
     </footer>
   </dialog>
 }
 
 function Config({status}:{status:Status}){
-  const [version,choose]=useState<'v1'|'v2'>(status.v2?'v2':'v1')
+  const [version,choose]=useState<'v1'|'v2'>(status.v1?'v1':'v2')
   const [copy,state]=useState<'idle'|'busy'|'done'|'manual'>('idle')
   const area=useRef<HTMLTextAreaElement>(null)
   const snippet=JSON.stringify(status[version],null,2)
@@ -95,7 +95,7 @@ function Config({status}:{status:Status}){
   return <>
     <div className="mcp-controls">
       <div role="group" aria-label="OpenCode 版本">
-        {(['v2','v1'] as const).map(v=><button key={v} type="button" disabled={!status[v]||copy==='busy'}
+        {(['v1','v2'] as const).map(v=><button key={v} type="button" disabled={!status[v]||copy==='busy'}
           aria-pressed={version===v} onClick={()=>{choose(v);state('idle')}}>OpenCode {v.toUpperCase()}</button>)}
       </div>
       <button type="button" disabled={!snippet||copy==='busy'} aria-busy={copy==='busy'} onClick={copyConfig}>
@@ -104,16 +104,15 @@ function Config({status}:{status:Status}){
     </div>
     <textarea readOnly ref={area} spellCheck={false} aria-label="OpenCode MCP 配置" value={snippet??''}/>
     {copy==='manual'&&<p role="alert">剪贴板不可用，请用系统复制快捷键复制已选配置。</p>}
-    <ol>
-      <li>按安装版本，将上方配置合并到 <code>opencode.json</code>，保留原有模型和其他 MCP 服务。</li>
-      <li>重启 OpenCode，运行 <code>opencode mcp list</code> 检查连接。重新登录工作流平台后，需再次启用并重连。</li>
-    </ol>
+    {version==='v1'&&status.configured?
+      <p className="mcp-ready"><Check/>已配置 OpenCode V1。打开 OpenCode 即可使用，已打开时请重启一次。</p>:
+      <p>将上方配置合并到 <code>opencode.json</code>，保留已有模型和其他 MCP 服务，重启 OpenCode 后生效。</p>}
+    <p>可运行 <code>opencode mcp list</code> 检查连接。</p>
   </>
 }
 
 const labels={save:'保存到本机',run:'确认运行',output:'发送结果'}
 function Review({review,dismiss}:{review:McpReview;dismiss:()=>void}){
-  const {call}=useSession()
   const dialog=useRef<HTMLDialogElement>(null),locked=useRef(false)
   const reject=useRef<HTMLButtonElement>(null)
   const [ready,allow]=useState(false),[checked,check]=useState(false)
@@ -130,7 +129,7 @@ function Review({review,dismiss}:{review:McpReview;dismiss:()=>void}){
     if(locked.current||approved&&(!ready||!checked))return
     locked.current=true;wait(true);fail('')
     try{
-      await call('mcpDecision',{id:review.id,approved})
+      await request('mcpDecision',{id:review.id,approved})
       dismiss()
     }catch(e){
       fail(text(e));check(false);locked.current=false;wait(false)

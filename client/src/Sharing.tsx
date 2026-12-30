@@ -57,7 +57,7 @@ function Preview({item}:{item:Check}){
   const {code,...config}=item.spec
   return <details className="transfer-preview" onToggle={e=>setExpanded(e.currentTarget.open)}>
     <summary>{code?'查看代码与配置':'查看配置与引用'}</summary>
-    {expanded&&code&&<pre className="dark">{code}</pre>}
+    {expanded&&code&&<pre className="source-code">{code}</pre>}
     {expanded&&<pre>{pretty(config)}</pre>}
     <p>内容摘要　{item.hash}</p>
   </details>
@@ -323,7 +323,7 @@ function DownloadDialog({item,close,done}:{item:RemoteItem;close:()=>void;done:(
     <h3>{item.name} <code>v{item.version}</code></h3>
     <p>发布者　{item.owner_name}</p>
     {item.high_risk&&<p>此版本或依赖包含高风险步骤，每次运行都需联网验证授权。</p>}
-    <p>将校验并导入此版本与已授权依赖，保留本地旧版本。下载不会自动执行脚本。</p>
+    <p>将校验并导入此资源和已授权依赖，清理本机不再使用的旧版本。下载不会自动执行脚本。</p>
     <div className="notice">脚本运行时可以访问本机数据。首次运行前请核对发布者、代码和所有依赖。</div>
     {error&&<div className="error" role="alert">{error}</div>}
     <footer><button disabled={busy} onClick={close}>取消</button>
@@ -332,7 +332,7 @@ function DownloadDialog({item,close,done}:{item:RemoteItem;close:()=>void;done:(
   </Dialog>
 }
 
-type LibraryProps={onDownloaded:(item:Ref)=>void;focusId?:string}
+type LibraryProps={onDownloaded:(item:Ref & {kind:Kind})=>void;focusId?:string}
 function category(item:RemoteItem){
   return !item.category||item.category==='general'?'通用':item.category
 }
@@ -412,9 +412,9 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
     <header>
       <div className="grow">
         <div className="transfer-row"><h1>共享库</h1>
-          {!busy&&!error&&<p role="status">共 {visible.length} 个版本</p>}
+          {!busy&&!error&&<p role="status">共 {visible.length} 个资源</p>}
         </div>
-        <p>查看已上传和获授权的版本。新版本需通过管理员审核才能共享和下载。</p>
+        <p>仅显示每个资源的最新可见版本。新版本需通过管理员审核才能共享和下载。</p>
       </div>
       <button disabled={busy} onClick={refresh}><RefreshCw/>刷新</button>
     </header>
@@ -432,7 +432,7 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
       </select>
     </div>
     {error?<div className="error" role="alert">{user.offline?'当前离线，请恢复网络后重试。':error.includes('403')?'没有访问权限，请联系资源所有者。':'LIBRARY · '+error}<button onClick={refresh}>重试</button></div>:busy?<div role="status" className="skeleton">正在读取共享库…</div>:
-      !visible.length?<div className="sheet"><p>{list.length?'没有匹配的版本，请调整筛选条件。':'暂无可见版本。可从本地资源详情选择上传，或请资源所有者向你共享。'}</p>{!!list.length&&<button onClick={()=>{filter('');setScope('');search('');groupBy('')}}>清空筛选</button>}</div>:
+      !visible.length?<div className="sheet"><p>{list.length?'没有匹配的资源，请调整筛选条件。':'暂无可见资源。可从本地资源详情选择上传，或请资源所有者向你共享。'}</p>{!!list.length&&<button onClick={()=>{filter('');setScope('');search('');groupBy('')}}>清空筛选</button>}</div>:
       <div className="transfer-grid">
         {visible.slice((activePage-1)*20,activePage*20).map(item=><SharedCard key={item.id} item={item} focused={item.id===focusId}
           search={search} manage={manage} download={select}/>)}
@@ -442,6 +442,6 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
       <button disabled={activePage===pages} onClick={()=>goPage(activePage+1)}>下一页</button>
     </footer>}
     {access&&<AccessDialog item={access} close={()=>manage(undefined)}/>}
-    {download&&<DownloadDialog item={download} close={()=>select(undefined)} done={()=>{select(undefined);onDownloaded(ref(download))}}/>}
+    {download&&<DownloadDialog item={download} close={()=>select(undefined)} done={()=>{select(undefined);onDownloaded({...ref(download),kind:download.kind})}}/>}
   </section></main>
 }

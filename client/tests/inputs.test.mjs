@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {defaults,emptyValue,fileOptions,hasSecrets,outputFiles,validateInputs} from '../src/inputModel.ts'
-import {previousNodes} from '../src/debug.ts'
+import {debugScope,loopSchedules,loopScheduleName} from '../src/debug.ts'
 
 const rule={type:'object',required:['name'],properties:{
   name:{type:'string',minLength:1},limit:{type:'integer',minimum:0,maximum:5,default:0},
@@ -43,14 +43,36 @@ const source=node=>({source:'node',node,path:'/out'})
 const nodes=[{id:'a'},{id:'b'},{id:'c',bindings:{x:source('a')}},{id:'d',depends_on:['c','b'],bindings:{x:source('b')}},{id:'e'}]
 test('指定起点跳过无关分支，只补齐下游和最终输出依赖的跳过节点',()=>{
   const spec={kind:'assistant',nodes,outputs:{extra:source('e')}}
-  assert.deepEqual(previousNodes(spec,'c').map(n=>n.id),['b','e'])
-  assert.deepEqual(previousNodes(spec,'d').map(n=>n.id),['e'])
-  assert.deepEqual(previousNodes(spec,'b').map(n=>n.id),['e'])
+  assert.deepEqual(debugScope(spec,'c').active,new Set(['c','d']))
+  assert.deepEqual(debugScope(spec,'a').active,new Set(['a','c','d']))
+  assert.deepEqual(debugScope(spec,'c').previous.map(n=>n.id),['b','e'])
+  assert.deepEqual(debugScope(spec,'d').previous.map(n=>n.id),['e'])
+  assert.deepEqual(debugScope(spec,'b').previous.map(n=>n.id),['e'])
 })
 test('流程按顺序执行，助手按依赖图执行',()=>{
   const spec={kind:'workflow',nodes,outputs:{out:source('e')}}
-  assert.deepEqual(previousNodes(spec,'c').map(n=>n.id),['b'])
-  assert.deepEqual(previousNodes(spec,'a'),[])
+  assert.deepEqual(debugScope(spec,'c').previous.map(n=>n.id),['b'])
+  assert.deepEqual(debugScope(spec,'a').previous,[])
+})
+
+test('组内流程共用一条计划，指定起点只保留可达成员和必要的上游输出',()=>{
+  const loop={group:'g1',count:0,interval_seconds:10}
+  const spec={kind:'assistant',nodes:[
+    {id:'check',uuid:'poll',version:'1',loop},
+    {id:'other',uuid:'poll',version:'1',loop:{count:0,interval_seconds:10}},
+    {id:'subject',uuid:'subject',version:'1',loop,bindings:{in:source('check')}},
+    {id:'body',uuid:'body',version:'1',loop,depends_on:['check']},
+    {id:'join',bindings:{a:source('subject'),b:source('body')}}
+  ]}
+  const names={'poll@1':'检查邮件','subject@1':'分析主题','body@1':'分析正文'}
+  const all=loopSchedules(spec)
+  assert.deepEqual(all.map(row=>row.nodes.map(n=>n.id)),[['check','subject','body'],['other']])
+  assert.deepEqual(all.map(row=>loopScheduleName(row,names)),['循环组 1 · 检查邮件、分析主题、分析正文','检查邮件'])
+  const {active,previous}=debugScope(spec,'subject')
+  assert.deepEqual([...active],['subject','join'])
+  assert.deepEqual(previous.map(n=>n.id),['body'])
+  assert.deepEqual(loopSchedules(spec,active).map(row=>loopScheduleName(row,names)),['循环组 1 · 分析主题'])
+  assert.deepEqual(loopSchedules(spec,debugScope(spec,'join').active),[])
 })
 
 test('文件选择使用原生打开与另存为，扩展名去重并兼容已有配置',()=>{

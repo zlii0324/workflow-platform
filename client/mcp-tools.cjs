@@ -1,8 +1,8 @@
 // Tool contract for the connected model. No URLs, model credentials, client
 // paths, arbitrary engine actions, workspace IDs or execution flags are inputs.
 const {createHash}=require('node:crypto')
-const {compileExternal}=require('./llm.cjs')
-const {abilities,layers,listenerPlan,listenerCode}=require('./prompts.cjs')
+const {compileExternal,loadGraph}=require('./llm.cjs')
+const {abilities,layers,listenerPlan,listenerCode,loopPlan}=require('./prompts.cjs')
 const {fileFormat}=require('./candidate-shapes.cjs')
 const string=description=>({type:'string',description,minLength:1})
 const list=items=>({type:'array',items})
@@ -17,17 +17,23 @@ const step=obj({...meta,input_schema:io,output_schema:io,code:string('完整 Pyt
   capabilities:list({type:'string',enum:abilities}),platforms:{...list({type:'string',enum:['windows','macos']}),minItems:1},
   timeout_seconds:{type:'integer',minimum:1,maximum:3600}},
   [...common,'input_schema','output_schema','code','dependencies','capabilities','platforms','timeout_seconds'])
+const loop={description:'按需求重复此流程及其下游。执行一次时省略，空对象将启用持续循环。',...obj({
+  group:{...string('多个流程一起循环时共用的标识，例如 g1。同组至少两个流程，次数和间隔必须一致。独立循环省略。'),maxLength:32,pattern:'^[a-zA-Z][a-zA-Z0-9_-]{0,31}$'},
+  count:{type:'integer',minimum:0,maximum:10000,default:0,description:'总轮数，0 表示持续循环。'},
+  interval_seconds:{type:'integer',minimum:1,maximum:86400,default:10,description:'每轮全部完成后的等待秒数。'}
+})}
 function graph(child,inline,maxItems){
   return obj({...meta,nodes:{type:'array',minItems:1,maxItems,
     description:'逐项填写 resource 或 '+child+' 二选一。序号从 1 开始，depends_on 仅引用本层前驱。流程内依次串行，助手中独立流程可并行。',
     items:obj({resource:reference,[child]:inline,depends_on:list({type:'integer',minimum:1}),
+      ...(child==='workflow'?{loop}:{}),
       bindings:{type:'object',description:'键为本节点输入名。例 {"text":{"node":1,"field":"result"}}。未绑定的输入按同名匹配或成为入口参数。首节点填 {}。',
         additionalProperties:obj({node:{type:'integer',minimum:1},field:string('上游输出名')},['node','field'])}
     },['depends_on','bindings'])}},[...common,'nodes'])
 }
 const workflow=graph('step',step,100)
 const schemas={step,workflow,assistant:graph('workflow',workflow,30)}
-const request_id={...string('可选。同一操作重发时复用此标识，防止在本次会话重复执行或保存。'),maxLength:100}
+const request_id={...string('可选。同一操作重发时复用此标识，避免在当前工作区重复执行或保存。'),maxLength:100}
 const tool=(name,description,inputSchema,readOnlyHint=false)=>({
   name,description,inputSchema,annotations:{readOnlyHint,destructiveHint:name==='run_assistant',openWorldHint:name==='run_assistant'}
 })
@@ -36,13 +42,13 @@ const tools=[
     kind:{type:'string',enum:Object.keys(schemas)},query:{type:'string'},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:50}
   }),true),
   tool('describe_resource','查询指定版本的输入输出、必填项和声明的能力。运行或编排前请核对参数。不会返回脚本或默认值。',obj({resource:reference},['resource']),true),
-  tool('run_assistant','普通运行已保存的助手。长期监听须由用户在桌面端「长期运行助手」中启动。先核对输入并由用户在工作流平台确认执行和返回结果。拒绝、超时或结果未共享时不要自动重跑。',obj({
+  tool('run_assistant','普通运行已保存的助手。持续循环或脚本监听须由用户在桌面端「助手库」中启动。先核对输入并由用户在工作流平台确认执行和返回结果。拒绝、超时或结果未共享时不要自动重跑。',obj({
     resource:reference,inputs:{type:'object',description:'按助手的 input_schema 填写 JSON 对象。无参数填 {}。'},request_id
   },['resource','inputs'])),
   ...Object.entries(schemas).map(([kind,schema])=>tool('create_'+kind,
     '由当前模型直接编写'+layers[kind]+'。'+(kind==='step'?'明确声明权限和依赖，无则填空数组。':
       '优先复用本机资源，也能内联缺失的'+(kind==='assistant'?'流程及其步骤':'步骤')+'，一次提交整套定义。')+
-    'validate_only=true 可仅校验。保存须经用户确认，创建不会运行或上传。'+listenerPlan,obj({...schema.properties,
+    'validate_only=true 可仅校验。保存须经用户确认，创建不会运行或上传。'+(kind==='assistant'?loopPlan:'')+listenerPlan,obj({...schema.properties,
       validate_only:{type:'boolean',description:'true 只做本机校验，不写入。默认 false。'},request_id},schema.required)))
 ]
 const isObj=x=>!!x&&typeof x==='object'&&!Array.isArray(x)
@@ -94,7 +100,8 @@ function check(value,schema,label){
     ensure(Array.isArray(value)&&value.length>=(schema.minItems??0)&&value.length<=(schema.maxItems??1000),label+' 数组长度无效。')
     value.forEach((item,i)=>check(item,schema.items,label+'['+(i+1)+']'))
   }else if(schema.type==='integer')ensure(Number.isSafeInteger(value)&&value>=(schema.minimum??0)&&value<=(schema.maximum??Number.MAX_SAFE_INTEGER),label+' 整数超出范围。')
-  else if(schema.type==='string')ensure(typeof value==='string'&&(!schema.minLength||text(value))&&value.length<=(schema.maxLength??4000000)&&(!schema.enum||schema.enum.includes(value)),label+' 字符串无效。')
+  else if(schema.type==='string')ensure(typeof value==='string'&&(!schema.minLength||text(value))&&value.length<=(schema.maxLength??4000000)&&
+    (!schema.enum||schema.enum.includes(value))&&(!schema.pattern||new RegExp(schema.pattern).test(value)),label+' 字符串无效。')
   else ensure(typeof value===schema.type,label+' 类型不符。')
 }
 function checkTree(value,depth=0){
@@ -107,6 +114,20 @@ function checkTree(value,depth=0){
 }
 function declarations(items){
   return items.map(({name,kind,version,capabilities,dependencies})=>({name,kind,version,capabilities,dependencies}))
+}
+function schedules(spec){
+  if(spec.kind!=='assistant')return []
+  return loadGraph().loopSchedules(spec).map(({nodes,...schedule})=>{
+    const positions=nodes.map(n=>spec.nodes.indexOf(n)+1)
+    return {...schedule,...(schedule.group?{nodes:positions}:{node:positions[0]})}
+  })
+}
+function loopNotice(loops){
+  if(!loops.length)return ''
+  return loops.map(({group,nodes,node,count,interval_seconds})=>{
+    const label=group?'循环组 '+group+'（流程 '+nodes.join('、')+'）':'流程 '+node
+    return label+' '+(count?'循环 '+count+' 次':'持续循环')+'，间隔 '+interval_seconds+' 秒。'
+  }).join('')+'每轮完成后触发相连的下游流程，等下游结束后再计时。'
 }
 function reviewDefinition(payload,reused){
   const scripts=[payload.spec,...payload.generatedSteps??[]].filter(item=>item.kind==='step')
@@ -161,10 +182,14 @@ function createTools({access,review,refresh}){
         const spec=await load(row)
         const {items}=await load(row,'inspect')
         const sensitive=containsSecret(spec.input_schema)||containsSecret(spec.output_schema)
+        const loops=schedules(spec)
+        const continuous=loops.some(n=>n.count===0)
         if(name==='describe_resource')return {...summary(row),input_schema:describe(spec.input_schema),output_schema:describe(spec.output_schema),
-          capabilities:[...new Set(items.flatMap(x=>x.capabilities??[]))],can_run:row.kind==='assistant'&&!sensitive}
+          ...(loops.length?{loops}:{}),
+          capabilities:[...new Set(items.flatMap(x=>x.capabilities??[]))],can_run:row.kind==='assistant'&&!sensitive&&!continuous}
+        if(continuous)fail('持续循环只能从桌面端助手库启动。','REQUIRES_DESKTOP')
         if(sensitive)fail('含敏感输入或输出的助手请在工作流平台中运行。','SENSITIVE_DATA')
-        await approve('run','运行助手 · '+row.name,'v'+row.version+' · 以当前用户权限在本机运行。请核对输入值、引用步骤与权限。结果须另行确认后才会发给 OpenCode。',
+        await approve('run','运行助手 · '+row.name,loopNotice(loops)+'以当前用户权限在本机运行。请核对输入值、引用步骤与权限。结果须另行确认后才会发给 OpenCode。',
           pretty({inputs:args.inputs,resources:declarations(items)}))
         if(id)completed.add(id)
         const data=await action({action:'run',uuid:row.uuid,version:row.version,inputs:args.inputs})
@@ -184,13 +209,14 @@ function createTools({access,review,refresh}){
       ensure(generatedSteps.length<=100,'单次新增步骤过多，请拆分提交。')
       await action({action:'validate',...payload})
       const children=[...generatedSteps,...generatedWorkflows]
-      const result={kind,name:spec.name,input_schema:describe(spec.input_schema),output_schema:describe(spec.output_schema)}
+      const loops=schedules(spec)
+      const result={kind,name:spec.name,input_schema:describe(spec.input_schema),output_schema:describe(spec.output_schema),...(loops.length?{loops}:{})}
       if(validate_only)return {...result,valid:true,saved:false,new_steps:generatedSteps.length,new_workflows:generatedWorkflows.length}
       const fingerprint=kind+':definition:'+createHash('sha256').update(JSON.stringify(definition)).digest('hex')
-      if(completed.has(fingerprint))fail('当前会话已保存相同定义。请用 list_resources 查找。','ALREADY_PROCESSED')
+      if(completed.has(fingerprint))fail('当前工作区已保存相同定义。请用 list_resources 查找。','ALREADY_PROCESSED')
       const reused=new Set([spec,...generatedWorkflows].flatMap(r=>(r.nodes??[]).map(ref)))
       const refs=catalog.filter(r=>reused.has(ref(r))).map(summary)
-      await approve('save','保存'+layers[kind]+' · '+spec.name,'仅写入本机，不运行、不上传。请核对下方完整定义和代码。新增 '+(1+children.length)+' 项，引用已有资源 '+refs.length+' 项。',
+      await approve('save','保存'+layers[kind]+' · '+spec.name,'仅写入本机，不运行、不上传。'+loopNotice(loops)+'请核对下方完整定义和代码。新增 '+(1+children.length)+' 项，引用已有资源 '+refs.length+' 项。',
         reviewDefinition(payload,refs))
       await action({action:'save',...payload,generated:true})
       completed.add(fingerprint)

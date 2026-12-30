@@ -12,6 +12,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from client.engine.latest import compact
 from shared.database import now, uid
 from shared.files import publish
 from shared.protocol import canonical, digest, ensure, key, validate, walk
@@ -240,6 +241,8 @@ class Remote:
                     )
                 )
                 self.record(db, s, profile, vid, batch, spec, "download")
+            s.flush()
+            compact(repo, app.owner)
         return list(specs)
 
     def invalidate(self, app, entry):

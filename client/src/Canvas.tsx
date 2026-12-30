@@ -1,14 +1,18 @@
 import {forwardRef,useEffect,useId,useImperativeHandle,useLayoutEffect,useRef,useState,type PointerEvent} from 'react'
-import {ArrowRight,Boxes,Code2,GitBranch,GitMerge,Grid2X2,Minus,Plus,Search,Trash2,Workflow,X} from 'lucide-react'
-import {isLocal,key,ref,type Spec,type Ref,type Meta,type Binding} from './model.ts'
+import {ArrowRight,Boxes,Check,Code2,GitBranch,GitMerge,Grid2X2,Minus,Plus,Repeat2,Search,Trash2,Workflow,X} from 'lucide-react'
+import {isLocal,key,loopGroupLabel,ref,type Spec,type Ref,type Meta,type Binding,type WorkflowLoop} from './model.ts'
 import {fieldLabel,fileOptions} from './inputModel.ts'
-import {accepts,compileGraph,type Card} from './graph.ts'
+import {accepts,compileGraph,loopScope,type Card} from './graph.ts'
+import {afterRemoval,loopGroupError,nextGroupId,setLoopGroup,updateLoop} from './loopGroups.ts'
 import type {Generated} from './generated.ts'
 import {useSession} from './session.tsx'
 import {confirmAction} from './confirm.ts'
+import {ResizeHandle} from './ResizeHandle.tsx'
 import './canvas.css'
 
 const W=184,H=90,GAP=74
+const defaultLoopSeconds=10
+const loopLabel=(loop:WorkflowLoop)=>loop.count===0?'持续循环':loop.count>0?loop.count+' 次':'待设置'
 const boardWidth=(cards:Card[])=>Math.max(570,...cards.map(c=>c.x+W+142))
 function useInitialZoom(cards:Card[],preferred:number){
   const root=useRef<HTMLDivElement>(null)
@@ -25,7 +29,29 @@ function useInitialZoom(cards:Card[],preferred:number){
     observer.observe(area)
     return ()=>observer.disconnect()
   },[manual,preferred,width])
-  return {root,zoom:manual??fit,setZoom}
+  const zoom=manual??fit
+  const anchor=useRef<{x:number;y:number;left:number;top:number}|undefined>(undefined)
+  useLayoutEffect(()=>{
+    const area=root.current!.querySelector<HTMLElement>('.board-scroll')!
+    if(anchor.current){
+      const {x,y,left,top}=anchor.current
+      area.scrollTo(x*zoom-left,y*zoom-top)
+      anchor.current=undefined
+    }
+    function wheel(e:WheelEvent){
+      if(!(e.ctrlKey||e.metaKey)||!e.deltaY)return
+      e.preventDefault()
+      const next=Math.min(1.5,Math.max(.35,zoom-Math.sign(e.deltaY)*.1))
+      if(next===zoom)return
+      const rect=area.getBoundingClientRect()
+      const left=e.clientX-rect.left,top=e.clientY-rect.top
+      anchor.current={x:(area.scrollLeft+left)/zoom,y:(area.scrollTop+top)/zoom,left,top}
+      setZoom(next)
+    }
+    area.addEventListener('wheel',wheel,{passive:false})
+    return ()=>area.removeEventListener('wheel',wheel)
+  },[zoom])
+  return {root,zoom,setZoom}
 }
 const find=(cards:Card[],id:string)=>cards.find(c=>c.id===id)
 const parents=(cards:Card[])=>new Set(cards.flatMap(n=>n.depends_on))
@@ -60,10 +86,11 @@ function edge(x:number,y:number,tx:number,ty:number){
   return 'M'+x+' '+y+' C'+(x+bend)+' '+y+', '+(tx-bend)+' '+ty+', '+tx+' '+ty
 }
 type Point={x:number;y:number}
-type View={cards:Card[];library:Meta[];zoom:number;selected?:string;source?:string;select:(c:Card)=>void;
+type GroupDraft={id:string;ids:Set<string>;settings:WorkflowLoop}
+type View={editLoops?:boolean;groupDraft?:GroupDraft;editGroup?:(id:string)=>void;cards:Card[];library:Meta[];zoom:number;selected?:string;source?:string;select:(c:Card)=>void;
   start?:(id:string)=>void;connect?:(id:string)=>void;disconnect?:(a:string,b:string)=>void;
   change?:(cards:Card[])=>void;drop?:(meta:Meta,p:Point)=>void}
-function Board({cards,library,zoom,selected,source,select,start,connect,disconnect,change,drop}:View){
+function Board({editLoops,groupDraft,editGroup,cards,library,zoom,selected,source,select,start,connect,disconnect,change,drop}:View){
   const marker='arrow'+useId().replace(/[^a-zA-Z0-9]/g,'')
   const board=useRef<HTMLDivElement>(null)
   const [drag,move]=useState<{id:string;dx:number;dy:number}>()
@@ -71,6 +98,8 @@ function Board({cards,library,zoom,selected,source,select,start,connect,disconne
   const w=boardWidth(cards),h=Math.max(210,...cards.map(c=>c.y+H+44))
   const center=Math.round((Math.min(...cards.map(c=>c.y))+Math.max(...cards.map(c=>c.y))+H)/2)
   const current=source?find(cards,source):undefined
+  const {repeated,followers}=loopScope(cards)
+  const groups=groupKeys(cards)
   function point(e:{clientX:number;clientY:number}){
     const r=board.current!.getBoundingClientRect()
     return {x:Math.round((e.clientX-r.left)/zoom),y:Math.round((e.clientY-r.top)/zoom)}
@@ -108,23 +137,36 @@ function Board({cards,library,zoom,selected,source,select,start,connect,disconne
           <div className="bookend" style={{left:15,top:center-17}}>开始</div>
           <div className="bookend end" style={{left:w-95,top:center-17}}>结束</div>
           <svg width={w} height={h} className="board-links">
-            <defs><marker id={marker} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="#75849a"/></marker></defs>
+            <defs><marker id={marker} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z"/></marker></defs>
             {lines.map(l=><g key={JSON.stringify([l.a,l.b])}>
-              <path className={'wire '+(!l.a||!l.b?'implicit':'')} d={l.d} markerEnd={'url(#'+marker+')'}/>
+              <path className={'wire '+(!l.a||!l.b?'implicit':repeated.has(l.a)?'per-round':'')} d={l.d} markerEnd={'url(#'+marker+')'}/>
               {disconnect&&l.a&&l.b&&<path className="cut-wire" d={l.d} onClick={()=>disconnect(l.a,l.b)}><title>点击断开 {l.a} → {l.b}</title></path>}
             </g>)}
             {current&&cursor&&<path className="wire drawing" d={edge(current.x+W,current.y+H/2,cursor.x,cursor.y)}/>}
           </svg>
         </>}
         {cards.map(c=>{
-          const m=library.find(x=>key(x)===key(c)),Glyph=m?.kind==='step'?Code2:Workflow
-          return <div key={c.id} style={{left:c.x,top:c.y,width:W,height:H}} className={'flow-card '+(selected===c.id?'chosen ':'')+(source===c.id?'linking':'')}>
-            <button className="card-drag" disabled={!m&&!change} onPointerDown={e=>begin(e,c)}
+          const m=library.find(x=>key(x)===key(c))??library.find(x=>isLocal(x)&&x.uuid===c.uuid)
+          const Glyph=m?.kind==='step'?Code2:Workflow
+          const inherited=followers.has(c.id)
+          const group=c.loop?.group
+          const picked=groupDraft?.ids.has(c.id)
+          const unavailable=!!(groupDraft&&group&&group!==groupDraft.id)
+          const label=group?loopGroupLabel(group):c.loop?loopLabel(c.loop):'每轮执行'
+          return <div key={c.id} style={{left:c.x,top:c.y,width:W,height:H}} data-group={group}
+            className={['flow-card',group&&!groupDraft&&groupColor(groups,group),groupDraft&&'pickable',picked&&'picked',
+              selected===c.id&&!groupDraft&&'chosen',source===c.id&&'linking'].filter(Boolean).join(' ')}>
+            <button className="card-drag" aria-pressed={picked} disabled={unavailable||(!m&&!change&&!groupDraft)} onPointerDown={e=>begin(e,c)}
               onClick={()=>select(c)} title={m?m.name+' · '+m.description:'此依赖未单独授权'}>
-              <span><Glyph/> {c.id}<small>v{c.version}</small></span>
+              <span><Glyph/> {c.id}{groupDraft?
+                unavailable?<small>{label}</small>:<i className="group-check">{picked&&<Check/>}</i>:
+                !editLoops&&(c.loop||inherited)&&<small className="loop-tag" title={label}><Repeat2/>{label}</small>}</span>
               <strong>{m?.name??'受限依赖'}</strong>
-              <small>{c.depends_on.length>1?'汇合 · 等待 '+c.depends_on.length+' 个分支':c.depends_on.length?'上游 '+c.depends_on[0]:'从输入开始'}</small>
+              <small>{group&&c.loop&&loopLabel(c.loop)+' · '}{c.loop?'间隔 '+(c.loop.interval_seconds>0?c.loop.interval_seconds+' 秒':'待设置'):c.depends_on.length>1?'汇合 · 等待 '+c.depends_on.length+' 个分支':c.depends_on.length?'上游 '+c.depends_on[0]:'从输入开始'}</small>
             </button>
+            {editLoops&&change&&<LoopButton name={m?.name??c.id} loop={c.loop} inherited={inherited}
+              onOpen={()=>{start?.('');select(c)}}
+              editGroup={editGroup} onChange={loop=>change(updateLoop(cards,c,loop))}/>}
             {connect&&<button className={'jack in '+(source?'target':'')} aria-label={c.id+' 输入口'} title="连接上游"
               onPointerUp={e=>{if(source&&e.pointerType==='mouse')connect(c.id)}}
               onClick={()=>{if(source)connect(c.id)}}/>}
@@ -139,16 +181,103 @@ function Board({cards,library,zoom,selected,source,select,start,connect,disconne
 }
 
 function Zoom({zoom,set}:{zoom:number;set:(n:number)=>void}){
-  return <div className="board-zoom"><button title="缩小" onClick={()=>set(Math.max(.35,zoom-.1))}><Minus/></button>
+  return <div className="board-zoom" title="按住 Ctrl 或 ⌘，滚动鼠标滚轮缩放画布"><button title="缩小" onClick={()=>set(Math.max(.35,zoom-.1))}><Minus/></button>
     <button title="恢复 100%" onClick={()=>set(1)}>{Math.round(zoom*100)}%</button>
     <button title="放大" onClick={()=>set(Math.min(1.5,zoom+.1))}><Plus/></button></div>
+}
+const groupKeys=(cards:Card[])=>[...new Set(cards.flatMap(c=>c.loop?.group?[c.loop.group]:[]))]
+const groupColor=(groups:string[],id:string)=>'group-color-'+(groups.indexOf(id)%3)
+function GroupBar({cards,library,edit}:{cards:Card[];library:Meta[];edit?:(id:string)=>void}){
+  const groups=groupKeys(cards)
+  if(!groups.length)return null
+  return <div className="loop-groups">
+    {groups.map(group=>{
+      const members=cards.filter(c=>c.loop?.group===group)
+      const loop=members[0].loop!
+      const title=members.map(c=>library.find(m=>key(m)===key(c))?.name??c.id).join('、')
+      const info=<><Repeat2/><b>{loopGroupLabel(group)}</b> · {members.length} 个流程 · {loopLabel(loop)} · 间隔 {loop.interval_seconds} 秒</>
+      return edit?<button type="button" key={group} className={groupColor(groups,group)} title={'编辑成员和间隔 · '+title}
+        onClick={()=>edit(group)}>{info}</button>:
+        <span key={group} className={groupColor(groups,group)} title={title}>{info}</span>
+    })}
+  </div>
+}
+type LoopProps={loop?:WorkflowLoop;inherited:boolean;onChange:(loop?:WorkflowLoop)=>void}
+function LoopButton({name,loop,inherited,onOpen,onChange,editGroup}:LoopProps & {name:string;onOpen:()=>void;editGroup?:(id:string)=>void}){
+  const id=useId()
+  const panel=useRef<HTMLDivElement>(null)
+  // A native popover stays above the scrolling, zoomed board and dismisses on Escape.
+  return <>
+    <button type="button" popoverTarget={id} className={'loop-trigger'+(loop||inherited?' loop-tag':'')}
+      title={loop?.group?loopGroupLabel(loop.group)+' · 调整整组次数、间隔和成员':loop?'调整循环次数和间隔':inherited?'跟随上游循环，每轮执行一次':'开启持续循环，默认间隔 '+defaultLoopSeconds+' 秒'}
+      onClick={()=>{
+        if(panel.current?.matches(':popover-open'))return
+        onOpen()
+        if(!loop&&!inherited)onChange({count:0,interval_seconds:defaultLoopSeconds})
+      }}>
+      <Repeat2/>{loop?.group?loopGroupLabel(loop.group):loop?loopLabel(loop):inherited?'每轮执行':'添加循环'}
+    </button>
+    <div ref={panel} id={id} popover="auto" className="loop-popover" role="group" aria-label={name+'的循环设置'}>
+      <header><b className="grow" title={name}>{loop?.group?loopGroupLabel(loop.group):name}</b>
+        {loop?.group&&editGroup&&<button type="button" onClick={()=>{panel.current?.hidePopover();editGroup(loop.group!)}}>编辑成员</button>}
+        <button type="button" aria-label="关闭循环设置" popoverTarget={id} popoverTargetAction="hide"><X/></button>
+      </header>
+      <LoopSettings loop={loop} inherited={inherited} onChange={next=>{
+        onChange(next)
+        if(!next)panel.current?.hidePopover()
+      }} quick/>
+    </div>
+  </>
+}
+function LoopSettings({loop,inherited,onChange,quick,groupPick}:LoopProps & {quick?:boolean;groupPick?:boolean}){
+  const mode=!loop?'once':loop.count===0?'continuous':'finite'
+  return <div className="loop-settings">
+    <label><Repeat2 size={16}/>{loop?.group||groupPick?'整组执行':'流程执行'}
+      <select value={mode} onChange={e=>{
+        const next=e.target.value
+        onChange(next==='once'?undefined:{count:next==='continuous'?0:2,interval_seconds:loop?.interval_seconds??defaultLoopSeconds})
+      }}>
+        {!groupPick&&<option value="once">{loop?.group?'关闭整组循环':inherited?'跟随上游':quick?'关闭循环':'执行一次'}</option>}
+        <option value="finite">按次数循环</option>
+        <option value="continuous">持续循环</option>
+      </select>
+    </label>
+    {inherited&&<p>{!loop?'上游每轮完成后，按输入映射处理本轮结果，无需另设循环。':
+      mode==='continuous'?'此处持续循环会阻止上游进入下一轮。如需逐轮处理，请选择「跟随上游」。':
+      '每收到一轮上游结果，都会重新执行指定次数。'}</p>}
+    {loop&&<>
+      {mode==='finite'&&<label>执行次数
+        <input type="number" min={1} max={10000} required value={loop.count===-1?'':loop.count}
+          onChange={e=>onChange({...loop,count:e.target.valueAsNumber||-1})}/>
+      </label>}
+      <label>间隔（秒）
+        <input type="number" min={1} max={86400} required value={loop.interval_seconds===-1?'':loop.interval_seconds}
+          onChange={e=>onChange({...loop,interval_seconds:e.target.valueAsNumber||-1})}/>
+      </label>
+      {quick&&<div className="loop-presets" role="group" aria-label="常用间隔">
+        {[5,defaultLoopSeconds,30,60].map(seconds=><button type="button" key={seconds}
+          aria-pressed={loop.interval_seconds===seconds} onClick={()=>onChange({...loop,interval_seconds:seconds})}>
+          {seconds} 秒
+        </button>)}
+      </div>}
+      {!groupPick&&<p>{loop.group?'修改对整组生效。组内流程全部完成后，按输入映射执行组外下游。':'每轮输出按输入映射传给所有下游流程。'}下游全部完成后，再等待指定间隔。{mode==='continuous'?
+        '草稿调试会连同下游试跑一轮。':
+        '助手返回最后一轮的结果。'}</p>}
+    </>}
+  </div>
 }
 export function GraphPreview({spec,library,onOpen}:{spec:Spec;library:Meta[];onOpen:(r:Ref)=>void}){
   const cards=fromSpec(spec)
   const {root,zoom,setZoom}=useInitialZoom(cards,cards.length>1?.9:1)
   return <div ref={root} className="graph-shell preview">
     <div className="board-tools"><b className="grow">{spec.kind==='assistant'?'助手编排':'步骤流程'} · {cards.length} 个节点</b><Zoom zoom={zoom} set={setZoom}/></div>
+    <GroupBar cards={cards} library={library}/>
     <Board cards={cards} library={library} zoom={zoom} select={c=>onOpen(c)}/>
+    <ResizeHandle panel="preview"/>
+    {isLocal(library.find(m=>key(m)===key(spec)))&&cards.some(c=>
+      library.some(m=>m.uuid===c.uuid&&m.version!==c.version))&&<p className="board-hint bad">
+      部分依赖的参数定义已变化。当前编排仍使用原依赖，可在编辑时选中对应节点更新。
+    </p>}
   </div>
 }
 
@@ -163,12 +292,14 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
   const [selected,choose]=useState(''),[source,start]=useState(''),[search,query]=useState(''),[warning,warn]=useState('')
   const {root,zoom,setZoom}=useInitialZoom(cards,.9)
   const [parallel,mode]=useState(false)
+  const [groupDraft,setGroupDraft]=useState<GroupDraft>()
   const [loaded,store]=useState<Record<string,Spec>>({})
   const requests=useRef(new Map<string,Promise<Spec>>())
   const allowed=library.filter(x=>isLocal(x)&&(!x.status||x.status==='ready')&&x.kind===(assistant?'workflow':'step'))
   const filtered=allowed.filter(m=>[m.name,m.description,m.category,...m.tags??[]].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
   const selection=find(cards,selected)
   const current=selection&&loaded[key(selection)]
+  const replacement=selection&&allowed.find(m=>m.uuid===selection.uuid&&m.version!==selection.version)
   function read(c:Ref){
     const k=key(c)
     if(!requests.current.has(k)){
@@ -186,6 +317,7 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
       void read(c).catch(e=>warn(String(e)))
   },[selected,selection?.depends_on.join(','),selection&&key(selection)])
   useImperativeHandle(handle,()=>({async compile(){
+    if(groupDraft)throw Error('请先应用或取消画布上的组合循环。')
     const parts:Spec[]=[]
     for(const card of cards)parts.push(await read(card))
     return compileGraph(kind,cards,parts)
@@ -193,6 +325,25 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
   function change(next:Card[]){
     warn('');set(next);onDraft(next)
   }
+  function editGroup(id?:string){
+    const members=id?cards.filter(c=>c.loop?.group===id):selection&&!selection.loop?.group?[selection]:[]
+    const settings=members[0]?.loop??{count:0,interval_seconds:defaultLoopSeconds}
+    setGroupDraft({id:id??nextGroupId(cards),ids:new Set(members.map(c=>c.id)),settings})
+    start('');warn('')
+  }
+  function toggleMember(card:Card){
+    if(!groupDraft)return
+    const ids=new Set(groupDraft.ids)
+    const settings=ids.size===0&&card.loop?card.loop:groupDraft.settings
+    if(!ids.delete(card.id))ids.add(card.id)
+    setGroupDraft({...groupDraft,ids,settings})
+  }
+  const available=groupDraft?cards.filter(c=>!c.loop?.group||c.loop.group===groupDraft.id):[]
+  const grouped=groupDraft&&setLoopGroup(cards,groupDraft.id,groupDraft.ids,groupDraft.settings)
+  const groupIssue=groupDraft&&grouped&&(groupDraft.ids.size<2?'请至少选择两个流程。':
+    groupDraft.settings.count<0||groupDraft.settings.count>10000||!Number.isInteger(groupDraft.settings.count)?'执行次数应为 1–10000 的整数。':
+    groupDraft.settings.interval_seconds<1||groupDraft.settings.interval_seconds>86400||!Number.isInteger(groupDraft.settings.interval_seconds)?'循环间隔应为 1–86400 的整数秒。':
+    loopGroupError(grouped))
   function add(meta:Meta,p?:Point){
     if(!allowed.some(x=>key(x)===key(meta)))return
     if(cards.length>=(assistant?30:100)){warn('已达到节点数量上限。');return}
@@ -221,7 +372,10 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
     const seen=new Set([source])
     for(const n of seen)for(const prev of find(cards,n)?.depends_on??[])seen.add(prev)
     if(seen.has(id)){warn('这条连线会形成循环。');return}
-    change(cards.map(c=>c===dest?{...c,depends_on:[...c.depends_on,source]}:c));choose(id)
+    const next=cards.map(c=>c===dest?{...c,depends_on:[...c.depends_on,source]}:c)
+    const issue=loopGroupError(next)
+    if(issue){warn(issue);return}
+    change(next);choose(id)
   }
   async function disconnect(a:string,b:string){
     if(!await confirmAction('断开连线 '+a+' → '+b+'？','依赖此连线的上游映射将被移除，保存前请核对输入。','断开连线'))return
@@ -232,16 +386,19 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
     const last=proposals.has(key(c))&&!cards.some(other=>other!==c&&key(other)===key(c))
     const note=last?'这是该草稿资源的最后一次引用。移除后，未被其他节点使用的新'+(assistant?'流程和步骤':'步骤')+'也会从草稿中删除。':''
     if(!await confirmAction('移除「'+name+'」节点？','该节点及引用它的映射将从本机草稿移除，已入库的资源保持不变。'+note,'移除节点'))return
-    change(cards.filter(x=>x!==c).map(x=>{
+    change(afterRemoval(cards.filter(x=>x!==c).map(x=>{
       if(!x.depends_on.includes(c.id))return x
       const next=x.depends_on.filter(n=>n!==c.id)
       return reconnect(x,assistant?next:[...next,...c.depends_on])
-    }))
+    }),c.loop?.group))
     start('');choose('')
   }
   async function pattern(isParallel:boolean){
     if(cards.length>1&&!await confirmAction('重新编排全部节点？','将按添加顺序重排所有连线，并移除失效的上游映射。','确认重排'))return
-    change(arrange(cards.map((c,i)=>reconnect(c,isParallel||i===0?[]:[cards[i-1].id]))))
+    const next=cards.map((c,i)=>reconnect(c,isParallel||i===0?[]:[cards[i-1].id]))
+    const issue=loopGroupError(next)
+    if(issue){warn(issue);return}
+    change(arrange(next))
     mode(isParallel);start('')
   }
   function patch(diff:Partial<Card>){
@@ -256,40 +413,66 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
   const joins=cards.filter(n=>n.depends_on.length>1).length
   return <div className="graph-shell" ref={root}>
     <div className="board-tools">
-      <b>{assistant?'助手画布':'流程画布'}</b>
-      <span className="grow">{cards.length} 个节点{assistant?' · '+joins+' 处汇合':' · 串行'}</span>
-      {assistant&&<><button title="重连所有节点" onClick={()=>pattern(false)}><ArrowRight/>全部串行</button>
-        <button title="断开所有依赖并从入口并行运行" onClick={()=>pattern(true)}><GitBranch/>全部并行</button></>}
-      <button onClick={()=>change(arrange(cards))}><Grid2X2/>自动布局</button>
+      {groupDraft?<>
+        <b>{loopGroupLabel(groupDraft.id)}</b>
+        <span className="grow">已选 {groupDraft.ids.size} 个流程</span>
+        <button onClick={()=>setGroupDraft({...groupDraft,ids:new Set(groupDraft.ids.size===available.length?[]:available.map(c=>c.id))})}>
+          {groupDraft.ids.size===available.length?'取消全选':'全选'}</button>
+        <button onClick={()=>setGroupDraft(undefined)}>取消</button>
+        <button className="primary" disabled={!!groupIssue} onClick={()=>{
+          if(grouped&&!groupIssue){change(grouped);choose('');setGroupDraft(undefined)}
+        }}><Check/>应用循环</button>
+      </>:<>
+        <b>{assistant?'助手画布':'流程画布'}</b>
+        <span className="grow">{cards.length} 个节点{assistant?' · '+joins+' 处汇合':' · 串行'}</span>
+        {assistant&&<><button className="group-start" onClick={()=>editGroup()} disabled={cards.filter(c=>!c.loop?.group).length<2}
+            title="选择两个或更多流程，统一设置循环次数和间隔"><Repeat2/>组合循环</button>
+          <button title="重连所有节点" onClick={()=>pattern(false)}><ArrowRight/>全部串行</button>
+          <button title="断开所有依赖并从入口并行运行" onClick={()=>pattern(true)}><GitBranch/>全部并行</button></>}
+        <button onClick={()=>change(arrange(cards))}><Grid2X2/>自动布局</button>
+      </>}
       <Zoom zoom={zoom} set={setZoom}/>
     </div>
+    {!groupDraft&&<GroupBar cards={cards} library={library} edit={editGroup}/>}
     <div className="board-body">
-      <div className="palette">
+      {groupDraft?<div className="palette group-picker">
+        <h3>点击画布选择流程</h3>
+        <LoopSettings groupPick loop={groupDraft.settings} inherited={false}
+          onChange={settings=>{if(settings)setGroupDraft({...groupDraft,settings})}}/>
+        <p>{cards.some(c=>groupDraft.ids.has(c.id)&&c.loop&&!c.loop.group)?'选中的单独循环将改用整组设置。':'组内按连线执行，组外下游每轮接收结果。'}</p>
+      </div>:<div className="palette">
         <h3>{assistant?'流程':'步骤'}库</h3>
         <div className="search"><Search size={16}/><input aria-label="搜索本机资源" value={search} onChange={e=>query(e.target.value)} placeholder="查找本机资源"/></div>
         {assistant&&<select aria-label="新增节点方式" value={parallel?'branch':'after'} onChange={e=>mode(e.target.value==='branch')}>
           <option value="after">接在末尾 / 汇合</option><option value="branch">新建并行分支</option></select>}
         {filtered.map(m=>
           <button key={key(m)} draggable onDragStart={e=>e.dataTransfer.setData('text/plain',key(m))}
-            onClick={e=>{if(e.detail<=1)add(m)}} title={m.name+' · '+m.description}><span className="grow">{m.name}<small>v{m.version}{proposals.has(key(m))?' · 待保存':''}</small></span><Plus/></button>)}
+            onClick={e=>{if(e.detail<=1)add(m)}} title={m.name+' · '+m.description}><span className="grow">{m.name}{proposals.has(key(m))&&<small>待保存</small>}</span><Plus/></button>)}
         {!allowed.length&&<p>暂时没有本机{assistant?'流程':'步骤'}。可选择上方「{base?'AI 修订':'AI 编排'}」自动生成所需{assistant?'流程和步骤':'步骤'}。</p>}
         {!!allowed.length&&!filtered.length&&<><p>没有匹配的资源。</p><button onClick={()=>query('')}>清空搜索</button></>}
-      </div>
-      <Board cards={cards} library={library} selected={selected} select={c=>choose(c.id)} zoom={zoom} change={change}
-        start={start} source={source} connect={connect} disconnect={disconnect} drop={add}/>
+      </div>}
+      <ResizeHandle panel="palette"/>
+      <Board editLoops={assistant} cards={grouped??cards} library={library} selected={selected} zoom={zoom}
+        groupDraft={groupDraft} select={groupDraft?toggleMember:c=>choose(c.id)} editGroup={editGroup}
+        {...(!groupDraft&&{change,start,source,connect,disconnect,drop:add})}/>
     </div>
-    <div className={'board-hint '+(warning?'bad':'')} role="status">
-      {warning|| (source?'从 '+source+' 连线中。点击目标节点左侧圆点，或点击空白处取消。':'拖动卡片调整位置，从右侧圆点连至下游左侧圆点。点击连线可断开。')}
-    </div>
-    {selection&&<div className="inspector">
-      <header><b>{selected} · {current?.name??'读取中…'}</b><select className="node-version" aria-label="锁定版本" value={selection.version} onChange={async e=>{
-          const version=e.target.value
-          if(await confirmAction('切换至 v'+version+'？','将重新匹配当前节点输入，保存时会检查下游映射。','切换版本'))
-            patch({version,bindings:{}})
-        }}>{allowed.filter(m=>m.uuid===selection.uuid).map(m=><option key={key(m)} value={m.version}>v{m.version}</option>)}</select><div className="grow"/>
-        <label><input type="checkbox" checked={!!selection.confirm_required} onChange={e=>patch({confirm_required:e.target.checked})}/>节点额外确认</label>
+    <ResizeHandle panel="canvas"/>
+    {groupDraft?<div className={'board-hint '+(groupIssue&&groupDraft.ids.size>=2?'bad':'')} role="status">
+      {groupIssue||'下游全部完成后，整组等待 '+groupDraft.settings.interval_seconds+' 秒。点击「应用循环」保存到画布。'}
+    </div>:<div className={'board-hint '+(warning?'bad':'')} role="status">
+      {warning|| (source?'从 '+source+' 连线中。点击目标节点左侧圆点，或点击空白处取消。':(assistant?'点击流程卡片上的「添加循环」设置次数和间隔。':'')+'拖动卡片调整位置，从右侧圆点连至下游左侧圆点。点击连线可断开。')}
+    </div>}
+    {!groupDraft&&selection&&<div className="inspector">
+      <header><b className="grow">{selected} · {current?.name??'读取中…'}</b>
+        <label title="选择「逐步确认关键操作」时单独询问"><input type="checkbox" checked={!!selection.confirm_required} onChange={e=>patch({confirm_required:e.target.checked})}/>标记为关键节点</label>
         <button onClick={()=>remove(selection)}><Trash2/>移除</button><button aria-label="收起节点详情" onClick={()=>choose('')}><X/></button>
       </header>
+      {replacement&&<div className="notice">
+        该节点的参数定义已变化，当前编排仍使用原依赖。更新后请核对输入和下游映射。
+        <button onClick={()=>patch({version:replacement.version,bindings:{}})}>使用最新定义</button>
+      </div>}
+      {assistant&&<LoopSettings loop={selection.loop} inherited={loopScope(cards).followers.has(selection.id)}
+        onChange={loop=>change(updateLoop(cards,selection,loop))}/>}
       {selection.depends_on.length>0&&<div className="upstream"><GitMerge size={16}/>{selection.depends_on.length>1?'等待全部成功后继续':'上游'}
         {selection.depends_on.map(id=><button key={id} title="断开此连线" onClick={()=>disconnect(id,selected)}>{id}<X/></button>)}</div>}
       {current&&<div className="mapping">
@@ -332,7 +515,7 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
         </div>
         <div><h4>节点输出</h4>
           {Object.entries(current.output_schema.properties??{}).map(([k,p])=><p key={k}><code>{k}</code> {fieldLabel(p)} · {p.description}</p>)}
-          {terminals(cards).includes(selection)&&<p>此节点将返回最终结果。并行分支的同名字段由节点 ID 区分。</p>}
+          {!cards.some(c=>c.loop?.count===0)&&terminals(cards).includes(selection)&&<p>此节点将返回最终结果。并行分支的同名字段由节点 ID 区分。</p>}
         </div>
       </div>}
     </div>}

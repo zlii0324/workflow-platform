@@ -19,7 +19,7 @@ const stepFields=['code','input_schema','output_schema','dependencies','capabili
 // may contain business data and must not become part of diagnostics.
 const protocolKeys=new Set([...fields,...stepFields,'id','uuid','version','kind','type','index','metadata',
   'assistant','workflow','step','plan','nodes','inputs','outputs','resource','depends_on','bindings',
-  'node','field','source','value','question','confirm_required','max_retries','idempotent'])
+  'node','field','source','value','question','confirm_required','max_retries','idempotent','loop','group','count','interval_seconds'])
 function strict(value,keys,location='方案'){
   requireThat(object(value),location+'需要 JSON 对象。')
   const extra=Object.keys(value).filter(k=>!keys.includes(k))
@@ -214,27 +214,32 @@ function withSafety(value){
 }
 // Use the same compiler as the canvas so an outer binding refers to the
 // actual exposed port of a nested workflow, including inferred aliases.
-function compiled(kind,proposal,catalog){
-  const {compileGraph}=require('node:fs').existsSync(require('node:path').join(__dirname,'dist','graph.cjs'))
+function loadGraph(){
+  return require('node:fs').existsSync(require('node:path').join(__dirname,'dist','graph.cjs'))
     ?require('./dist/graph.cjs'):require('./src/graph.ts')
+}
+function compiled(kind,proposal,catalog){
+  const {compileGraph}=loadGraph()
   const {nodes}=proposal.value
   const available=[...catalog,...(kind==='assistant'?proposal.generatedWorkflows:proposal.generatedSteps)??[]]
   const parts=nodes.map(n=>available.find(v=>v.uuid===n.uuid&&v.version===n.version))
   return {...proposal.value,...compileGraph(kind,nodes,parts)}
 }
-function plan(raw,catalog,kind,stepCatalog=[],aliases,nested=false,defineStep=withSafety,external){
+function plan(raw,catalog,kind,{stepCatalog=[],aliases,nested=false,defineStep=withSafety,external,original}={}){
   strict(raw,[...fields,'nodes'],layers[kind]+'定义')
   requireThat(Array.isArray(raw.nodes)&&raw.nodes.length>=1&&raw.nodes.length<=(kind==='workflow'?100:30),'节点数量无效。')
   const children=[],depths=[],lanes=[],generatedSteps=[],generatedWorkflows=[]
   const nodes=raw.nodes.map((node,i)=>{
     const location=layers[kind]+'的第 '+(i+1)+' 个节点'
-    strict(node,['resource','depends_on','bindings',kind==='workflow'?'step':'workflow'],location)
+    strict(node,['resource','depends_on','bindings',...(kind==='workflow'?['step']:['workflow','loop'])],location)
+    if(node.loop!==undefined&&!(original&&node.loop===null))
+      strict(node.loop,['group','count','interval_seconds'],location+'的循环设置')
     let item
     if(node.workflow!==undefined){
       requireThat(node.resource===undefined,'节点不能同时引用候选和生成新流程。')
       let inner
       try{
-        inner=plan(node.workflow,stepCatalog,'workflow',[],aliases,true,defineStep,external)
+        inner=plan(node.workflow,stepCatalog,'workflow',{aliases,nested:true,defineStep,external})
         item={...compiled('workflow',inner,stepCatalog),uuid:randomUUID(),version:'1.0.0',kind:'workflow'}
       }catch(e){throw Error('第 '+(i+1)+' 个流程：'+e.message)}
       generatedWorkflows.push(item)
@@ -274,19 +279,25 @@ function plan(raw,catalog,kind,stepCatalog=[],aliases,nested=false,defineStep=wi
     const depth=Math.max(0,...deps.map(n=>depths[n-1]+1))
     const lane=lanes[depth]||0
     lanes[depth]=lane+1;depths.push(depth);children.push(item)
-    return {id:'n'+(i+1),uuid:item.uuid,version:item.version,depends_on:deps.map(n=>'n'+n),bindings,x:132+258*depth,y:48+134*lane}
+    return {id:'n'+(i+1),uuid:item.uuid,version:item.version,depends_on:deps.map(n=>'n'+n),bindings,x:132+258*depth,y:48+134*lane,
+      ...(node.loop!==undefined?{loop:node.loop}:{})}
   })
-  return {value:{...metadata(raw),nodes},...(generatedSteps.length?{generatedSteps}:{}),
+  // Restore per-occurrence settings before applying defaults. A partial edit
+  // of an existing finite loop must never turn it into a continuous one.
+  const cards=original?restoreNodes(nodes,original):nodes
+  for(const card of cards)if(card.loop)card.loop={count:0,interval_seconds:10,...card.loop}
+  return {value:{...metadata(raw),nodes:cards},...(generatedSteps.length?{generatedSteps}:{}),
     ...(generatedWorkflows.length?{generatedWorkflows}:{})}
 }
-function checkGraph(value,available,original){
+function checkGraph(kind,value,available,original){
   strict(value,[...fields,'nodes','outputs','input_schema','output_schema'])
   const {nodes,outputs,input_schema,output_schema}=value
   requireThat(Array.isArray(nodes)&&nodes.every(n=>available.some(v=>v.uuid===n.uuid&&v.version===n.version)),'候选版本已不可用，请重新检索。')
   for(const node of nodes){
-    strict(node,['id','uuid','version','depends_on','bindings','x','y','confirm_required'])
+    strict(node,['id','uuid','version','depends_on','bindings','x','y','confirm_required',...(kind==='assistant'?['loop']:[])])
     requireThat(Object.entries(node.bindings).every(([k,b])=>['input','node'].includes(b.source)||originalConstant(original,node,k,b)),'模型编排不能设置固定业务值。')
   }
+  if(nodes.some(n=>n.loop!==undefined))compiled(kind,{value},available)
   requireThat(object(outputs)&&Object.values(outputs).every(b=>b.source==='node'),'输出只能引用编排节点。')
   return {...metadata(value),nodes,outputs,input_schema,output_schema}
 }
@@ -302,13 +313,13 @@ async function verify(read,kind,value,preview,{generatedSteps=[],generatedWorkfl
   for(const workflow of generatedWorkflows){
     const {kind:layer,uuid,version,...contents}=workflow
     requireThat(layer==='workflow'&&text(uuid)&&version==='1.0.0','新流程标识或版本无效。')
-    checkGraph(contents,[...stepCatalog,...generatedSteps])
+    checkGraph(layer,contents,[...stepCatalog,...generatedSteps])
   }
   if(kind==='step'){
     payload=withSafety(value)
   }else{
     const children=kind==='assistant'?generatedWorkflows:generatedSteps
-    payload=checkGraph(value,[...catalog,...children],original)
+    payload=checkGraph(kind,value,[...catalog,...children],original)
   }
   const result=await read({action:'validate',spec:{...payload,kind,uuid:randomUUID(),version:'1.0.0'},
     generatedSteps,...(generatedWorkflows.length?{generatedWorkflows}:{})})
@@ -357,7 +368,7 @@ async function develop(req,preview,aliases,key,read,isCurrent,signal,onProgress)
     // Some JSON gateways wrap the root with the resource kind. Only unwrap an
     // exact, single-key envelope. The entire contents still go through plan().
     const raw=object(reply)&&Object.keys(reply).length===1&&Object.hasOwn(reply,kind)?reply[kind]:reply
-    const proposal=kind==='step'?{value:declare(raw)}:plan(raw,catalog,kind,stepCatalog,aliases,false,declare)
+    const proposal=kind==='step'?{value:declare(raw)}:plan(raw,catalog,kind,{stepCatalog,aliases,defineStep:declare})
     // A standalone step has no upstream candidates or client-issued aliases.
     if(kind==='step')resolveInput(proposal.value.input_schema,aliases)
     const steps=kind==='step'?[proposal.value]:proposal.generatedSteps??[]
@@ -407,7 +418,7 @@ const guide=[
   '你是工作流平台的共用 AI。只返回 JSON 对象，字段为 reply（简明中文答复）、action（一个操作）、query（可选，用户原话中的助手名称）。',
   '收到的是用户按顺序提出的需求，结合补充说明，以最新需求为准。遇到使用问题直接回答，缺少关键信息时最多提一个明确问题。',
   'action 取值：reply 普通答复，run 运行已有助手，assistant 创建助手，workflow 创建流程，step 创建步骤，resident 管理长期运行助手，opencode 通过 OpenCode CLI 操作电脑或其他应用。',
-  '助手由流程编排，流程包含步骤，创建时平台可逐步补齐缺失的依赖。创建监听助手用 assistant，启动已有监听用 resident。',
+  '助手由流程编排，流程包含步骤，创建时平台可逐步补齐缺失的依赖。创建循环或监听助手用 assistant。助手画布中，单个流程点「添加循环」，多个流程一起重复时点「组合循环」，选中流程卡片后点「应用循环」。默认持续循环，间隔 10 秒，可调整间隔或指定次数。组内流程每轮按依赖执行一次，全组完成后再触发组外下游。定时查邮件并分析时，只给检查流程添加循环，分析流程每轮自动接收新结果。启动已有循环助手用 run。脚本自行持续监听时提示用户从助手库点击「启动监听」。查看或停止已启动的后台任务用 resident。',
   '你看不到本机资源或运行结果。只建议下一步，所有操作都需用户确认。不得声称已执行，不输出命令或代码，不索要凭据。'
 ].join('\n')
 async function assist(req,env,isCurrent,signal){
@@ -471,12 +482,13 @@ async function compose(req,read,isCurrent,env=process.env,loadPrompts,signal,onP
         await verify(read,kind,value,preview)
         return {value}
       }
-      const proposal=plan(raw,catalog,kind,preview.stepCatalog,aliases)
-      if(original)proposal.value.nodes=restoreNodes(proposal.value.nodes,original)
+      const proposal=plan(raw,catalog,kind,{stepCatalog:preview.stepCatalog,aliases,original})
+      // Even a fully reused assistant needs loop and mapping checks before preview.
+      const graph=kind==='assistant'?compiled(kind,proposal,catalog):null
       if(proposal.generatedWorkflows){
         // Check the complete graph in a single read-only transaction. The
         // engine validates every generated step, including its Python entry.
-        await verify(read,kind,compiled(kind,proposal,catalog),preview,proposal,original)
+        await verify(read,kind,graph,preview,proposal,original)
         requireThat(isCurrent(),'会话已结束。')
         return proposal
       }
@@ -505,8 +517,8 @@ async function compose(req,read,isCurrent,env=process.env,loadPrompts,signal,onP
 function compileExternal(kind,definition,catalog,resolve){
   const identity={kind,uuid:randomUUID(),version:'1.0.0'}
   if(kind==='step')return {spec:{...withSafety(definition),...identity}}
-  const proposal=plan(definition,catalog,kind,catalog,undefined,false,withSafety,resolve)
+  const proposal=plan(definition,catalog,kind,{stepCatalog:catalog,external:resolve})
   const {generatedSteps=[],generatedWorkflows=[]}=proposal
   return {spec:{...compiled(kind,proposal,catalog),...identity},generatedSteps,generatedWorkflows}
 }
-module.exports={compose,config,compileExternal}
+module.exports={compose,config,compileExternal,loadGraph}

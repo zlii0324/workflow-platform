@@ -2,9 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
-import {existsSync,mkdtempSync,readFileSync,rmSync,statSync} from 'node:fs'
+import {chmodSync,existsSync,mkdtempSync,readFileSync,rmSync,statSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
-import {join} from 'node:path'
+import {dirname,join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {createInterface} from 'node:readline'
 import http from 'node:http'
@@ -20,16 +20,20 @@ const init=(protocolVersion='2025-11-25')=>rpc(0,'initialize',{
   clientInfo:{name:'opencode-test',version:'1'},capabilities:{},protocolVersion
 })
 const tool=(id,args={})=>rpc(id,'tools/call',{name:'sample',arguments:args})
-async function fixture(t,call=async()=>({ok:true})){
+async function fixture(t,call=async()=>({ok:true}),persistent=false){
   const folder=mkdtempSync(join(tmpdir(),'workflow-mcp-'))
-  const descriptor=join(folder,'用户 会话','session.json')
+  const descriptor=join(folder,'用户 会话',persistent?'connection.json':'session.json')
+  const catalog=join(dirname(descriptor),'tools.json'),disabled=join(dirname(descriptor),'disabled')
+  const tokens=[]
   t.after(()=>rmSync(folder,{recursive:true,force:true}))
   async function start(){
     const instance=await startMcp({descriptor,tools,call})
+    tokens.push(JSON.parse(readFileSync(descriptor)).token)
     t.after(()=>instance.close())
     return instance
   }
   const instance=await start()
+  if(persistent)writeFileSync(catalog,JSON.stringify({tools}),{mode:0o600})
   const {port,token}=JSON.parse(readFileSync(descriptor))
   let session
   const post=(message,headers={},method='POST')=>new Promise((resolve,reject)=>{
@@ -62,7 +66,7 @@ async function fixture(t,call=async()=>({ok:true})){
       async read(){
         const {value}=await events.next()
         assert.ok(value,'relay closed unexpectedly')
-        assert.ok(!value.includes(token)&&!value.includes(descriptor))
+        assert.ok(!tokens.some(secret=>value.includes(secret))&&!value.includes(descriptor))
         return JSON.parse(value)
       },
       async end(){
@@ -73,7 +77,7 @@ async function fixture(t,call=async()=>({ok:true})){
       }
     }
   }
-  return {descriptor,start,instance,post,connect}
+  return {descriptor,catalog,disabled,start,instance,post,connect}
 }
 
 test('仅接受已认证的本机 MCP 请求，会话与协商版本绑定',async t=>{
@@ -196,4 +200,142 @@ test('旧连接无法跨越重新授权，旧服务关闭时保留新会话文�
   await old.end()
   next.close()
   assert.equal(existsSync(descriptor),false)
+})
+
+test('固定配置在桌面未启动时提供工具清单，后续请求按需接入，不重放离线调用', {timeout:12000}, async t=>{
+  const calls=[]
+  const {connect,instance,start,descriptor}=await fixture(t,async(_,args)=>{
+    calls.push(args)
+    return args
+  },true)
+  instance.close()
+  assert.equal(existsSync(descriptor),false)
+  const child=connect()
+  child.write(rpc(1,'tools/list'))
+  assert.equal((await child.read()).error.code,-32002)
+  child.write(init('2030-01-01'))
+  const handshake=await child.read()
+  assert.equal(handshake.result.protocolVersion,'2025-11-25')
+  assert.deepEqual(handshake.result.capabilities,{tools:{listChanged:false}})
+  child.write(rpc(undefined,'notifications/initialized'))
+  child.write(rpc(2,'tools/list'))
+  assert.deepEqual((await child.read()).result,{tools})
+  child.write(rpc(3,'ping'))
+  assert.deepEqual((await child.read()).result,{})
+  child.write(tool(4,{text:'不会重发'}))
+  const unavailable=(await child.read()).result
+  assert.equal(unavailable.isError,true)
+  assert.equal(unavailable.structuredContent.code,'DESKTOP_UNAVAILABLE')
+  assert.match(unavailable.content[0].text,/打开工作流平台桌面端并登录/)
+  const next=await start()
+  child.write(tool(5,{text:'启动后'}))
+  assert.deepEqual((await child.read()).result.structuredContent,{text:'启动后'})
+  next.close()
+  child.write(rpc(6,'tools/list'))
+  assert.deepEqual((await child.read()).result,{tools})
+  await start()
+  child.write(tool(7,{text:'重启后'}))
+  assert.deepEqual((await child.read()).result.structuredContent,{text:'重启后'})
+  assert.deepEqual(calls,[{text:'启动后'},{text:'重启后'}])
+  await child.end()
+})
+
+test('更换本机地址后，旧调用和取消不跨桌面进程，仍可并发和断开', {timeout:12000}, async t=>{
+  const calls=[],signals=new Map()
+  const old=Promise.withResolvers(),current=Promise.withResolvers(),last=Promise.withResolvers()
+  const {connect,instance,start}=await fixture(t,async(_,args,signal)=>{
+    calls.push(args.name)
+    signals.set(args.name,signal)
+    if(args.name==='old')old.resolve()
+    if(args.name==='current')current.resolve()
+    if(args.name==='last')last.resolve()
+    return new Promise(()=>{})
+  },true)
+  const child=connect()
+  child.write(init('2024-11-05'))
+  assert.equal((await child.read()).result.protocolVersion,'2024-11-05')
+  child.write(rpc(undefined,'notifications/initialized'))
+  child.write(tool(1,{name:'old'}))
+  await old.promise
+  const cancellations=[]
+  const create=http.createServer
+  t.mock.method(http,'createServer',(...args)=>{
+    const server=create(...args)
+    server.on('request',req=>{
+      let raw=''
+      req.on('data',chunk=>raw+=chunk)
+      req.on('end',()=>{
+        if(raw&&JSON.parse(raw).method==='notifications/cancelled')cancellations.push(JSON.parse(raw).params.requestId)
+      })
+    })
+    return server
+  })
+  await start()
+  child.write(tool(2,{name:'current'}))
+  await current.promise
+  child.write(rpc(undefined,'notifications/cancelled',{requestId:1}))
+  child.write(rpc(3,'ping'))
+  assert.deepEqual((await child.read()).result,{})
+  assert.deepEqual(cancellations,[])
+  assert.equal(signals.get('current').aborted,false)
+  instance.close()
+  const interrupted=await child.read()
+  assert.equal(interrupted.id,1)
+  assert.equal(interrupted.error.code,-32001)
+  child.write(rpc(undefined,'notifications/cancelled',{requestId:2}))
+  assert.equal((await child.read()).result.structuredContent.code,'CANCELLED')
+  assert.deepEqual(cancellations,[2])
+  assert.equal(signals.get('current').aborted,true)
+  child.write(tool(4,{name:'last'}))
+  await last.promise
+  await child.end()
+  assert.equal(signals.get('last').aborted,true)
+  assert.deepEqual(calls,['old','current','last'])
+})
+
+test('固定配置拒绝无效凭据、公开连接文件和停用标记，不泄露端口令牌', {timeout:12000}, async t=>{
+  let calls=0
+  const {descriptor,catalog,disabled,connect}=await fixture(t,async()=>({calls:++calls}),true)
+  const child=connect()
+  child.write(init())
+  await child.read()
+  const credentials=readFileSync(descriptor)
+  writeFileSync(descriptor,JSON.stringify({port:1234,token:'bad'}))
+  child.write(tool(1))
+  assert.equal((await child.read()).result.structuredContent.code,'DESKTOP_UNAVAILABLE')
+  writeFileSync(descriptor,credentials)
+  if(process.platform!=='win32'){
+    chmodSync(descriptor,0o644)
+    child.write(tool(2))
+    assert.equal((await child.read()).result.structuredContent.code,'DESKTOP_UNAVAILABLE')
+    chmodSync(descriptor,0o600)
+    chmodSync(catalog,0o644)
+    child.write(rpc(3,'tools/list'))
+    assert.equal((await child.read()).error.code,-32001)
+    chmodSync(catalog,0o600)
+  }
+  child.write(tool(4))
+  assert.equal((await child.read()).result.structuredContent.calls,1)
+  writeFileSync(disabled,'',{mode:0o600})
+  child.write(tool(5))
+  assert.match((await child.read()).error.message,/停用/)
+  rmSync(catalog)
+  rmSync(descriptor)
+  child.write(rpc(6,'tools/list'))
+  assert.match((await child.read()).error.message,/停用/)
+  assert.equal(calls,1)
+  await child.end()
+})
+
+test('首次按需握手后可立即取消工具调用，随后仍能正常请求', {timeout:12000}, async t=>{
+  const {connect}=await fixture(t,async(_,args)=>args.wait?new Promise(()=>{}):{ok:true},true)
+  const child=connect()
+  child.write(init())
+  await child.read()
+  child.write(tool('early',{wait:true}))
+  child.write(rpc(undefined,'notifications/cancelled',{requestId:'early'}))
+  assert.equal((await child.read()).result.structuredContent.code,'CANCELLED')
+  child.write(tool('later'))
+  assert.deepEqual((await child.read()).result.structuredContent,{ok:true})
+  await child.end()
 })

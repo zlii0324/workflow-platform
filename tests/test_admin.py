@@ -24,6 +24,11 @@ ENV = {
     "PYTHON_DOTENV_DISABLED": "1",
 }
 ADMIN = {"X-Workflow-Admin": "1"}
+DESKTOP = {"X-Workflow-Desktop": "1"}
+
+
+def bearer(token):
+    return {"Authorization": "Bearer " + token}
 
 
 class AdminSessionTests(unittest.TestCase):
@@ -50,6 +55,99 @@ class AdminSessionTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         return response.json["token"]
+
+    def desktop_login(self, login="admin", password=None):
+        response = self.client.post(
+            "/api/login", headers=DESKTOP,
+            json=dict(login=login, password=password or self.password),
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.json
+
+    def refresh(self, token, status=200):
+        response = self.client.post("/api/session/refresh", headers=bearer(token))
+        self.assertEqual(response.status_code, status)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        return response.json
+
+    def test_desktop_refresh_requires_opt_in_and_separate_credentials(self):
+        for headers in ({}, ADMIN, {**ADMIN, **DESKTOP}, {"X-Workflow-Desktop": "0"}):
+            with self.subTest(headers=headers):
+                response = self.client.post(
+                    "/api/login", headers=headers,
+                    json=dict(login="admin", password=self.password),
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn("refresh_token", response.json)
+        session = self.desktop_login()
+        refresh = session["refresh_token"]
+        self.refresh(session["token"], 401)
+        self.assertEqual(self.client.post("/api/session/refresh").status_code, 401)
+        self.assertEqual(self.client.get("/api/me", headers=bearer(refresh)).status_code, 401)
+        self.assertEqual(self.client.post("/api/logout", headers=bearer(refresh)).status_code, 401)
+        self.assertEqual(self.refresh(refresh)["user"], session["user"])
+
+    def test_refresh_slides_30_days_without_reissuing_login(self):
+        start = 1_800_000_000
+        with patch("itsdangerous.timed.TimestampSigner.get_timestamp", return_value=start) as clock:
+            original = self.desktop_login()
+            claims = self.app.tokens.loads(original["token"])
+            clock.return_value = start + 3601
+            self.assertEqual(self.client.get("/api/me", headers=bearer(original["token"])).status_code, 401)
+            clock.return_value = start + 29 * 86400
+            renewed = self.refresh(original["refresh_token"])
+            self.assertEqual(set(renewed), {"token", "refresh_token", "user"})
+            self.assertEqual(self.app.tokens.loads(renewed["token"]), claims)
+            self.assertEqual(self.app.refresh_tokens.loads(renewed["refresh_token"]), claims)
+            self.assertEqual(self.client.get("/api/me", headers=bearer(renewed["token"])).status_code, 200)
+            clock.return_value = start + 30 * 86400 + 1
+            self.refresh(original["refresh_token"], 401)
+            self.refresh(renewed["refresh_token"])
+        with self.app.db.session() as s:
+            log = self.app.db.tables["t_audit_log"]
+            self.assertEqual(s.query(log).filter_by(
+                actor_id=claims[0], target_key=claims[2], action_code="login",
+            ).count(), 1)
+
+    def test_refresh_reuses_issued_session_and_logout_revokes_all_its_tokens(self):
+        first = self.desktop_login()
+        other = self.desktop_login()
+        self.app.db.engine.dispose()
+        self.start()
+        renewed = self.refresh(first["refresh_token"])
+        response = self.client.post("/api/logout", headers=bearer(renewed["token"]))
+        self.assertEqual(response.status_code, 200)
+        for session in (first, renewed):
+            self.refresh(session["refresh_token"], 401)
+            self.assertEqual(self.client.get("/api/me", headers=bearer(session["token"])).status_code, 401)
+        self.refresh(other["refresh_token"])
+        with self.app.db.session(write=True) as s:
+            s.query(self.app.db.tables["t_audit_log"]).filter_by(action_code="login").delete()
+        self.refresh(other["refresh_token"], 401)
+
+    def test_account_invalidation_applies_to_desktop_refresh(self):
+        created = self.client.post(
+            "/api/users", headers=self.headers,
+            json=dict(login="member", password=self.password, display_name="普通用户"),
+        )
+        self.assertEqual(created.status_code, 201)
+        path = "/api/users/" + created.json["id"]
+        token = self.desktop_login("member")["refresh_token"]
+        self.refresh(token)
+        for active in (False, True):
+            self.assertEqual(self.client.post(
+                path, headers=self.headers, json=dict(is_active=active),
+            ).status_code, 200)
+            self.refresh(token, 403)
+        token = self.desktop_login("member")["refresh_token"]
+        password = secrets.token_urlsafe(24)
+        self.assertEqual(self.client.post(
+            path + "/password", headers=self.headers, json=dict(password=password),
+        ).status_code, 200)
+        self.refresh(token, 403)
+        token = self.desktop_login("member", password)["refresh_token"]
+        self.assertEqual(self.client.delete(path, headers=self.headers).status_code, 200)
+        self.refresh(token, 403)
 
     def test_restored_and_revoked_after_restart(self):
         other = {**ADMIN, "Authorization": "Bearer " + self.login()}

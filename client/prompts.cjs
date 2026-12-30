@@ -40,8 +40,11 @@ const pythonRules=`每一段 code 必须从 def execute(inputs, context): 开始
 
 // The desktop operator selects the listener at launch. This is guidance for
 // the model only, never a new resource field or a grant to run in background.
-const listenerPlan='仅当用户明确要求长期监听或持续订阅时，设计一个明确命名的监听步骤，在其描述中写清事件来源、逐条处理方式和停止条件。监听期间不会触发下游节点，每条事件的动作须在该步骤内完成。整套助手不使用桌面控制或剪贴板。凭据仅用运行时敏感输入，标记 x-sensitive=true 且无默认值，禁止填入真实凭据。普通任务保持单次执行。'
-const listenerCode='仅在明确要求长期监听的步骤中，当 context.get("long_running") 为真才循环，每轮和等待期间检查 context["stop_requested"]()，为真即停止并在 finally 中释放连接。连接和流式读取设置短超时，等待可中断，空闲不忙轮询。禁止硬编码、记录或返回凭据。普通运行只作一次有界检查并按接口返回。禁止自行派生后台进程或自动重启。仍声明 1 至 3600 秒的 timeout_seconds，不新增运行模式字段。'
+const listenerPlan='仅当用户明确要求长期监听或持续订阅且脚本需要保持连接时，设计一个明确命名的监听步骤，写清事件来源、逐条处理方式和停止条件。脚本监听期间不会触发下游节点，每条事件的动作须在该步骤内完成。长期任务不使用桌面控制或剪贴板。凭据仅用运行时敏感输入，标记 x-sensitive=true 且无默认值，禁止填入真实凭据。普通任务保持单次执行。'
+const listenerCode='定时轮询由平台调度，脚本每次只检查一次并返回，不自行循环或等待下一轮。仅在明确要求长期监听的步骤中，当 context.get("long_running") 为真才循环，每轮和等待期间检查 context["stop_requested"]()，为真即停止并在 finally 中释放连接。连接和流式读取设置短超时，等待可中断，空闲不忙轮询。禁止硬编码、记录或返回凭据。普通运行只作一次有界检查并按接口返回。禁止自行派生后台进程或自动重启。仍声明 1 至 3600 秒的 timeout_seconds，不新增运行模式字段。'
+const loopPlan=`只有明确要求定时轮询或重复执行时，才在助手的流程节点增加可选字段 "loop":{"count":0,"interval_seconds":10}。count 是总次数（1 至 10000 的整数，0 表示持续循环），interval_seconds 是每轮结束后的间隔秒数（1 至 86400 的整数）。新循环默认持续、间隔 10 秒。普通节点省略 loop，禁止用空对象占位。流程内的步骤不能设 loop。
+多个流程一起循环时，给每个成员写相同的 "loop":{"group":"g1","count":0,"interval_seconds":10}。每组至少两个流程，group 用 g1、g2 等不同编号。组内流程每轮按依赖各执行一次，全组完成后才触发组外下游。把每组视作一个节点后仍不能出现环路。独立循环省略 group。
+每轮输出按绑定传给所有下游，等下游完成后整组只等待一次。定时查邮件并分析时，只给查邮件的节点设置 loop，每次检查一次并返回当轮新邮件，分析节点依赖它并接收邮件列表，空列表跳过处理。下游不要再设独立循环或改成脚本监听，否则可能阻塞下一轮。`
 
 const ports=`仅从本轮对应层级的候选中选择可复用的资源。matches 是需求中命中的词，排序不代表可用性或执行顺序。仅凭类型相同不能断定业务用途。禁止用无关节点代替。
 resource 是候选代号。depends_on 和 bindings 中的 node 是 nodes 数组从 1 开始的整数位置。输入 i1 属于当前节点，输出 o1 属于所选前驱。显式绑定只引用直接前驱真实存在的端口，且含义匹配、类型相同或由 integer 传给 number。未确定的映射省略该项，交由本地匹配或开放为运行入参。无映射写 {}。不得写固定值、路径或画布坐标。上游 format=file 的结果可以传给下游 file 输入，save-file 由用户另选输出位置，不得绑定到已有文件。`
@@ -135,6 +138,7 @@ function instruction(kind,extra,mayAsk=true){
   if(kind==='workflow')contract.push('优先遵守输出协议。无论候选是否充足，均须在本次方案中补全缺失步骤，不询问是否创建步骤，不虚构候选。')
   if(kind==='assistant')contract.push('优先遵守输出协议。只在候选实际可复用时使用原编号。流程或步骤缺失时必须直接生成 workflow 和 step，不要求用户先建流程、先建步骤或选择候选。')
   if(!mayAsk)contract.push('本次必须直接交付完整 JSON 方案，禁止返回 question。将尚未明确的运行值定义为必填入参，禁止擅自扩大操作范围。')
+  if(kind==='assistant')contract.push(loopPlan)
   contract.push(listenerPlan,listenerCode,pythonRules)
   return contract.join('\n')
 }
@@ -169,9 +173,10 @@ function planningInstruction(kind,extra,maxSteps){
       '完整的复用格式示例（假设 '+reusable.resource+' 能独立完成示例任务，请按实际候选和需求选择，不照搬编号、内容或数量）。',
       JSON.stringify(whole),
       '每个助手或流程对象仅含 name、description、category、scenarios、tags、nodes。直接返回根对象，不加包装层。输入输出由平台推导，这两层不得输出 input_schema、output_schema、inputs、outputs。只有新步骤对象包含两个 Schema。',
-      '每个节点恰好三个字段：depends_on、bindings 和资源来源。不要附加 id、type、name、index、说明、入参或出参。复用节点的 resource 值只能是候选编号字符串。新建节点用 workflow 或 step 取代 resource，三者互斥，未选字段必须省略。'
+      '每个节点都必须有 depends_on、bindings 和资源来源。不要附加 id、type、name、index、说明、入参或出参。复用节点的 resource 值只能是候选编号字符串。新建节点用 workflow 或 step 取代 resource，三者互斥，未选字段必须省略。'
     )
   }
+  if(kind==='assistant')messages.push(loopPlan)
   messages.push(listenerPlan,'只返回本阶段的'+layers[kind]+'计划，不含 code、dependencies、capabilities、platforms 或 timeout_seconds。')
   return messages.join('\n')
 }
@@ -185,4 +190,4 @@ function implementationInstruction(extra){
     listenerCode,pythonRules
   ].join('\n')
 }
-module.exports={abilities,layers,examples,guidance,instruction,planningInstruction,implementationInstruction,listenerPlan,listenerCode}
+module.exports={abilities,layers,examples,guidance,instruction,planningInstruction,implementationInstruction,listenerPlan,listenerCode,loopPlan}

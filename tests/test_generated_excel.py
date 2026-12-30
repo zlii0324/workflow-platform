@@ -155,6 +155,21 @@ class GeneratedExcelTests(unittest.TestCase):
         app.action(dict(action="validate", **payload))
         self.assertEqual(len(app.action(dict(action="list"))), 1)
         saved = app.action(dict(action="save", generated=True, **payload))
+        if sys.platform == "linux":
+            # The model adapter targets Windows/macOS. These synthetic openpyxl
+            # examples use only portable APIs. Save portable local revisions and
+            # verify candidate filtering and the generated workflow's new links.
+            self.assertEqual(app.action(dict(action="llmCandidates", kind="step")), candidates)
+            for step in payload["generatedSteps"]:
+                self.assertEqual(set(step["platforms"]), {"windows", "macos"})
+                portable = dict(step, version="1.0.1")
+                del portable["platforms"]
+                app.action(dict(action="save", spec=portable))
+            rows = app.action(dict(action="list"))
+            self.assertEqual(len(rows), 5)
+            saved, = [r for r in rows if r["uuid"] == saved["uuid"]]
+            graph = app.action(dict(action="get", uuid=saved["uuid"], version=saved["version"]))
+            self.assertEqual([n["version"] for n in graph["nodes"]], ["1.0.1"] * 3)
         self.assertEqual(len(app.action(dict(action="llmCandidates", kind="step"))), 4)
         source, output = root / "source.xlsx", root / "output.xlsx"
         book = workbook()

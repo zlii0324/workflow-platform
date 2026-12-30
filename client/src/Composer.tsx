@@ -1,7 +1,8 @@
 import {useEffect,useRef,useState} from 'react'
 import {ArrowRight,CheckCircle2,Send,Sparkles,X} from 'lucide-react'
-import {compileGraph,type Card} from './graph.ts'
-import {key,kinds,ref,parseObject,pretty,type Kind,type Meta,type Spec} from './model.ts'
+import {RequiredMark} from './RequiredMark.tsx'
+import {compileGraph,loopScope,type Card} from './graph.ts'
+import {key,kinds,loopGroupLabel,ref,parseObject,pretty,type Kind,type Meta,type Spec} from './model.ts'
 import {generatedSummary,referencedGenerated,type Generated} from './generated.ts'
 import {useSession,type ModelProgress} from './session.tsx'
 import {AiSettingsButton} from './AiSettings.tsx'
@@ -21,7 +22,7 @@ type Patch=Generated & {
   input?:string;output?:string;code?:string;timeout?:number;confirm?:boolean;abilities?:string[];platforms?:string[]
   deps?:string;idempotent?:boolean;retries?:number;interval?:number
 }
-type Props={initialPrompt?:string;consumed?:()=>void;kind:Kind;base?:Spec;version:string;draft:{name:string;tags:string;category:string};onApply:(patch:Patch)=>void}
+type Props={initialPrompt?:string;consumed?:()=>void;kind:Kind;base?:Spec;draft:{name:string;tags:string;category:string};onApply:(patch:Patch)=>void}
 type Proposal={name:string;description:string;scenarios:string[];category?:string;tags?:string[];code?:string;nodes?:Card[]}
 type Turn={request:string;reply:string}
 const errorText=(e:unknown)=>e instanceof Error?e.message:'请求失败，请重试。'
@@ -74,7 +75,7 @@ export function Composer(props:Props){
   </>
 }
 
-function ComposerDialog({kind,base,version,draft,onApply,close,initialPrompt}:Props & {close:()=>void}){
+function ComposerDialog({kind,base,draft,onApply,close,initialPrompt}:Props & {close:()=>void}){
   const dialog=useRef<HTMLDialogElement>(null)
   const {call,refreshCatalog}=useSession()
   const step=kind==='step'
@@ -194,7 +195,7 @@ function ComposerDialog({kind,base,version,draft,onApply,close,initialPrompt}:Pr
       }
     }
     const additions=pending&&generatedSummary(pending)
-    if(!await confirmAction('应用方案到本机草稿？',(base?'将替换当前修订草稿，包括未保存的编辑。原版 v'+base.version+' 保留，保存版本后才会创建 v'+version+'。':'将替换编辑器内当前内容，不会自动运行或上传。')+(additions?'草稿将包含 '+additions+'，保存'+kinds[kind]+'版本时才会入库。':''),'校验并替换'))return
+    if(!await confirmAction('应用方案到本机草稿？','将替换当前草稿，包括未保存的编辑。不会自动运行或上传。'+(additions?'草稿将包含 '+additions+'，保存'+kinds[kind]+'时才会入库。':''),'校验并替换'))return
     fail('');wait('正在本机校验定义…');mark('')
     try{
       const scenarios=scenes.split('\n').map(v=>v.trim()).filter(Boolean)
@@ -227,8 +228,8 @@ function ComposerDialog({kind,base,version,draft,onApply,close,initialPrompt}:Pr
       <button disabled={!!busy} type="button" aria-label="关闭" onClick={()=>once(discard)}><X/></button></header>
     {settings&&<p className="composer-target">{settings.model} · {settings.endpoint}</p>}
     {base&&<div className="revision-base">
-      <strong>{base.name}</strong><span>v{base.version} → v{version}</span>
-      <p>基于已保存的版本修订。应用后替换当前草稿，原版和已有引用保持不变。</p>
+      <strong>{base.name}</strong>
+      <p>根据已保存的内容修订。应用后只替换草稿，保存时才会更新本机资源。</p>
     </div>}
     <fieldset className="composer-fields" disabled={!!busy}>
       {settings&&<div className="composer-probe">
@@ -249,7 +250,7 @@ function ComposerDialog({kind,base,version,draft,onApply,close,initialPrompt}:Pr
         </div>}
         <p className="composer-target">每次请求最多等待 {duration(preview.timeoutSeconds)}{preview.body.max_tokens&&
           <> · 输出上限 {preview.body.max_tokens.toLocaleString('zh-CN')} tokens</>}</p>
-        <p>{preview.progressive?'首次':'将'}发送历次需求、本轮补充、生成规则和管理员补充提示词。{base&&(step?'附带原版参数类型和必填信息。':'附带原版匿名节点、连接和端口映射。')}{includeSource?'':'不附带脚本源码。'}不附带业务文件、运行记录或未保存的草稿。</p>
+        <p>{preview.progressive?'首次':'将'}发送历次需求、本轮补充、生成规则和管理员补充提示词。{base&&(step?'附带原版参数类型和必填信息。':'附带原版匿名节点、连接、循环设置和端口映射。')}{includeSource?'':'不附带脚本源码。'}不附带业务文件、运行记录或未保存的草稿。</p>
         {preview.progressive&&<p>后续请求按规划结果动态生成，只发送已核对的需求、当前步骤的匿名接口约定和固定实现规则。不会回传已生成的代码或本机校验错误。</p>}
         {includeSource&&<details open className="composer-warning"><summary>将发送原版 Python 源码，请检查敏感信息</summary><pre>{base?.code}</pre></details>}
         <p className="composer-current">{prompt.trim()}</p>
@@ -277,19 +278,19 @@ function ComposerDialog({kind,base,version,draft,onApply,close,initialPrompt}:Pr
           <h3><CheckCircle2/>{base?'修订预览':'方案预览'}</h3>
           {sent.stages&&<p className="composer-stages" role="status">渐进式生成完成 · 调用模型 {sent.stages.calls} 次
             {kind==='assistant'&&<> · 新增 {sent.stages.workflows} 个流程</>} · 新增 {sent.stages.steps} 个步骤</p>}
-          {base&&<details><summary>对照原版 v{base.version} · 仅在本机查看</summary>
+          {base&&<details><summary>对照原版 · 仅在本机查看</summary>
             <p>{base.description}</p>
-            {step?<pre className="dark">{base.code}</pre>:<ol className="composer-plan">{planLabels(pretty({nodes:base.nodes}),sent.catalog).map((label,i)=><li key={i}>{label}</li>)}</ol>}
+            {step?<pre className="source-code">{base.code}</pre>:<ol className="composer-plan">{planLabels(pretty({nodes:base.nodes}),sent.catalog).map((label,i)=><li key={i}>{label}</li>)}</ol>}
             <pre>{pretty({input_schema:base.input_schema,output_schema:base.output_schema,...(step?{dependencies:base.dependencies,capabilities:base.capabilities}:{nodes:base.nodes})})}</pre>
           </details>}
-          {base&&<p className="composer-warning">{step?'核对修改后的脚本、参数、权限与依赖。应用后开启执行确认并关闭自动重试。':'请核对保留或移除的节点、连接和参数映射。改变编排后，入口参数和输出会重新计算。'}</p>}
-          <label>名称 *<input name="name" required aria-invalid={invalid==='name'} value={name} onChange={e=>setName(e.target.value)}/></label>
-          <label>功能描述 *<input name="description" required aria-invalid={invalid==='description'} value={description} onChange={e=>describe(e.target.value)}/></label>
-          <label>使用场景 *<textarea name="scenes" required aria-invalid={invalid==='scenes'} value={scenes} rows={2} onChange={e=>setScenes(e.target.value)}/></label>
-          {step?<label>Python 源码 *<textarea name="code" required aria-invalid={invalid==='code'} className="code dark" rows={9} spellCheck={false} value={code} onChange={e=>setCode(e.target.value)}/></label>:
+          {base&&<p className="composer-warning">{step?'核对修改后的脚本、参数、权限与依赖。应用后开启执行确认并关闭自动重试。':'请核对节点、连接、循环设置和参数映射。改变编排后，入口参数和输出会重新计算。'}</p>}
+          <label>名称<RequiredMark/><input name="name" required aria-invalid={invalid==='name'} value={name} onChange={e=>setName(e.target.value)}/></label>
+          <label>功能描述<RequiredMark/><input name="description" required aria-invalid={invalid==='description'} value={description} onChange={e=>describe(e.target.value)}/></label>
+          <label>使用场景<RequiredMark/><textarea name="scenes" required aria-invalid={invalid==='scenes'} value={scenes} rows={2} onChange={e=>setScenes(e.target.value)}/></label>
+          {step?<label>Python 源码<RequiredMark/><textarea name="code" required aria-invalid={invalid==='code'} className="code source-code" rows={9} spellCheck={false} value={code} onChange={e=>setCode(e.target.value)}/></label>:
             <ol className="composer-plan">{planLabels(config,sent.catalog).map((label,i)=><li key={i}>{label}</li>)}</ol>}
           {pending&&<GeneratedResources target={kind} generated={pending} library={sent.stepCatalog??[]}/>}
-          <details><summary>{step?'编辑参数、依赖与运行设置':'编辑锁定版本和映射'} · JSON</summary>
+          <details><summary>{step?'编辑参数、依赖与运行设置':'编辑节点和映射'} · JSON</summary>
             <textarea className="code" aria-label="编辑方案配置" rows={10} spellCheck={false} value={config} onChange={e=>setConfig(e.target.value)}/>
           </details>
           <p>{step?'应用后默认开启关键步骤确认，请审阅代码并在本机测试。':'未指定的输入会按同名兼容字段匹配，其余作为运行参数。应用后可继续调整画布。'}</p>
@@ -316,7 +317,7 @@ function ComposerDialog({kind,base,version,draft,onApply,close,initialPrompt}:Pr
           <label>{history.length?'补充要求并重新生成':base?'希望如何修改原版？':'描述你希望完成的任务'}
             <textarea ref={requestField} rows={3} maxLength={4000} value={prompt} onChange={e=>write(e.target.value)}
               onKeyDown={e=>sendKey(e.nativeEvent,()=>void once(inspect))}
-              placeholder={base?(step?'描述原有逻辑和要调整的部分，例如保留去空格逻辑，增加空值处理。':'说明要保留的节点以及要增加、删除或调整的操作。'):step?'例如，接收一段文本，去除首尾空格并返回结果。':'例如，先整理空格，再将英文转为大写。'}/>
+              placeholder={base?(step?'描述原有逻辑和要调整的部分，例如保留去空格逻辑，增加空值处理。':'说明要保留的节点以及要增加、删除或调整的操作。'):step?'例如，接收一段文本，去除首尾空格并返回结果。':kind==='assistant'?'例如，每隔 10 秒检查新邮件，分析本轮邮件后再等待下一轮。':'例如，先整理空格，再将英文转为大写。'}/>
           </label>
           <p>Enter 发送前核对，Shift+Enter 换行。请勿填写脚本、真实路径或业务数据。{base&&step&&!includeSource&&'当前只提供参数类型，请说明要保留的原有逻辑。'}{!step&&'优先复用本机'+(kind==='assistant'?'流程和步骤':'步骤')+'，缺失时自动补齐。'}</p>
           <footer>{!!history.length&&<button onClick={()=>once(async()=>{
@@ -339,7 +340,7 @@ function Candidates({catalog,label,prefix}:{catalog:Spec[];label:string;prefix:'
   return <div className="candidate-group">
     <strong>{label} · {catalog.length}</strong>
     <div className="composer-candidates">{catalog.map((p,i)=>
-      <span key={key(p)}><code>{prefix}{i+1}</code>{p.name} · v{p.version}</span>)}</div>
+      <span key={key(p)}><code>{prefix}{i+1}</code>{p.name}</span>)}</div>
   </div>
 }
 function previewGenerated(kind:Kind,config:string,source:Generated){
@@ -354,10 +355,10 @@ export function GeneratedResources({target,generated,library}:{target:Kind;gener
   return <div className="generated-resources">
     <p className="composer-warning">保存{kinds[target]}时将一并保存 {summary}。仅保留仍被引用的新资源。{!!generatedSteps.length&&'新步骤执行前需确认。'}</p>
     {generatedWorkflows.map(flow=><details key={key(flow)}>
-      <summary>新增流程 · {flow.name} · v{flow.version} · 查看步骤与映射</summary>
+      <summary>新增流程 · {flow.name} · 查看步骤与映射</summary>
       <p>{flow.description}</p>
       <ol className="composer-plan">{planLabels(pretty({nodes:flow.nodes}),steps).map((label,i)=><li key={i}>{label}</li>)}</ol>
-      <details><summary>查看流程定义与锁定版本</summary><pre>{pretty(flow)}</pre></details>
+      <details><summary>查看流程定义</summary><pre>{pretty(flow)}</pre></details>
     </details>)}
     <GeneratedSteps steps={generatedSteps}/>
   </div>
@@ -366,18 +367,22 @@ function GeneratedSteps({steps}:{steps:Spec[]}){
   return <div className="generated-steps">{steps.map(step=>{
     const {uuid,version,code,...definition}=step
     return <details key={key(step)}>
-      <summary>新增步骤 · {step.name} · v{version} · 查看脚本与定义</summary>
+      <summary>新增步骤 · {step.name} · 查看脚本与定义</summary>
       <p>{step.description}</p>
       <p>能力声明　{step.capabilities?.join('、')||'无'}　依赖　{step.dependencies?.map(d=>d.name+'=='+d.version).join('、')||'无'}</p>
-      <pre className="dark">{code}</pre><pre>{pretty(definition)}</pre>
+      <pre className="source-code">{code}</pre><pre>{pretty(definition)}</pre>
     </details>
   })}</div>
 }
 function planLabels(config:string,catalog:Meta[]){
   try{
-    return (parseObject(config).nodes as Card[]).map(c=>{
+    const nodes=parseObject(config).nodes as Card[]
+    const {followers}=loopScope(nodes)
+    return nodes.map(c=>{
       const name=catalog.find(v=>key(v)===key(c))?.name??'未知节点'
-      return c.id+' · '+name+' v'+c.version+' · '+(c.depends_on.length?'等待 '+c.depends_on.join('、'):'从起点开始')
+      const loop=c.loop?' · '+(c.loop.count===0?'持续循环':'执行 '+c.loop.count+' 次')+'，间隔 '+c.loop.interval_seconds+' 秒':followers.has(c.id)?' · 每轮执行':''
+      const group=c.loop?.group?' · '+loopGroupLabel(c.loop.group):''
+      return c.id+' · '+name+group+loop+' · '+(c.depends_on.length?'等待 '+c.depends_on.join('、'):'从起点开始')
     })
   }catch{return ['请检查节点定义。']}
 }

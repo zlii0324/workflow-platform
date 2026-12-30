@@ -121,7 +121,7 @@ function LocalSettingsDialog({close,onApplied}:{close:()=>void;onApplied?:()=>vo
         <div className="config-pair">{field('WF_PIP_CERT')}{field('WF_DEPENDENCY_TIMEOUT')}</div>
         <h3>AI 请求</h3>
         {field('WF_LLM_TIMEOUT_SECONDS')}
-        <p id="WF_LLM_TIMEOUT_SECONDS-help">可填 60 至 3600 秒，留空默认 {saved.defaults.WF_LLM_TIMEOUT_SECONDS} 秒。下次生成或修订时生效。登录到期会中止请求。测试连接限时 15 秒。</p>
+        <p id="WF_LLM_TIMEOUT_SECONDS-help">可填 60 至 3600 秒，留空默认 {saved.defaults.WF_LLM_TIMEOUT_SECONDS} 秒。下次生成或修订时生效。退出账号会中止请求。测试连接限时 15 秒。</p>
       </>}
     </fieldset>}
     {error&&<div role="alert" className="error">CONFIG · {error}</div>}

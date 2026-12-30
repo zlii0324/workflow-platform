@@ -253,6 +253,65 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(self.action("reader", "list"), [])
         self.assertNotIn(self.connections["reader"]["token"], json.dumps(events))
 
+    def test_shared_assistant_preserves_rounds_and_downstream_bindings(self):
+        spec = dict(self.items[-1], version="1.1.0")
+        ref = dict(self.root, version=spec["version"])
+        source = spec["nodes"][0]
+        source["loop"] = {"group": "daily", "count": 2, "interval_seconds": 1}
+        spec["nodes"].append({
+            "id": "analyze", "uuid": source["uuid"], "version": source["version"],
+            "depends_on": [source["id"]], "loop": source["loop"].copy(),
+            "bindings": {"text": spec["outputs"]["result"].copy()},
+        })
+        spec["outputs"]["result"]["node"] = "analyze"
+        self.action("author", "save", spec=spec)
+        vid = self.publish(ref)["id"]
+        self.approve()
+        info = self.action("author", "share", id=vid,
+                           user_ids=[self.user["reader"]["id"]], revoke=False)
+        self.action("author", "delegate", id=vid, revoke=False,
+                    paths=[row["path"] for row in info["paths"]])
+        self.action("reader", "download", id=vid)
+        # The first online run obtains the permit used by the offline run.
+        for offline in (False, True):
+            events = []
+            result = self.action("reader", "run", offline=offline, confirmed=True,
+                                 inputs={"text": "  test  message "}, _on_event=events.append, **ref)
+            self.assertEqual(result, {"result": "TEST MESSAGE"})
+            self.assertEqual(sum(e["status"] == "loop_wait" for e in events), 1)
+            self.assertEqual(
+                [(e["node_path"][0], e["iteration"]) for e in events
+                 if len(e["node_path"]) == 1 and e["status"] == "success"],
+                [("normalize", 1), ("analyze", 1), ("normalize", 2), ("analyze", 2)],
+            )
+
+    def test_client_replaces_signed_download_and_keeps_server_history(self):
+        step = self.items[0]
+        for version in ("1.0.0", "1.0.10"):
+            ref = dict(uuid=step["uuid"], version=version)
+            if version != "1.0.0":
+                self.action("author", "save", spec=dict(step, version=version))
+            vid = self.publish(ref)["id"]
+            self.approve()
+            self.action("author", "share", id=vid,
+                        user_ids=[self.user["reader"]["id"]], revoke=False)
+            rows = self.action("reader", "library")
+            self.assertEqual([r["version"] for r in rows], [version])
+            self.action("reader", "download", id=vid)
+            self.assertEqual([r["version"] for r in self.action("reader", "list")], [version])
+            for offline in (False, True):
+                result = self.action("reader", "run", offline=offline, confirmed=True,
+                                     inputs={"text": "  signed "}, **ref)
+                self.assertEqual(result, {"result": "signed"})
+        self.assertEqual(len(self.admin.call("resources")["items"]), 2)
+        db = self.local["reader"].db
+        with db.session() as session:
+            self.assertEqual(len(db.resources(session).list()), 1)
+            self.assertEqual(session.connection().exec_driver_sql("PRAGMA foreign_key_check").all(), [])
+            self.assertEqual(session.query(db.tables["t_resource_transfer"]).count(), 2)
+        self.assertEqual(len(list(db.root.iterdir())), 1)
+        self.assertEqual(len(list((db.home / "proofs").iterdir())), 1)
+
     def test_mixed_owners_can_only_delegate_their_own_paths(self):
         # A shared step is referenced without uploading its bytes a second time.
         step_id = self.publish({k: self.items[0][k] for k in self.root})["id"]

@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {createPortal} from 'react-dom'
+import {RequiredMark} from './RequiredMark.tsx'
 import {confirmAction} from './confirm.ts'
 import {FileInput,CheckCircle2,Plug,RotateCcw,SlidersHorizontal,X} from 'lucide-react'
 import {useSession} from './session.tsx'
@@ -124,14 +125,14 @@ function AiSettingsDialog({onChanged,hasDraft,close}:Props & {close:()=>void}){
       <p>个人设置仅用于本机当前服务器下的登录账号。{hasDraft&&'保存或恢复默认会清空当前 AI 对话和方案预览。'}</p>
       <button type="button" className="import-settings" disabled={!!busy} onClick={()=>perform('import')}><FileInput/>{busy==='import'?'正在读取…':'读取本机 OpenCode 配置'}</button>
       <fieldset disabled={!!busy} onChange={()=>{report('');fail('')}}>
-        <label>API 地址 *<input type="url" required aria-invalid={!!addressError} aria-describedby={addressError?'ai-address-error':undefined}
+        <label>API 地址<RequiredMark/><input type="url" required aria-invalid={!!addressError} aria-describedby={addressError?'ai-address-error':undefined}
             onBlur={()=>touch(old=>({...old,address:true}))} value={address} maxLength={2048} autoComplete="off" spellCheck={false}
           placeholder="https://api.example.com/v1" onChange={e=>updateAddress(e.target.value)}/></label>
         <p>支持服务根地址或完整的 /chat/completions 地址。本机可用 HTTP，远程需用 HTTPS。
           {allowed.length?'允许的远程主机为 '+allowed.join('、')+'。':'使用新远程主机前需确认。'}</p>
         {addressError&&<p id="ai-address-error" className="ai-warning" role="alert">{addressError}</p>}
         <div className="ai-model">
-          <label>模型 *<input required value={model} aria-invalid={!!modelError} aria-describedby={modelError?'ai-model-error':undefined}
+          <label>模型<RequiredMark/><input required value={model} aria-invalid={!!modelError} aria-describedby={modelError?'ai-model-error':undefined}
             onBlur={()=>touch(old=>({...old,model:true}))} maxLength={160} placeholder="填写服务提供的模型 ID" autoComplete="off"
             spellCheck={false} onChange={e=>setModel(e.target.value)}/></label>
           <label>协议<select value={profile} onChange={e=>setProfile(e.target.value as AiSettings['profile'])}>

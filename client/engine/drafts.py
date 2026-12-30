@@ -34,6 +34,8 @@ def draft(app, req):
                 )
                 .one_or_none()
             )
+            if not version and action == "draftDelete":
+                return None  # Older editors clean the draft after saving.
             ensure(version, "找不到本地原始版本")
         slot = kind + "-" + (version.id if version else "new")
         row = s.get(Draft, slot)
@@ -68,6 +70,8 @@ def draft(app, req):
                 isinstance(doc, dict) and str(UUID(doc["uuid"])) == doc["uuid"],
                 "草稿标识无效",
             )
+            # Autosave the complete canvas, including partially edited loop
+            # groups. Validate their membership on compile, debug and save.
             document = canonical(doc)
             ensure(len(document) <= 16 * 1024**2, "草稿超过 16 MB")
             if not row:

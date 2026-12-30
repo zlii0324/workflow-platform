@@ -13,6 +13,7 @@ from sqlalchemy import select
 from client.demos import NAMES, definitions, run_example
 from client.engine.debug import Control, history
 from client.engine.dependencies import available
+from client.engine.latest import compact, latest_rows, version_number
 from client.engine.runner import Runner
 from client.engine.storage import ClientDatabase
 from shared.database import now, uid
@@ -56,12 +57,18 @@ class Local:
                     )
                     publish(identity, (existing[0] if existing else uid()).encode())
         self.owner = str(UUID(identity.read_text("utf-8")))
+        # Data-only upgrade, serialized with all writes to this account.
+        with self.db.session(write=True) as session:
+            conn = session.connection()
+            if conn.exec_driver_sql("PRAGMA user_version").scalar() < 13:
+                compact(self.db.resources(session), self.owner)
+                conn.exec_driver_sql("PRAGMA user_version=13")
 
     def action(self, req, confirm=None):
         act = req["action"]
         resident = None
-        if "resident" in req:
-            choice = req["resident"]
+        loop = "loop" in req
+        if loop or "resident" in req:
             ensure(
                 act == "run" and req.get("interactive") is True
                 and isinstance(req.get("_control"), Control) and callable(confirm)
@@ -69,6 +76,10 @@ class Local:
                          "remote", "connection"}.intersection(req),
                 "常驻运行仅支持交互确认的已保存本机助手，不支持草稿、导入或调试",
             )
+        if loop:
+            ensure(req["loop"] is True and "resident" not in req, "循环运行模式无效")
+        elif "resident" in req:
+            choice = req["resident"]
             ensure(
                 isinstance(choice, dict) and set(choice) == {"uuid", "version"}
                 and all(isinstance(v, str) and v for v in choice.values()),
@@ -181,10 +192,10 @@ class Local:
                         | Origin.version_id.in_(allowed)
                     )
                 ).all())
-                return [
+                return latest_rows([
                     dict(r, origin=origins[r["id"]])
                     for r in repo.list() if r["id"] in origins
-                ]
+                ])
 
             if act in ("validate", "save") or draft_run:
                 root = req["draft"] if draft_run else req["spec"]
@@ -248,7 +259,18 @@ class Local:
                     if act == "seed"
                     else [*proposed.values(), req["spec"]]
                 )
+                current = {r["uuid"]: r for r in catalog()}
+                base = req.get("base") if act == "save" else None
+                if base:
+                    previous = current.get(root["uuid"])
+                    ensure(previous and key(previous) == key(base),
+                           "资源已更新，请重新打开后编辑")
+                    ensure(version_number(root) > version_number(previous),
+                           "请重新打开最新版后保存")
                 for spec in items:
+                    previous = current.get(spec["uuid"])
+                    ensure(not previous or version_number(spec) >= version_number(previous),
+                           "本机已有更新的资源，请刷新后使用最新版")
                     if act == "seed":
                         # Seed definitions resolve earlier items from this transaction.
                         validate(spec, resolve)
@@ -266,11 +288,12 @@ class Local:
                             )
                         )
                         s.flush()
+                compact(repo, self.owner, key(base) if base else None)
                 rows = catalog()
                 return (
                     rows
                     if act == "seed"
-                    else next(row for row in rows if row["id"] == vid)
+                    else next(row for row in rows if row["uuid"] == root["uuid"])
                 )
             if act in ("get", "inspect"):
                 ensure(
@@ -292,6 +315,13 @@ class Local:
                         name=obj["name"],
                         kind=obj["kind"],
                         root=key(obj) == key(req),
+                        origin=origin.origin_kind,
+                        hash=digest(obj),
+                        critical=bool(obj.get("confirm_required") or any(
+                            n.get("confirm_required") for n in obj.get("nodes", [])
+                        )),
+                        loops=[dict(id=n["id"], loop=n["loop"])
+                               for n in obj.get("nodes", []) if "loop" in n],
                         publisher=origin.publisher_uuid or self.owner,
                         publisher_name=origin.publisher_name,
                         capabilities=permissions,
@@ -319,14 +349,20 @@ class Local:
                 frozen[key(obj)] = obj
             if act == "export":
                 return list(frozen.values())
-            if resident:
+            if resident or loop:
                 # resolve() above has verified the origin and status of every
                 # version reachable from this exact saved assistant.
                 ensure(root["kind"] == "assistant", "仅助手支持常驻运行")
-                ensure(
-                    frozen.get(resident, {}).get("kind") == "step",
-                    "所选常驻步骤版本未被该助手引用",
-                )
+                if loop:
+                    ensure(
+                        any(n.get("loop", {}).get("count") == 0 for n in root["nodes"]),
+                        "请在助手中设置持续循环的流程",
+                    )
+                else:
+                    ensure(
+                        frozen.get(resident, {}).get("kind") == "step",
+                        "所选常驻步骤版本未被该助手引用",
+                    )
                 for obj in frozen.values():
                     for field in ("capabilities", "permissions"):
                         permissions = obj.get(field, [])
@@ -338,6 +374,17 @@ class Local:
                             "常驻助手不能使用桌面控制或剪贴板",
                         )
             ensure(req.get("confirmed") is True, "请审阅并确认执行本机脚本")
+            approved = req.get("approvedHashes")
+            hashes = {k: digest(obj) for k, obj in frozen.items()}
+            if approved is not None:
+                ensure(
+                    not draft_run and not req.get("remote") and req.get("interactive") is True
+                    and approved == list(hashes.values()),
+                    "执行范围已变化，请重新核对后运行",
+                )
+            # The desktop's one-time approval covers this immutable graph only.
+            # Record each resource once, even when multiple nodes reuse it.
+            preapproved = loop or approved is not None
             consents = {}
             for obj in frozen.values():
                 if draft_run and (obj is root or key(obj) in proposed):
@@ -347,26 +394,30 @@ class Local:
                 reason = {"imported": "first_import", "generated": "generated"}.get(
                     origin.origin_kind, "critical"
                 )
-                consents[key(obj)] = (vid, digest(obj), reason)
-                if reason != "critical":
+                sha = hashes[key(obj)]
+                consents[key(obj)] = (vid, sha)
+                if preapproved or reason != "critical":
                     s.add(
                         self.db.tables["t_run_consent"](
                             id=uid(),
                             version_id=vid,
-                            content_hash=digest(obj),
+                            content_hash=sha,
                             reason=reason,
                             decision="accepted",
                             decided_at=now(),
                         )
                     )
 
-        # All dialogs and scripts run outside write transactions. Confirmation is per node occurrence.
+        # All dialogs and scripts run outside write transactions.
         def prompt(obj, args):
             accepted = confirm is not None and confirm(obj) is True
             if draft_run and (key(obj) == key(root) or key(obj) in proposed):
                 return accepted
-            vid, sha, _ = consents[key(obj)]
+            vid, sha = consents[key(obj)]
             with self.db.session(write=True) as tx:
+                # A concurrent edit may have retired this frozen version.
+                if not tx.get(self.db.tables["t_resource_version"], vid):
+                    return accepted
                 tx.add(
                     self.db.tables["t_run_consent"](
                         id=uid(),
@@ -384,12 +435,14 @@ class Local:
             lambda u, v: frozen[(u, v)],
             confirm=prompt,
             control=req.get("_control"),
-            debug=req.get("debug"),
+            debug=dict(req.get("debug") or {}, draft=True) if draft_run else req.get("debug"),
             resident=resident,
+            loop=loop,
+            preapproved=preapproved,
             on_event=req.get("_on_event") if callable(req.get("_on_event")) else None,
         )
         result = runner.run(root, req.get("inputs", {}))
-        return {} if resident else result
+        return {} if resident or loop else result
 
 
 def ipc_progress(data):
