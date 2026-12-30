@@ -101,7 +101,7 @@ export function Residents({jobs,openLibrary}:BoardProps){
   return <main className="residents">
     <header>
       <h2><Activity size={20}/>长期运行助手</h2>
-      <span className="grow" role="status">活跃 {count} / 5</span>
+      <span className="grow" role="status">活跃任务 {count} 个</span>
       <button type="button" disabled={jobs.loading} onClick={()=>{fail('');void jobs.refresh()}}><RefreshCw/>{jobs.loading?'刷新中…':'刷新'}</button>
     </header>
     {(failure||jobs.error)&&<div className="error" role="alert">{failure||jobs.error}</div>}

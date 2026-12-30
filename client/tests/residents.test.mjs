@@ -264,22 +264,30 @@ test('正常返回、异常 EOF、失败、畸形消息和拒绝确认分别结�
   assert.doesNotMatch(JSON.stringify(publications),/private-/)
 })
 
-test('未决确认计入并发限制，超过上限不会弹窗或创建子进程',async()=>{
+test('超过 5 个助手仍可启动监听和持续循环，支持单独停止和全部停止',async()=>{
   const gate=Promise.withResolvers()
-  const {manager,start,rows,assistant,children,reviews}=setup({confirmStart:()=>gate.promise})
+  const {manager,start,rows,assistant,flow,children,reviews}=setup({confirmStart:()=>gate.promise})
   await manager.attach(alice,until())
-  const extras=Array.from({length:5},(_,i)=>({...assistant,uuid:'bot-'+i}))
-  rows.push(...extras)
-  const pending=[assistant,...extras.slice(0,4)].map(r=>start(ref(r)))
+  const listeners=Array.from({length:6},(_,i)=>resource('assistant','bot-'+i,'监听助手 '+i))
+  rows.push(...listeners)
+  const pending=Promise.all(listeners.map(r=>start(ref(r))))
   await nextTick()
-  assert.equal(reviews.length,5)
-  await assert.rejects(start(ref(extras[4])),/最多/)
+  assert.equal(reviews.length,listeners.length)
   assert.equal(children.length,0)
   gate.resolve(true)
-  await Promise.all(pending)
-  assert.equal(manager.count(),5)
+  await pending
+  assistant.nodes=[{...ref(flow),loop:{count:0,interval_seconds:10}}]
+  const loop=await start({loop:true,step:undefined})
+  assert.equal(manager.count(),7)
+  assert.deepEqual(new Set(manager.list(alice).map(job=>job.uuid)),
+    new Set([...listeners,assistant].map(r=>r.uuid)))
+  manager.stop(alice,loop)
+  const last=children.at(-1)
+  assert.deepEqual(last.writes.slice(1),[{control:'cancel'}])
+  last.close(null)
+  assert.equal(manager.count(),6)
   const pendingStop=manager.halt()
-  for(const child of children){
+  for(const child of children.slice(0,-1)){
     assert.deepEqual(child.writes.slice(1),[{control:'cancel'}])
     child.close(null)
   }

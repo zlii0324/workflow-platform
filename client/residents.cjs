@@ -242,7 +242,6 @@ function createResidents({launch,confirmStart,confirmStep,publish}){
       throw Error('请选择流程循环或一个监听步骤。')
     if(starting.has(uuid)||active().some(entry=>entry.job.uuid===uuid))
       throw Error('此助手正在运行或启动，请先停止。')
-    if(active().length+starting.size>=5)throw Error('最多同时运行 5 个长期助手，请先停止一个。')
     const generation=epoch
     const valid=()=>generation===epoch&&visible(dir)&&!closing
     starting.add(uuid)
