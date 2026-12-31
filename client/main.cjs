@@ -4,6 +4,7 @@ const {pathToFileURL} = require('node:url')
 const {spawn} = require('node:child_process')
 const {createInterface} = require('node:readline')
 const entry = path.join(__dirname, 'dist', 'index.html')
+const appIcon = path.join(__dirname, 'dist', 'app-icon.png')
 const {createWorkspace} = require('./workspace.cjs')
 const {readFileSync,existsSync,mkdirSync,copyFileSync,constants,readdirSync} = require('node:fs')
 const {parseEnv} = require('node:util')
@@ -404,7 +405,7 @@ async function closeWindow(event){
 function createWindow() {
 
   win = new BrowserWindow({width:1280,height:850,minWidth:940,minHeight:670,
-    backgroundColor:'#f5f7ff',autoHideMenuBar:true,
+    icon:appIcon,backgroundColor:'#faf9f7',autoHideMenuBar:true,
     webPreferences:{contextIsolation:true,sandbox:true,nodeIntegration:false,webSecurity:true,preload:path.join(__dirname,'preload.cjs')}})
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-navigate',e=>e.preventDefault())
@@ -416,6 +417,7 @@ function createWindow() {
 
 if(packaged&&!app.requestSingleInstanceLock())app.quit()
 else app.whenReady().then(async()=>{
+  if(process.platform==='darwin'&&!packaged)app.dock?.setIcon(appIcon)
   app.on('second-instance',()=>{if(win&&!win.isDestroyed()){win.show();win.focus()}})
   mcp=require('./mcp-service.cjs').createMcp({root,data,python,
     publish(review){

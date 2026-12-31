@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from sqlalchemy import String, UniqueConstraint, create_engine
+from sqlalchemy import String, UniqueConstraint, create_engine, inspect
 from sqlalchemy.dialects import mysql
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
@@ -222,6 +222,48 @@ class MySQLIntegrationTests(unittest.TestCase):
             len(client.get("/api/resources", headers=headers).json["items"]), len(specs)
         )
 
+    def test_direct_download_checks_nested_grants(self):
+        from client.demos.title import examples
+        from client.engine.cli import Local
+        from client.engine.sync import Remote
+
+        account = dict(login="admin", password=uuid4().hex)
+        app = create_app(self.home, account["password"])
+        self.addCleanup(app.db.engine.dispose)
+        self.assertEqual(app.db.backend, "oceanbase")
+        client = app.test_client()
+
+        def post(path, body, token="", status=200):
+            headers = {"Authorization": "Bearer " + token} if token else {}
+            reply = client.post("/api/" + path, json=body, headers=headers)
+            self.assertEqual(reply.status_code, status, (path, reply.get_json(silent=True)))
+            return reply
+
+        admin = post("login", account).json["token"]
+        member = dict(login="reader", password=uuid4().hex)
+        user = post("users", dict(member, display_name="接收人"), admin, 201).json
+        login = post("login", member).json
+        reader = login["token"]
+        specs = examples()
+        ids = post("resources", dict(items=specs), admin, 201).json["ids"]
+        for vid in ids:
+            post(f"resources/{vid}/review", dict(approved=True), admin)
+        root = f"resources/{ids[-1]}/"
+        post(root + "share", dict(user_id=user["id"]), admin)
+        paths = ["/normalize", "/normalize/trim", "/normalize/upper"]
+        post(root + "delegate", dict(paths=paths[:2]), admin)
+        post(root + "prepare", dict(direct=True), reader, 403)
+        post(root + "delegate", dict(paths=paths[2:]), admin)
+        reply = post(root + "prepare", dict(direct=True), reader)
+        self.assertEqual(reply.mimetype, "application/zip")
+        self.assertFalse((self.home / "packages").exists())
+        local = Local(self.home / "reader")
+        self.addCleanup(local.db.engine.dispose)
+        remote = Remote("http://127.0.0.1", login["public_key"], reader, user["uuid"])
+        self.assertEqual(len(remote.receive(local, reply.data, specs[-1])), len(specs))
+        post(root + "delegate", dict(paths=paths[2:], revoke=True), admin)
+        post(root + "prepare", dict(direct=True), reader, 403)
+
     def test_new_remote_store_is_not_a_client_home(self):
         from client.engine.storage import ClientDatabase
 
@@ -229,6 +271,13 @@ class MySQLIntegrationTests(unittest.TestCase):
         self.addCleanup(db.engine.dispose)
         self.assertFalse((self.home / "server.db").exists())
         with db.engine.begin() as conn:
+            # Recreate the old schema in this disposable database only. Both
+            # columns participate in a CHECK, so dropping one alone can fail.
+            kind = "CONSTRAINT" if conn.dialect.is_mariadb else "CHECK"
+            for check in inspect(conn).get_check_constraints("t_user"):
+                if "deleted_at" in check["sqltext"].lower():
+                    name = conn.dialect.identifier_preparer.quote(check["name"])
+                    conn.exec_driver_sql(f"ALTER TABLE t_user DROP {kind} {name}")
             conn.exec_driver_sql("ALTER TABLE t_user DROP COLUMN deleted_at")
         for _ in range(2):
             reopened = ob.open_database(self.home)

@@ -420,7 +420,7 @@ dialog .warning{padding:12px;border-left:4px solid currentColor;white-space:pre-
       <section>
         <h3>共享授权</h3>
         <div class="row"><select id="shareDepartment" aria-label="按部门筛选共享对象"></select><select id="shareUser" aria-label="选择用户"></select><button data-action="grant">授权</button><button data-action="revoke">撤销授权</button></div>
-        <small>授权和撤销适用于该资源的所有已审核通过版本。</small>
+        <small>授权和撤销适用于该资源所有已审核通过的版本。停用某个版本后仍可撤销已有授权。</small>
       </section>
       <section class="row between"><b>版本管理</b><button class="danger" data-action="disable">停用版本</button></section>
       <p class="error" id="feedback" role="alert"></p>
@@ -443,7 +443,7 @@ dialog .warning{padding:12px;border-left:4px solid currentColor;white-space:pre-
 const $ = id => document.getElementById(id);
 const kinds = {step:'步骤',workflow:'流程',assistant:'助手'};
 const states = {ready:'可用',disabled:'已停用',archived:'已归档',deprecated:'已弃用',
-  approved:'已通过',pending:'待审核',unreviewed:'未提交',rejected:'已驳回',active:'启用'};
+  approved:'已通过',pending:'待审核',closed:'审核已终止',unreviewed:'未提交',rejected:'已驳回',active:'启用'};
 const labels = {approve:'审核通过',reject:'驳回',grant:'授权',revoke:'撤销授权',disable:'停用版本'};
 const pages=['resources','users','departments','prompts'];
 const sessionKey='wf.admin.session';
@@ -580,11 +580,15 @@ function validate(input){
 }
 const dialogs=document.querySelectorAll('dialog form');
 const snapshots=new WeakMap();
+function snapshot(form){
+  const data=values(form);
+  return JSON.stringify(form.id==='edit'?profileFields(data):data);
+}
 function remember(form){
   clearErrors(form);
-  snapshots.set(form,JSON.stringify(values(form)));
+  snapshots.set(form,snapshot(form));
 }
-function dirty(form){return form.closest('dialog').open&&JSON.stringify(values(form))!==snapshots.get(form);}
+function dirty(form){return form.closest('dialog').open&&snapshot(form)!==snapshots.get(form);}
 for(const form of [$('entry'),...dialogs]){
   form.noValidate=true;
   for(const input of form.querySelectorAll('input:not([type=checkbox])')){
@@ -600,7 +604,7 @@ function formSubmit(id,handler){
   const form=$(id),field=form.querySelector('fieldset'),error=form.querySelector('.error');
   form.onsubmit=async event=>{
     event.preventDefault();
-    if(field.disabled||saving||$('confirmation').open)return;
+    if(field.disabled||saving||$('confirmation').open||(id==='edit'&&!dirty(form)))return;
     clearErrors(form);
     const invalid=[...form.querySelectorAll('input:not([type=checkbox])')].filter(input=>!validate(input));
     if(invalid.length){invalid[0].focus();return;}
@@ -848,7 +852,7 @@ function departmentLabel(id){
 function departmentOptions(select,current,empty,enabledOnly=false){
   select.replaceChildren(new Option(empty,''),...orderedDepartments()
     .filter(d=>!enabledOnly||d.is_active||d.id===current)
-    .map(d=>new Option(departmentLabel(d),d.id)));
+    .map(d=>new Option(departmentLabel(d.id),d.id)));
   select.value=byId(current)?current:'';
 }
 function refreshFilters(){
@@ -949,13 +953,14 @@ document.addEventListener('click',closeMenus);
 document.addEventListener('focusin',closeMenus);
 let owners=new Map(),memberCount=new Map();
 const stateKey=r=>r.is_active?'active':'disabled';
+const reviewKey=r=>r.review==='pending'&&r.status!=='ready'?'closed':r.review;
 const statusCol=['状态',96,r=>states[stateKey(r)],r=>badge(stateKey(r))];
 const columns={
   resources:[
     ['资源名称',232,r=>r.name,r=>[element('b',r.name),element('small',r.description)]],
     ['资源类型',112,r=>kinds[r.kind],r=>element('span',kinds[r.kind],'pill')],
     ['版本',100,r=>r.version],['所有者',136,r=>ownerName(r.owner)],
-    ['审核状态',112,r=>states[r.review],r=>badge(r.review)],
+    ['审核状态',112,r=>states[reviewKey(r)],r=>badge(reviewKey(r))],
     ['状态',96,r=>states[r.status],r=>badge(r.status)],
     ['操作',108,null,r=>action('查看详情',()=>openDetail(r))],
   ],
@@ -986,7 +991,7 @@ function configureColumns(){
     const label=element('label');
     label.append(checkbox('显示'+name,!hidden.has(name),visible=>{
       if(visible)hidden.delete(name);else hidden.add(name);
-      if(order===name)order='';
+      if(order===name){order='';resetPage();return;}
       render();
     }),name);
     list.append(label);
@@ -1001,7 +1006,7 @@ function filtered(){
     if(page==='users')return matches(r,$('secondaryFilter').value||$('primaryFilter').value)&&
       (!$('accountState').value||$('accountState').value===stateKey(r));
     if(page==='resources')return (!$('kind').value||r.kind===$('kind').value)&&
-      (!$('review').value||r.review===$('review').value);
+      (!$('review').value||reviewKey(r)===$('review').value);
     return true;
   });
   const value=columns[page].find(([name])=>name===order)?.[2];
@@ -1036,7 +1041,7 @@ function render(){
   const visible=columns[page].filter(([name])=>!hiddenCols[page]?.has(name));
   const list=loading?[]:filtered(),n=list.length,size=Number($('size').value);
   const total=Math.max(1,Math.ceil(n/size));
-  pageNo=Math.min(Math.max(1,pageNo),total);
+  if(!loading)pageNo=Math.min(Math.max(1,pageNo),total);
   const slice=list.slice((pageNo-1)*size,pageNo*size);
   const all=checkbox('选择本页可操作的行',false,checked=>{
     selection.clear();if(checked)for(const r of slice)if(allowed(r))selection.add(r.id);
@@ -1081,8 +1086,8 @@ function render(){
     }
     rows.append(row);
   }
-  $('position').textContent=pageNo+' / '+total;
-  $('prev').disabled=pageNo<=1;$('next').disabled=pageNo>=total;
+  $('position').textContent=loading?'—':pageNo+' / '+total;
+  $('prev').disabled=loading||pageNo<=1;$('next').disabled=loading||pageNo>=total;
   $('count').textContent=loading?'正在加载…':'共 '+n+(page==='departments'?' 个部门':page==='users'?' 位用户':' 个资源版本');
   if(loading){
     for(let i=0;i<6;i++){
@@ -1222,8 +1227,7 @@ function userActions(user){
   return actions;
 }
 function profileFields(data){
-  const login=data.login.trim(),display_name=data.display_name.trim();
-  if(!login || !display_name) throw Error('请填写账号和姓名');
+  const login=data.login.trim().toLowerCase(),display_name=data.display_name.trim();
   return {login,display_name,employee_no:data.employee_no.trim()||null,department_id:data.department_id||null};
 }
 $('add').onclick=()=>{
@@ -1246,6 +1250,9 @@ function editUser(user){
   form.elements.display_name.value=user.display_name;
   form.elements.employee_no.value=user.employee_no||'';
   departmentOptions(form.elements.department_id,user.department_id,'暂不分配',true);
+  const save=form.querySelector('button.primary');
+  save.disabled=true;
+  form.oninput=()=>{save.disabled=!dirty(form);};
   formSubmit('edit',async data=>{
     const updated=await api(userPath(user),profileFields(data));
     $('editUser').close();
@@ -1253,7 +1260,7 @@ function editUser(user){
   });
   remember($('edit'));$('editUser').showModal();
 }
-$('editUser').onclose=()=>{ $('edit').reset(); $('edit').onsubmit=null; };
+$('editUser').onclose=()=>{ $('edit').reset(); $('edit').oninput=$('edit').onsubmit=null; };
 function resetPassword(user){
   const self=user.id===adminId;
   if(user.admin && !self) return;
@@ -1291,36 +1298,45 @@ async function openDetail(resource){
   $('detailTitle').textContent=resource.name+' · '+resource.version;
   $('description').textContent=resource.description;
   $('technical').open=false;
-  $('resourceInfo').textContent=kinds[resource.kind]+' · 所有者 '+ownerName(resource.owner)+' · '+states[resource.review];
+  $('resourceInfo').textContent=kinds[resource.kind]+' · 所有者 '+ownerName(resource.owner);
   $('identity').textContent='UUID  '+resource.uuid+'\nSHA-256  '+resource.content_hash;
   $('viewer').hidden=true; $('actions').disabled=false;
   $('feedback').textContent=''; $('inspectError').replaceChildren(element('div','','skeleton'));
   if(!$('detail').open)$('detail').showModal();$('detail').scrollTop=0;
   try{
-    const {spec}=await api('resources/'+encodeURIComponent(resource.id));
+    const {spec,status,review,high_risk,shared_user_ids}=await api('resources/'+encodeURIComponent(resource.id));
     if(current!==resource) return;
+    if(resource.status!==status||resource.review!==review){
+      Object.assign(resource,{status,review});
+      selection.clear();render();
+    }
+    $('resourceInfo').textContent+=' · '+states[status]+' · '+states[reviewKey(resource)]+
+      (review==='approved'?(high_risk?' · 高风险':' · 普通风险'):'');
     const {code,...metadata}=spec;
     $('code').textContent=code||''; $('source').hidden=!code; $('source').open=!!code;
     $('spec').textContent=JSON.stringify(metadata,null,2); $('definition').open=!code;
-    $('risk').checked=!!resource.high_risk;
-    $('reviewActions').hidden=resource.review!=='pending'||resource.status!=='ready';
-    const list=users.filter(u=>u.id!==resource.owner);
+    $('risk').checked=!!high_risk;
+    $('reviewActions').hidden=reviewKey(resource)!=='pending';
+    document.querySelector('[data-action="disable"]').disabled=status!=='ready';
+    const shared=new Set(shared_user_ids);
+    const list=users.filter(u=>u.id!==resource.owner&&(!u.admin||shared.has(u.id)));
     const select=$('shareUser');
-    departmentOptions($('shareDepartment'),'','全部部门');
+    departmentOptions($('shareDepartment'),'','全部部门',true);
     $('shareDepartment').onchange=()=>{
       const filtered=list.filter(u=>matches(u,$('shareDepartment').value));
       select.replaceChildren(new Option('选择用户',''),...filtered.map(u=>
-        new Option((u.display_name||u.login)+' · '+u.login+(u.is_active?'':'（已停用）'),u.id)));
+        new Option((u.display_name||u.login)+' · '+u.login+(u.is_active?'':'（已停用）')+
+          (shared.has(u.id)?'（已授权）':''),u.id)));
       select.onchange();
     };
     select.onchange=()=>{
       const target=list.find(u=>u.id===select.value);
-      document.querySelector('[data-action="grant"]').disabled=resource.review!=='approved'||!target?.is_active;
-      document.querySelector('[data-action="revoke"]').disabled=!target;
+      const granted=shared.has(select.value);
+      document.querySelector('[data-action="grant"]').disabled=status!=='ready'||review!=='approved'||!target?.is_active||granted;
+      document.querySelector('[data-action="revoke"]').disabled=!granted;
     };
     $('shareDepartment').onchange();
     $('inspectError').textContent=''; $('viewer').hidden=false;
-    $('actions').disabled=resource.status!=='ready';
   }catch(e){if(current===resource) $('inspectError').replaceChildren(e.message,' ',action('重试',()=>openDetail(resource)));}
 }
 document.querySelectorAll('[data-action]').forEach(button=>button.onclick=async()=>{

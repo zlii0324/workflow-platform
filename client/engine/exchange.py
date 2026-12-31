@@ -187,10 +187,15 @@ def dispatch(app, req, confirm=None):
     vid = str(UUID(req["id"]))
     path = "resources/" + vid + "/"
     if action == "download":
-        entry = next(
-            (row for row in conn.call("resources")["items"] if row["id"] == vid), None
-        )
-        ensure(entry, "此版本不可见或已撤销授权")
+        # Use the selected identity to check the signed manifest. Authorization
+        # still happens on the server, including all dependencies, at prepare time.
+        if req.get("uuid") and req.get("version"):
+            entry = dict(id=vid, uuid=req["uuid"], version=req["version"])
+        else:  # Older IPC callers passed only the version ID.
+            entry = next(
+                (row for row in conn.call("resources")["items"] if row["id"] == vid), None
+            )
+            ensure(entry, "此版本不可见或已撤销授权")
         return dict(count=len(conn.download(app, entry)))
     if action == "access":
         return conn.call(path + "access")

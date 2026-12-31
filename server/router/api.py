@@ -20,6 +20,7 @@ from server.service.platform import (
     delete_user,
     edit_user,
     public,
+    public_users,
     reset_password,
 )
 from shared.database import uid
@@ -214,7 +215,7 @@ def users(p):
         if "department_id" in request.args:
             ids = departments.department_ids(p.r, request.args["department_id"])
             members = [u for u in members if u.department_id in ids]
-        return {"items": [public(p.r, u) for u in members]}
+        return {"items": public_users(p.r, members)}
     u = create_user(p.r, data())
     p.r.audit(p.user, "create", "user", u.id)
     return public(p.r, u), 201
@@ -303,7 +304,22 @@ def access(p, vid):
 def get_version(p, vid):
     v = p.r.get("resource_version", vid)
     allow(p.admin or p.owner(v), "请通过审核后的分发包下载")
-    return {"spec": p.spec(v)}
+    result = {"spec": p.spec(v)}
+    if p.admin and request.headers.get("X-Workflow-Admin") == "1":
+        # The review is per version, while a share applies across versions.
+        review = p.r.latest(vid)
+        policy = p.r.one("execution_policy", version_id=vid)
+        result.update(
+            status=v.status,
+            review=review.status if review else "unreviewed",
+            high_risk=bool(policy and policy.risk_level == "high"),
+            shared_user_ids=[
+                grant.user_id for grant in p.r.find(
+                    "resource_permission", resource_id=v.resource_id, permission_id="execute"
+                )
+            ],
+        )
+    return result
 
 
 @api.post("/api/resources/<vid>/<op>")
@@ -311,14 +327,21 @@ def get_version(p, vid):
 def manage(p, vid, op):
     app = current_app
     if op == "prepare":
-        return prepare(
+        # Existing clients expect a JSON ticket. Only opt-in clients accept a ZIP.
+        options = request.get_json(silent=True)
+        direct = isinstance(options, dict) and options.get("direct") is True
+        result = prepare(
             p,
             vid,
             app.signing_key,
             app.db.home,
             app.config["TICKET_TTL"],
             app.config["PACKAGE_TTL"],
+            direct=direct,
         )
+        if isinstance(result, bytes):
+            return Response(result, mimetype="application/zip")
+        return result
     if op == "permit":
         return permit(p, vid, app.signing_key)
     body = data()

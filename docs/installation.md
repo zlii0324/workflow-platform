@@ -51,7 +51,10 @@ curl.exe -fL --retry 3 https://www.python.org/ftp/python/3.13.13/python-3.13.13-
 
 ```powershell
 py -3.13 -m pip download --only-binary=:all: --no-deps --platform win_amd64 --python-version 313 -r client/requirements.txt pip==26.1 -d client/packages/win-wheels
+py -3.13 -m pip download --only-binary=:all: --no-deps --platform win_amd64 --python-version 313 -r client/packaging/requirements-windows.txt -d client/packages/build-wheels
 ```
+
+第二条命令单独缓存构建工具 LIEF 0.17.6。它负责将 [多尺寸图标](../client/packaging/icons/WorkflowStudio.ico) 写入应用与安装器，不会进入客户端运行时。两种 Windows 版本都需要此缓存，使用预编译界面时也一样。
 
 **仅单机版**还需下载服务端依赖和 Windows 的 `colorama`。
 
@@ -81,6 +84,13 @@ try {
 
 ### 4. 选择一个版本构建
 
+在构建机上给运行打包脚本的 Python 安装图标工具。以下命令只读取本地缓存，可断网执行。
+
+```powershell
+py -3.13 -m pip install --no-index --no-deps --find-links client/packages/build-wheels -r client/packaging/requirements-windows.txt
+if ($LASTEXITCODE -ne 0) { throw '请检查 Windows 构建工具缓存' }
+```
+
 标准版适合连接统一部署的服务，构建机无需安装服务端 Python 依赖。
 
 ```powershell
@@ -101,7 +111,7 @@ Get-FileHash .\client\out\WorkflowStudio-0.1.0-Standalone-Windows-x64.exe -Algor
 
 ### 断网构建
 
-可整目录复制已审核的 `client/packages/`，保留 `downloads/`、`win-wheels/` 和选用的 `excel-wheels/`。其中不含 npm 缓存。可在同一 Git 提交上执行步骤 3 和以下命令，另备编译好的页面和许可信息。
+可整目录复制已审核的 `client/packages/`，保留 `downloads/`、`win-wheels/`、`build-wheels/` 和选用的 `excel-wheels/`。其中不含 npm 缓存。可在同一 Git 提交上执行步骤 3 和以下命令，另备编译好的页面和许可信息。
 
 ```powershell
 npm.cmd --prefix client run build
@@ -137,6 +147,7 @@ npm --prefix client test
 ## 安装与验收
 
 - Windows 运行新生成的 EXE，按提示安装到 `%LOCALAPPDATA%\Programs\WorkflowStudio` 下的版本目录，可选创建快捷方式和立即启动。macOS 运行 PKG 后从「应用程序」打开。
+- 检查 Windows 安装器、`WorkflowStudio.exe` 和新建的桌面快捷方式的图标。macOS 在签名前将 [应用图标](../client/packaging/icons/WorkflowStudio.icns) 写入应用包的 `Contents/Resources`，在 Finder 和程序坞核对显示。
 - 安装版使用内置运行时，目标机无需预装 Python、Go 或 Node.js。首次启动前请按[连接说明](../client/README.md#连接服务端)配置终端。单机版保持 `WF_URL` 为空可独立建号。
 - 在目标设备上核对首次安装、重装、账号登录和[助手创建、运行与共享](../README.md#登录与共享验收)。新账号首次登录应进入空的「助手库」。程序与用户数据分开保存，升级前仍应完整备份。
 - 应用资源目录中有 `components.json`、`licenses/` 与包元数据。当前 Windows 安装器未使用企业证书签名，macOS 应用仅本地临时签名，安装包未经 Developer ID 签名和公证。受管终端需按组织要求验收。

@@ -10,13 +10,13 @@ dialog.mcp-dialog{width:min(680px,92vw);min-width:0;padding:20px 24px 0}
 .mcp-controls,.mcp-controls [role=group]{display:flex;gap:4px}
 .mcp-controls{justify-content:space-between;margin:12px 0 8px}
 .mcp-controls button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:var(--tint);font-weight:600}
-.mcp-dialog textarea{margin:0;height:min(224px,30vh);font:12px/1.6 Consolas,monospace;resize:vertical;background:var(--page)}
+.mcp-dialog textarea{margin:0;height:min(224px,30vh);font:12px/1.6 Consolas,monospace;resize:vertical}
 .mcp-dialog textarea+p{margin:12px 0 4px}
 .mcp-dialog .mcp-ready{display:flex;gap:6px;align-items:center;color:var(--success)}
 .mcp-ready svg{width:16px;height:16px;flex:none}
 .signin-settings{display:flex;justify-content:center;gap:12px;margin-top:12px}
 .signin-panel .signin-settings>button{margin:0;color:var(--accent);border:0}
-.mcp-dialog footer{position:sticky;bottom:0;background:#fff;margin-top:16px;padding:12px 0;border-top:1px solid var(--line)}
+.mcp-dialog footer{position:sticky;bottom:0;background:var(--paper);margin-top:16px;padding:12px 0;border-top:1px solid var(--line)}
 .mcp-dialog .error{margin:12px 0 0}
 .mcp-dialog .mcp-disable,.mcp-dialog p[role=alert]{color:var(--danger)}
 .mcp-disable:hover:enabled{background:var(--danger-bg);border-color:var(--danger)}

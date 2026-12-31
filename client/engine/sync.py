@@ -71,17 +71,28 @@ class Remote:
             with self.opener.open(req, timeout=30) as resp:
                 raw = resp.read(110 * 1024 * 1024 + 1)
                 ensure(len(raw) <= 110 * 1024 * 1024, "下载内容超过限制")
-                return raw if path == "download" else json.loads(raw)
+                if path == "download" or (
+                    path.endswith("/prepare")
+                    and resp.headers.get_content_type() == "application/zip"
+                ):
+                    return raw
+                return json.loads(raw)
         except HTTPError as exc:
             try:
                 reason = json.loads(exc.read(4096))["error"]
                 if self.token:
                     reason = reason.replace(self.token, "[redacted]")
             except (ValueError, KeyError, TypeError, AttributeError):
-                reason = "请求失败，请检查服务地址和授权"
+                reason = (
+                    "服务暂不可用，请检查内网网关和后端服务状态"
+                    if exc.code == 503 else "请求失败，请检查服务地址和授权"
+                )
             finally:
                 exc.close()
-            raise ValueError(f"服务拒绝请求 {exc.code} {reason[:300]}") from exc
+            stage = "申请执行包" if path.endswith("/prepare") else (
+                "领取执行包" if path == "download" else "服务请求"
+            )
+            raise ValueError(f"{stage}失败 {exc.code} {reason[:300]}") from exc
 
     def login(self, login, password):
         info = self.call("login", {"login": login, "password": password})
@@ -133,8 +144,9 @@ class Remote:
         )
 
     def download(self, app, entry):
-        ticket = self.call("resources/" + entry["id"] + "/prepare", {})
-        raw = self.call("download", {"ticket": ticket["ticket"]})
+        raw = self.call("resources/" + entry["id"] + "/prepare", {"direct": True})
+        if isinstance(raw, dict):  # Legacy server returned a single-use ticket.
+            raw = self.call("download", {"ticket": raw["ticket"]})
         return self.receive(app, raw, entry)
 
     def receive(self, app, raw, entry):

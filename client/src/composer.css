@@ -28,7 +28,7 @@ dialog.composer-dialog{width:min(720px,94vw);max-height:91vh;min-width:0;overflo
 .composer-history p{padding:8px 12px;background:var(--tint);border-left:2px solid var(--accent);color:var(--ink);white-space:pre-wrap}
 .composer-current{white-space:pre-wrap}
 .composer-plan{line-height:1.9;padding-left:20px;font-size:14px}
-.composer-probe{display:flex;align-items:center;gap:12px;border-radius:var(--radius);background:var(--page);padding:8px 12px}
+.composer-probe{display:flex;align-items:center;gap:12px;border-radius:var(--radius);background:var(--paper);padding:8px 12px}
 .composer-probe p{margin:0;font-size:12px}
 .composer-probe .probe-success{color:var(--success)}
 .composer-probe .probe-failed{color:var(--danger)}
@@ -54,6 +54,6 @@ dialog.composer-dialog{width:min(720px,94vw);max-height:91vh;min-width:0;overflo
 .composer-dialog[aria-busy=true] .composer-mode label{cursor:progress}
 .composer-dialog .composer-stages{margin:12px 0;padding:8px 12px;background:var(--tint);border-radius:var(--radius);color:var(--accent)}
 .composer-stages p{margin:4px 0 0;color:var(--ink)}
-.composer-progress{position:sticky;bottom:-24px;background:white;border-top:1px solid var(--line);padding:12px 0;font-variant-numeric:tabular-nums}
+.composer-progress{position:sticky;bottom:-24px;background:var(--paper);border-top:1px solid var(--line);padding:12px 0;font-variant-numeric:tabular-nums}
 .composer-progress strong{color:var(--accent)}
 .composer-progress small{margin-left:12px;color:var(--muted)}

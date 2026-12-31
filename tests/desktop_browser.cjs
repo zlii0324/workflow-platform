@@ -37,7 +37,7 @@ const electron={
   powerMonitor:new EventEmitter(),
   app:{isPackaged:false,getPath:()=>area,on(){},once:appEvents.once.bind(appEvents),whenReady:()=>({then(cb){return ready=cb()}})},
   BrowserWindow:class extends EventEmitter{
-    constructor(){super();window=this}
+    constructor(options){super();window=this;this.icon=options.icon}
     webContents={on(){},setWindowOpenHandler(){},send(channel,data){
       if(['wf:progress','wf:model-progress','wf:mcp-review','wf:mcp-refresh','wf:residents','wf:cli-progress'].includes(channel))
         void page.evaluate(([event,detail])=>window.dispatchEvent(new CustomEvent(event,{detail})),
@@ -62,6 +62,11 @@ const electron={
 }
 const btn=(name,scope=page)=>scope.getByRole('button',{name,exact:true})
 const shot=name=>shots?page.screenshot({path:path.join(shots,name+'.png'),animations:'disabled'}):Promise.resolve()
+const checkBackground=async(selector,expected)=>{
+  const actual=await page.locator(selector).first().evaluate(el=>getComputedStyle(el).backgroundColor)
+  assert.equal(actual,expected,selector)
+}
+const warmWhite='rgb(250, 249, 247)',white='rgb(255, 255, 255)'
 const confirm=()=>page.locator('.action-confirm .primary').click()
 const login=async()=>{
   await page.locator('input[name=login]').fill('admin')
@@ -242,6 +247,36 @@ async function readLocal(request){
   const result=await page.evaluate(req=>window.workflow.request(req),request)
   assert.equal(result.ok,true,result.error)
   return result.data
+}
+async function checkSharedDownload(url){
+  // Upload to the disposable server only. No local copy exists before the click.
+  const post=async(path,body,token)=>{
+    const response=await realFetch(url+'/api/'+path,{
+      method:'POST',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},
+      body:JSON.stringify(body)
+    })
+    assert(response.ok,path+' HTTP '+response.status)
+    return response.json()
+  }
+  const {token}=await post('login',{login:'admin',password})
+  const schema={type:'object',properties:{text:{type:'string',description:'标题文本'}},required:['text'],additionalProperties:false}
+  const step={kind:'step',uuid:require('node:crypto').randomUUID(),version:'1.0.0',name:'清理标题空格',
+    description:'去除标题首尾空格。',scenarios:['数据清理'],input_schema:schema,output_schema:schema,
+    code:'def execute(inputs, context): return {"text": inputs["text"].strip()}'}
+  const {ids}=await post('resources',{items:[step]},token)
+  await post('resources/'+ids[0]+'/review',{approved:true},token)
+  await post('logout',{},token)
+  const temporary=path.join(area,'server','packages')
+  fs.writeFileSync(temporary,'unavailable',{flag:'wx'})
+  await btn('共享库').click()
+  const card=page.getByRole('article',{name:step.name})
+  await btn('下载到本地',card).click()
+  await btn('确认下载').click()
+  await page.locator('main .detail').getByRole('heading',{name:step.name,exact:true}).waitFor({timeout:15000})
+  assert.equal(fs.readFileSync(temporary,'utf8'),'unavailable')
+  assert.equal((await readLocal({action:'list'})).filter(row=>row.uuid===step.uuid).length,1)
+  await shot('downloaded')
+  console.log('Shared library download and local import passed without temporary package storage')
 }
 async function checkCreationPreviews(){
   const count=modelCalls
@@ -906,6 +941,8 @@ async function checkResident(){
     await exitLoop.getByLabel('判断对象').selectOption('/text')
     await exitLoop.getByLabel('比较值').fill(exitValue)
     await btn('应用条件',exitLoop).click()
+    await checkBackground('.editor .board-scroll',warmWhite)
+    await checkBackground('.editor .card-drag',white)
     await shot('round-end-editor')
     const pick=name=>board.locator('.card-drag').filter({hasText:name}).click()
     await btn('收起节点详情',board).click()
@@ -1106,6 +1143,8 @@ async function checkResident(){
  stubGateway(url)
  vm.runInNewContext(fs.readFileSync(client+'/main.cjs','utf8'),{__dirname:client,process,require:k=>k==='electron'?electron:load(k),console})
  await ready
+ assert.equal(window.icon,path.join(client,'dist','app-icon.png'))
+ assert.ok(fs.existsSync(window.icon))
  browser=await chromium.launch({headless:true,...(chrome?{executablePath:chrome}:{channel:'chrome'})})
  page=await browser.newPage({viewport:{width:1280,height:720}})
  page.setDefaultTimeout(6000)
@@ -1147,6 +1186,15 @@ async function checkResident(){
    return route.fulfill({path:client+'/dist'+(file==='/'?'/index.html':file)})
  })
  await page.goto('http://127.0.0.1:14890/')
+ const checkLogo=async(selector,asset)=>{
+   const logo=page.locator(selector+' .brand img')
+   await logo.evaluate(img=>img.decode())
+   assert.equal(await logo.getAttribute('src'),'./'+asset)
+ }
+ await checkLogo('.signin-panel','app-icon.png')
+ await checkBackground('.signin',warmWhite)
+ await checkBackground('.signin-panel',white)
+ await checkBackground('input[name=login]',white)
  await btn('登录').click()
  await page.getByText('请输入账号',{exact:true}).waitFor()
  assert.equal(await page.evaluate(()=>document.activeElement.name),'login')
@@ -1181,13 +1229,17 @@ async function checkResident(){
  }finally{Date.now=now}
  assert.equal(await page.locator('nav button[aria-current=page]').getAttribute('title'),'助手库')
  assert.deepEqual(await readLocal({action:'list'}),[])
+ await checkLogo('nav','twin-flow.svg')
  await shot('empty')
  const blue='rgb(23, 42, 126)'
  for(const selector of ['nav','aside .create .primary']){
    assert.equal(await page.locator(selector).evaluate(el=>getComputedStyle(el).backgroundColor),blue)
  }
  const selected=page.locator('nav button[aria-current=page]')
- assert.equal(await selected.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(255, 255, 255)')
+ for(const selector of ['nav button[aria-current=page]','aside','.empty','aside .search input']){
+   await checkBackground(selector,white)
+ }
+ await checkBackground('html',warmWhite)
  assert.equal(await selected.evaluate(el=>getComputedStyle(el).color),blue)
  await checkNavigation()
  await btn('本机配置').click()
@@ -1263,6 +1315,7 @@ async function checkResident(){
  await checkPlatform()
  if(process.platform==='linux')await checkRevisions()
  await checkResident()
+ await checkSharedDownload(url)
  await btn('退出登录').click()
  await confirm()
  await btn('登录').waitFor()

@@ -157,6 +157,14 @@ class VersionStore:
 
     def load(self, uuid: str, version: str) -> dict:
         res, row = self._pair(uuid, version)
+        record = (
+            self.session.get(self.tables["t_script_file"], row.id)
+            if res.resource_type == "step" else None
+        )
+        return self._read_spec(res, row, record)
+
+    def _read_spec(self, res, row, record):
+        """Verify the same immutable bytes for both individual and batched reads."""
         folder = self.root / row.id
         manifest = folder / "manifest.json"
         if (
@@ -170,7 +178,6 @@ class VersionStore:
             if not isinstance(spec, dict) or "code" in spec:
                 raise ValueError("无效的资源清单")
             if res.resource_type == "step":
-                record = self.session.get(self.tables["t_script_file"], row.id)
                 path = folder / "main.py"
                 if (
                     not record
@@ -185,8 +192,8 @@ class VersionStore:
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise ValueError("资源文件缺失或损坏") from exc
         if (spec.get("uuid"), spec.get("version"), spec.get("kind")) != (
-            uuid,
-            version,
+            res.resource_uuid,
+            row.version_no,
             res.resource_type,
         ) or content_digest(spec) != row.content_hash:
             raise ValueError("版本完整性校验失败")

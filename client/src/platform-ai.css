@@ -9,7 +9,7 @@ dialog.platform-ai[open]{display:flex;flex-direction:column;gap:16px;width:min(8
 .platform-tools{flex-wrap:wrap;gap:4px;border-bottom:1px solid var(--line);padding-bottom:12px}
 .platform-tools button{padding:8px;min-height:36px;gap:4px;border-color:transparent}
 .platform-tools button[aria-pressed=true]{color:var(--hover);font-weight:600;background:var(--tint);border-color:var(--hover-line)}
-.platform-thread{background:var(--page);border:1px solid var(--line);border-radius:var(--radius);padding:16px;min-height:144px;max-height:36vh;overflow:auto}
+.platform-thread{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);padding:16px;min-height:144px;max-height:36vh;overflow:auto}
 .platform-thread p{margin-top:8px;white-space:pre-wrap}
 .platform-thread strong{display:block;font-size:12px;color:var(--ink)}
 .platform-thread div+div{border-top:1px solid var(--line);margin-top:12px}

@@ -196,10 +196,36 @@ class ServiceTests(unittest.TestCase):
     def test_disable(self):
         self.review()
         self.grant()
+        direct = self.call(self.entry + "prepare", {"direct": True}, self.member)
+        self.assertTrue(direct.startswith(b"PK"))
         ticket = self.call(self.entry + "prepare", {}, self.member)
         self.call("resources/" + self.ids[0] + "/disable", {}, self.admin)
         self.call("download", ticket, self.member, 403)
+        self.call(self.entry + "prepare", {"direct": True}, self.member, 403)
         self.call(self.entry + "permit", {}, self.member, 403)
+        with self.app.db.session() as session:
+            tickets = session.query(self.app.db.tables["t_download_ticket"]).all()
+            self.assertCountEqual(
+                [(bool(t.consumed_at), bool(t.revoked_at)) for t in tickets],
+                [(True, False), (False, True)],
+            )
+
+    def test_direct_download_requires_each_use_of_the_same_dependency(self):
+        assistant = self.items[-1]
+        node = assistant["nodes"][0]
+        other = dict(assistant, version="1.0.1", nodes=[node, dict(node, id="second")])
+        vid = self.call("resources", {"items": [other]}, self.admin, 201)["ids"][0]
+        self.entry = f"resources/{vid}/"
+        self.ids.append(vid)
+        self.review()
+        self.grant()
+        self.call(self.entry + "delegate", {"paths": ["/second", "/second/trim"]}, self.admin)
+        request = {"direct": True}
+        denied = self.call(self.entry + "prepare", request, self.member, 403)
+        self.assertIn("/second/upper", denied["error"])
+        self.call(self.entry + "delegate", {"path": "/second/upper"}, self.admin)
+        raw = self.call(self.entry + "prepare", request, self.member)
+        self.assertEqual(len(self.remote().receive(self.local, raw, other)), 4)
 
     def test_atomic_batch(self):
         changed = [dict(x, version="2.0.0") for x in self.items[:2]]
@@ -229,6 +255,33 @@ class ServiceTests(unittest.TestCase):
         self.call("resources", None, self.member, 403)
         new = self.call("login", dict(login="worker", password="Unit-test-only.246"))
         self.assertEqual(new["user"]["display_name"], "新姓名")
+
+    def test_user_edit_only_invalidates_sessions_and_audits_real_changes(self):
+        path = "users/" + self.actor["id"]
+        # The editor submits the whole form, even when its normalized values
+        # are unchanged. Repeating a status request must also be a no-op.
+        unchanged = dict(
+            login=" WORKER ", display_name="学员 ", employee_no="", department_id=None
+        )
+        self.assertEqual(self.call(path, unchanged, self.admin), self.actor)
+        self.call(path, {"is_active": True}, self.admin)
+        self.assertEqual(self.call("me", token=self.member)["user"], self.actor)
+        self.call(path, {"display_name": "新姓名"}, self.admin)
+        self.call("me", token=self.member, status=403)
+        self.call(path, {"is_active": False}, self.admin)
+        self.call(path, {"is_active": False}, self.admin)
+        self.call(path, {"employee_no": "007"}, self.admin)
+        self.call(path, {"is_active": True}, self.admin)
+        with closing(sqlite3.connect(self.app.db.file)) as db:
+            events = db.execute(
+                "SELECT action_code FROM t_audit_log WHERE target_type='user' "
+                "AND target_key=? ORDER BY occurred_at",
+                (self.actor["id"],),
+            )
+            self.assertEqual(
+                [event[0] for event in events],
+                ["create", "update", "disable", "update", "enable"],
+            )
 
     def test_me_and_logout_revoke_only_current_session(self):
         self.call("me", status=401)

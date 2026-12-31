@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Thread
 from unittest.mock import patch
 
+from sqlalchemy import event
 from werkzeug.serving import WSGIRequestHandler, make_server
 
 from client.demos.title import examples
@@ -17,6 +18,7 @@ from client.engine.cli import Local
 from client.engine.exchange import summary
 from client.engine.sync import Remote
 from server.app import create_app
+from shared.database import now, uid
 from shared.protocol import key
 
 
@@ -182,6 +184,165 @@ class ExchangeTests(unittest.TestCase):
         self.local["reader"].action({"action": "seed"})
         statuses = self.action("reader", "preflight", **self.root)["items"]
         self.assertTrue(all(row["status"] == "forbidden" for row in statuses))
+
+    def test_resource_visibility_is_batched_and_uses_latest_review_and_hash(self):
+        author = Remote(**self.connections["author"])
+        reader = Remote(**self.connections["reader"])
+        db = self.app.db
+
+        def listing(account):
+            queries = []
+
+            def count(conn, cursor, statement, *args):
+                if statement.startswith("SELECT"):
+                    queries.append(statement)
+
+            event.listen(db.engine, "before_cursor_execute", count)
+            try:
+                rows = account.call("resources")["items"]
+                return {r["id"]: r["review"] for r in rows}, len(queries)
+            finally:
+                event.remove(db.engine, "before_cursor_execute", count)
+
+        step = self.items[0]
+        first = author.call("resources", dict(items=[step]))["ids"][0]
+        self.approve()
+        self.admin.call(f"resources/{first}/share", dict(user_id=self.user["reader"]["id"]))
+        initial, count = listing(reader)
+        self.assertEqual(initial, {first: "approved"})
+        self.assertGreater(count, 0)
+
+        # Different states for the same resource, plus an unrelated approved step.
+        items = [dict(step, version=f"1.0.{i}") for i in range(1, 7)] + [self.items[1]]
+        second, disabled, stale, pending, rejected, unreviewed, other = author.call(
+            "resources", dict(items=items)
+        )["ids"]
+        self.admin.call(f"resources/{rejected}/review", dict(approved=False))
+        self.approve()
+        self.admin.call(f"resources/{disabled}/disable", {})
+        with db.session(write=True) as session:
+            review = db.tables["t_review"]
+            session.query(review).filter_by(version_id=stale).one().reviewed_hash = "0" * 64
+            session.query(review).filter_by(version_id=unreviewed).delete()
+            session.add(review(
+                id=uid(), version_id=pending, round_no=2, status="pending",
+                submitted_by=self.user["author"]["id"], created_at=now(),
+            ))
+
+        visible, expanded_count = listing(reader)
+        self.assertEqual(visible, {first: "approved", second: "approved"})
+        self.assertEqual(expanded_count, count)
+        for privileged in (author, self.admin):
+            self.assertEqual(listing(privileged)[0], {
+                first: "approved", second: "approved", disabled: "approved",
+                stale: "approved", pending: "pending", rejected: "rejected",
+                unreviewed: "unreviewed", other: "approved",
+            })
+
+    def test_resource_wide_grants_recheck_the_selected_version_and_account(self):
+        step = self.items[0]
+        vid = self.publish({k: step[k] for k in self.root})["id"]
+        self.approve()
+        endpoint = f"resources/{vid}/share"
+        target = dict(user_id=self.user["reader"]["id"])
+        for _ in range(2):
+            self.admin.call(endpoint, target)
+        access = self.action("author", "access", id=vid)
+        self.assertEqual([p["id"] for p in access["recipients"]], [target["user_id"]])
+
+        # A grant on the approved version must not make a later review optional.
+        next_step = dict(step, version="1.1.0")
+        self.action("author", "save", spec=next_step)
+        next_vid = self.publish({k: next_step[k] for k in self.root})["id"]
+        for status in ("pending", "rejected"):
+            if status == "rejected":
+                self.admin.call(f"resources/{next_vid}/review", dict(approved=False))
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError, "403.*审核"):
+                self.admin.call(f"resources/{next_vid}/share", target)
+        self.assertEqual([r["id"] for r in self.action("reader", "library")], [vid])
+
+        self.admin.call("users/" + target["user_id"], dict(is_active=False))
+        with self.assertRaisesRegex(ValueError, "403.*停用"):
+            self.admin.call(endpoint, target)
+        # Revocation remains possible from a disabled version and for disabled users.
+        self.admin.call(f"resources/{next_vid}/disable", {})
+        for _ in range(2):
+            self.admin.call(f"resources/{next_vid}/share", dict(target, revoke=True))
+        self.assertEqual(self.action("author", "access", id=vid)["recipients"], [])
+
+    def test_cannot_grant_to_the_resource_owner_via_single_user_api(self):
+        vid = self.publish(self.root)["id"]
+        self.approve()
+        with self.assertRaisesRegex(ValueError, "400.*所有者"):
+            self.admin.call(f"resources/{vid}/share", dict(user_id=self.user["author"]["id"]))
+        self.assertEqual(self.action("author", "access", id=vid)["recipients"], [])
+
+    def test_direct_download_survives_unavailable_package_storage(self):
+        vid = self.publish(self.root)["id"]
+        self.approve()
+        target = dict(id=vid, **self.root)
+        users = [self.user["reader"]["id"]]
+        info = self.action("author", "share", id=vid, user_ids=users, revoke=False)
+        with self.assertRaisesRegex(ValueError, "403.*依赖授权"):
+            self.action("reader", "download", **target)
+        self.action("author", "delegate", id=vid, paths=[p["path"] for p in info["paths"]], revoke=False)
+
+        # Reproduce PACKAGE_WRITE with a real loopback server and an unusable
+        # temporary package directory. The signed source files are still intact.
+        directory = self.app.db.home / "packages"
+        directory.write_bytes(b"not a directory")
+        endpoint = f"resources/{vid}/prepare"
+        reader = Remote(**self.connections["reader"])
+        with self.assertLogs("server.service.distribution", level="ERROR"):
+            with self.assertRaisesRegex(ValueError, "503.*PACKAGE_WRITE"):
+                reader.call(endpoint, {})
+        calls = []
+        request = Remote.call
+
+        def observe(conn, path, payload=None):
+            calls.append(path)
+            return request(conn, path, payload)
+
+        with patch.object(Remote, "call", observe):
+            self.assertEqual(self.action("reader", "download", **target), {"count": 4})
+        self.assertEqual(calls, [endpoint])
+        self.assertEqual(directory.read_bytes(), b"not a directory")
+        self.assertTrue(self.action("reader", "library")[0]["downloaded"])
+        db = self.app.db
+        with db.session() as session:
+            dist = session.query(db.tables["t_distribution"]).one()
+            self.assertIsNone(dist.package_key)
+            ticket = session.query(db.tables["t_download_ticket"]).one()
+            self.assertIsNotNone(ticket.consumed_at)
+            actions = session.query(db.tables["t_audit_log"]).filter_by(target_key=dist.id)
+            self.assertCountEqual([item.action_code for item in actions], ["package", "download"])
+        with self.assertRaisesRegex(ValueError, "403"):
+            reader.call("download", {"ticket": ticket.ticket_uuid})
+        with self.assertRaisesRegex(ValueError, "下载目标不匹配"):
+            self.action("reader", "download", **dict(target, version="9.9.9"))
+        self.action("author", "share", id=vid, user_ids=users, revoke=True)
+        with self.assertRaisesRegex(ValueError, "403"):
+            self.action("reader", "download", **target)
+
+    def test_direct_client_accepts_legacy_ticket_and_reports_database_failure(self):
+        from sqlalchemy.exc import OperationalError
+        from server.service.distribution import prepare
+
+        vid = self.publish(self.root)["id"]
+        self.approve()
+        with patch("server.router.api.prepare", side_effect=lambda *args, **kw: prepare(*args)):
+            self.assertEqual(self.action("author", "download", id=vid, **self.root), {"count": 4})
+        failure = OperationalError("private", {}, Exception(1205, "private"))
+        with patch("server.router.api.prepare", side_effect=failure) as call:
+            with self.assertLogs(level="ERROR") as logs:
+                with self.assertRaisesRegex(ValueError, r"申请执行包失败 503.*PACKAGE_DB · [a-f0-9-]{12}") as error:
+                    self.action("author", "download", id=vid, **self.root)
+        self.assertEqual(call.call_count, 1)
+        self.assertNotIn("private", str(logs.output))
+        log = (self.app.db.home / "logs/downloads.log").read_text("utf-8")
+        self.assertIn(str(error.exception).split(" · ")[-1].rstrip("）"), log)
+        self.assertIn("db_code=1205", log)
+        self.assertNotIn("private", log)
 
     def test_owner_paths_verified_download_and_revocation(self):
         vid = self.publish(self.root)["id"]

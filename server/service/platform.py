@@ -1,6 +1,6 @@
 import re
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from server.schema.user import changes, password
@@ -87,6 +87,22 @@ def can(r, user, action):
 
 
 def public(r, user):
+    return _profile(user, can(r, user, "manage"))
+
+
+def public_users(r, members):
+    # Resolve the same permission as can() once for the whole directory.
+    role, permission = r.t["t_user_role"], r.t["t_role_permission"]
+    stmt = (
+        select(role.user_id)
+        .join(permission, permission.role_id == role.role_id)
+        .where(permission.permission_id == "manage")
+    )
+    managers = set(r.s.scalars(stmt))
+    return [_profile(user, user.id in managers) for user in members]
+
+
+def _profile(user, admin):
     return dict(
         id=user.id,
         uuid=user.user_uuid,
@@ -95,7 +111,7 @@ def public(r, user):
         employee_no=user.employee_no,
         department_id=user.department_id,
         is_active=bool(user.is_active),
-        admin=can(r, user, "manage"),
+        admin=admin,
     )
 
 
@@ -138,26 +154,33 @@ class Platform:
         return self.repo.load(res.resource_uuid, v.version_no)
 
     def rows(self):
-        if self.admin:
-            # The admin is allowed to see every version. Fetch all latest review
-            # states in one pass instead of two extra round trips per version.
-            review = self.r.t["t_review"]
-            latest = {}
-            for vid, status in self.r.s.execute(
-                select(review.version_id, review.status).order_by(review.round_no.desc())
-            ):
-                latest.setdefault(vid, status)
-            return [
-                dict(row, review=latest.get(row["id"], "unreviewed"))
-                for row in self.repo.list()
-            ]
+        # Match visible() in a fixed number of queries, including versions
+        # the caller cannot see. Grants span the resource, reviews do not.
+        review = self.r.t["t_review"]
+        latest = {}
+        for vid, status, reviewed_hash in self.r.s.execute(
+            select(review.version_id, review.status, review.reviewed_hash)
+            .order_by(review.round_no.desc())
+        ):
+            latest.setdefault(vid, (status, reviewed_hash))
+        shared = set()
+        if not self.admin:
+            permission = self.r.t["t_resource_permission"]
+            grants = select(permission.resource_id).where(
+                permission.user_id == self.user.id,
+                permission.permission_id == "execute",
+            )
+            shared.update(self.r.s.scalars(grants))
         result = []
         for row in self.repo.list():
-            v = self.r.get("resource_version", row["id"])
-            if self.visible(v):
-                cur = self.r.latest(v.id)
-                row["review"] = cur.status if cur else "unreviewed"
-                result.append(row)
+            status, reviewed_hash = latest.get(row["id"], ("unreviewed", None))
+            if self.admin or row["owner"] == self.user.id or (
+                row["resource_id"] in shared
+                and row["status"] == "ready"
+                and status == "approved"
+                and reviewed_hash == row["content_hash"]
+            ):
+                result.append(dict(row, review=status))
         return result
 
     def upload(self, items):
@@ -234,18 +257,23 @@ class Platform:
                     updated_at=now(),
                 )
         elif op == "share":
-            allow(self.admin or self.owner(v))
+            owner_id = r.get("resource", v.resource_id).owner_id
+            allow(self.admin or self.user.id == owner_id)
             who = r.get("user", data["user_id"])
+            revoke = data.get("revoke", False)
+            if not revoke:
+                # Grants span versions. Recheck this version even on an idempotent retry.
+                ensure(who.id != owner_id, "无需向资源所有者授权")
+                allow(who.is_active and not who.deleted_at, "用户已停用或删除")
+                allow(self.approved(v), "需先完成版本审核")
             fields = dict(
                 resource_id=v.resource_id, user_id=who.id, permission_id="execute"
             )
             row = r.one("resource_permission", **fields)
-            if data.get("revoke") is True:
+            if revoke:
                 if row:
                     r.remove(row)
             elif not row:
-                allow(who.is_active and not who.deleted_at, "用户已停用或删除")
-                allow(self.approved(v), "需先完成版本审核")
                 r.add(
                     "resource_permission",
                     **fields,
@@ -254,7 +282,7 @@ class Platform:
                 )
             r.audit(
                 self.user,
-                "revoke" if data.get("revoke") is True else "share",
+                "revoke" if revoke else "share",
                 "resource_user",
                 v.resource_id + "/" + who.id,
             )
@@ -263,11 +291,17 @@ class Platform:
             allow(self.admin or self.owner(v))
             v.status = "disabled"
             v.updated_at = now()
-            for item in r.find("distribution_item", version_id=vid):
-                ticket = r.one("download_ticket", distribution_id=item.distribution_id)
-                if ticket and not (ticket.consumed_at or ticket.revoked_at):
-                    ticket.revoked_at = now()
-                    ticket.revoke_reason = "version disabled"
+            # Only outstanding tickets need revocation, not the entire history
+            # of direct downloads, which were consumed at issue time.
+            item, ticket = r.t["t_distribution_item"], r.t["t_download_ticket"]
+            batches = select(item.distribution_id).where(item.version_id == vid)
+            r.s.execute(
+                update(ticket)
+                .where(ticket.distribution_id.in_(batches),
+                       ticket.consumed_at.is_(None), ticket.revoked_at.is_(None))
+                .values(revoked_at=v.updated_at, revoke_reason="version disabled")
+                .execution_options(synchronize_session=False)
+            )
         elif op == "delegate":
             allow(self.admin or self.visible(v))
             path = data["path"]
@@ -309,43 +343,55 @@ class Platform:
         allow(can(self.r, self.user, "execute"))
         root = self.r.get("resource_version", vid)
         allow(self.visible(root))
+        rows = self.repo.distribution_rows(vid, self.user.id)
+        grants = {
+            (g.node_path, g.target_version_id): g
+            for g in self.r.find("dependency_grant", root_version_id=vid, revoked_at=None)
+        }
+        specs = {}
+
+        def resolve(uuid, version):
+            ref = (uuid, version)
+            if ref not in specs:
+                row = rows[ref]
+                allow(
+                    row.version.status == "ready" and row.status == "approved"
+                    and row.reviewed_hash == row.version.content_hash
+                    and row.offline_seconds is not None,
+                    "含未审核或已停用版本",
+                )
+                specs[ref] = self.repo.distribution_spec(row)
+            return specs[ref]
+
         items = {}
         paths = []
         limit = 604800
-        for path, spec in walk(self.spec(root), self.repo.load):
-            v = self.r.get("resource_version", self.repo.version_id(*key(spec)))
-            allow(v.status == "ready" and self.approved(v), "含未审核或已停用版本")
-            policy = self.r.get("execution_policy", v.id)
-            limit = min(limit, policy.offline_seconds)
-            res = self.r.get("resource", v.resource_id)
+        uuid = self.r.get("resource", root.resource_id).resource_uuid
+        for path, spec in walk(resolve(uuid, root.version_no), resolve):
+            row = rows[key(spec)]
+            res, v = row.resource, row.version
+            limit = min(limit, row.offline_seconds)
             gid = None
             if self.admin:
                 basis = "admin"
-            elif self.owner(v):
+            elif res.owner_id == self.user.id:
                 basis = "owner"
-            elif self.shared(v):
+            elif row.shared_with:
                 basis = "direct"
             else:
-                grant = self.r.one(
-                    "dependency_grant",
-                    root_version_id=vid,
-                    node_path=path,
-                    target_version_id=v.id,
-                    revoked_at=None,
-                )
+                grant = grants.get((path, v.id))
                 allow(
                     path and grant and grant.granted_by == res.owner_id,
                     "缺少依赖授权 " + path,
                 )
                 basis = "delegated"
                 gid = grant.id
-            owner = self.r.get("user", res.owner_id)
             entry = dict(
                 uuid=spec["uuid"],
                 version=spec["version"],
                 hash=v.content_hash,
-                owner=owner.user_uuid,
-                owner_name=owner.display_name,
+                owner=row.user_uuid,
+                owner_name=row.display_name,
             )
             items[v.id] = (entry, spec)
             if path:
@@ -375,13 +421,22 @@ def managed_user(platform, user_id, *, own_password=False):
 
 def edit_user(platform, user_id, data):
     user = managed_user(platform, user_id)
-    updates = changes(data)
-    if updates.get("department_id") not in (None, user.department_id):
+    updates = {
+        field: value
+        for field, value in changes(data).items()
+        if getattr(user, field) != value
+    }
+    # updated_at also identifies the account revision for live desktop sessions.
+    if not updates:
+        return public(platform.r, user)
+    if updates.get("department_id") is not None:
         require_department(platform.r, updates["department_id"], active=True)
     for field, value in updates.items():
         setattr(user, field, value)
     user.updated_at = now()
-    action = "update" if user.is_active else "disable"
+    action = "update"
+    if "is_active" in updates:
+        action = "enable" if user.is_active else "disable"
     platform.r.audit(platform.user, action, "user", user.id)
     return public(platform.r, user)
 

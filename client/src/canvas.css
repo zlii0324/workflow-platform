@@ -1,4 +1,4 @@
-.graph-shell{background:#fff;border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;margin-bottom:16px;--wire:var(--accent)}
+.graph-shell{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;margin-bottom:16px;--wire:var(--accent)}
 .board-tools,.board-zoom,.board-hint,.upstream,.inspector header label,.flow-card button span{display:flex;align-items:center;gap:8px}
 .board-tools{padding:12px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
 .board-tools .grow,.board-hint,.palette small,.flow-card small,.upstream{font-size:12px;color:var(--muted)}
@@ -31,14 +31,14 @@
 .cut-wire,.edit-wire{pointer-events:stroke;stroke:transparent;stroke-width:16;cursor:pointer;fill:none}
 .cut-wire:hover{stroke:#e3535666;stroke-width:10}
 .edit-wire:hover{stroke:#385cce33;stroke-width:10}
-.branch-marker{position:absolute;display:grid;place-items:center;min-height:30px;min-width:30px;transform:translate(-50%,-50%);border:1px solid var(--accent-line);background:white;color:var(--accent);border-radius:16px;padding:4px;font-size:12px}
+.branch-marker{position:absolute;display:grid;place-items:center;min-height:30px;min-width:30px;transform:translate(-50%,-50%);border:1px solid var(--accent-line);background:var(--paper);color:var(--accent);border-radius:16px;padding:4px;font-size:12px}
 .branch-marker.configured{background:var(--accent);color:white;border-color:white;box-shadow:0 0 0 1px var(--accent);padding:4px 8px}
 button.branch-marker:hover{outline:2px solid var(--hover-line);outline-offset:1px}
 button.branch-marker.configured:hover{background:var(--hover)}
 .branch-summary{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 12px;max-height:102px;overflow:auto;overflow-wrap:anywhere;padding:8px 14px;font-size:12px;border-bottom:1px solid var(--line)}
 .branch-summary span{color:var(--accent);background:var(--tint);border-radius:var(--radius);padding:4px 8px}
 .bookend{position:absolute;border-radius:var(--radius);background:var(--accent);color:white;border:1px solid var(--accent);padding:8px 12px;width:72px;height:34px;text-align:center;font-size:14px;font-weight:600}
-.bookend.end{background:white;color:var(--accent);border-color:var(--accent-line);padding-inline:4px}
+.bookend.end{background:var(--paper);color:var(--accent);border-color:var(--accent-line);padding-inline:4px}
 [data-action=end_round]{--route:var(--success);--route-bg:var(--success-bg);--route-line:var(--success-line)}
 [data-action=exit_loop]{--route:var(--warning);--route-bg:var(--warning-bg);--route-line:#f1c990}
 .round-target{position:absolute;left:15px;display:flex;align-items:center;gap:14px;font-size:13px;color:var(--muted)}
@@ -46,10 +46,10 @@ button.branch-marker.configured:hover{background:var(--hover)}
 .round-end b{display:flex;align-items:center;gap:5px;font-size:14px}
 .round-end small{font-size:12px}
 .round-end svg{width:16px;height:16px}
-button.round-end.target,button.round-end:hover:enabled{outline:3px solid var(--route-line);background:white;border-color:var(--route)}
+button.round-end.target,button.round-end:hover:enabled{outline:3px solid var(--route-line);background:var(--paper);border-color:var(--route)}
 .wire.end-round,.wire.exit-loop{stroke:var(--route);stroke-dasharray:6 4}
 .board-links .round-arrow path{fill:var(--route)}
-.round-marker{position:absolute;left:223px;transform:translate(-50%,-50%);max-width:154px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;min-height:28px;padding:5px 8px;border-radius:16px;background:white;color:var(--route);border:1px solid var(--route);font-size:12px}
+.round-marker{position:absolute;left:223px;transform:translate(-50%,-50%);max-width:154px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;min-height:28px;padding:5px 8px;border-radius:16px;background:var(--paper);color:var(--route);border:1px solid var(--route);font-size:12px}
 button.round-marker:hover,.branch-summary .round-label,.branch-route.round-route{color:var(--route);background:var(--route-bg)}
 .round-controls .branch-controls button:first-child{color:var(--route);border-color:var(--route-line);background:var(--route-bg)}
 .round-controls .branch-controls button:first-child:hover:enabled{border-color:var(--route)}
@@ -59,7 +59,7 @@ button.round-marker:hover,.branch-summary .round-label,.branch-route.round-route
 .flow-card .card-drag{width:100%;height:100%;border-radius:var(--radius);padding:12px;align-items:stretch;flex-direction:column;gap:4px;text-align:left;cursor:grab;touch-action:none}
 .flow-card .card-drag:active{cursor:grabbing}
 .preview .card-drag{cursor:pointer}
-.flow-card .card-drag:hover,.flow-card.chosen .card-drag,.flow-card.linking .card-drag{background:white;border-color:var(--wire);outline:1px solid var(--accent)}
+.flow-card .card-drag:hover,.flow-card.chosen .card-drag,.flow-card.linking .card-drag{background:var(--paper);border-color:var(--wire);outline:1px solid var(--accent)}
 .flow-card span{color:var(--wire);font-size:12px;font-weight:600}
 .flow-card span small{margin-left:auto;font-weight:400}
 .flow-card strong,.flow-card small,.flow-card span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -89,7 +89,7 @@ dialog.branch-dialog{width:min(460px,94vw);min-width:0;padding:18px 20px 0;overf
 .branch-dialog label :is(select,input){font-weight:400;min-width:0}
 .branch-dialog p{font-size:13px}
 .branch-dialog p[role=status]{color:var(--warning)}
-.branch-dialog footer{position:sticky;bottom:0;gap:8px;flex-wrap:wrap;background:white;border-top:1px solid var(--line);padding:14px 0}
+.branch-dialog footer{position:sticky;bottom:0;gap:8px;flex-wrap:wrap;background:var(--paper);border-top:1px solid var(--line);padding:14px 0}
 .branch-dialog footer .disconnect{margin-right:auto;color:var(--danger)}
 @media(max-width:420px){.branch-dialog footer button{padding-inline:8px;font-size:13px}}
 .mapping{display:grid;grid-template-columns:1.35fr 1fr;gap:24px}
@@ -103,7 +103,7 @@ dialog.branch-dialog{width:min(460px,94vw);min-width:0;padding:18px 20px 0;overf
 .flow-card .loop-tag{display:flex;align-items:center;gap:4px;color:var(--accent);background:var(--tint);padding:2px 6px;border-radius:var(--radius)}
 .flow-card .loop-tag svg{width:13px;height:13px}
 .loop-settings,.loop-settings label,.loop-settings b{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.loop-settings{margin-top:12px;column-gap:16px;padding:10px 12px;background:var(--page);border-radius:var(--radius)}
+.loop-settings{margin-top:12px;column-gap:16px;padding:10px 12px;background:var(--paper);border-radius:var(--radius)}
 .loop-settings svg{color:var(--accent)}
 .loop-settings .required-mark{color:var(--danger)}
 .loop-settings select,.loop-settings input{width:auto;margin:0;font-size:14px;padding:6px 8px}
@@ -115,11 +115,11 @@ dialog.branch-dialog{width:min(460px,94vw);min-width:0;padding:18px 20px 0;overf
 .flow-card .loop-trigger{position:absolute;top:6px;right:7px;min-height:26px;padding:3px 6px;gap:4px;font-size:12px;color:var(--accent);border-color:var(--accent-line)}
 .loop-trigger svg{width:14px;height:14px}
 .loop-trigger:hover,.loop-trigger.loop-tag{border-color:var(--hover-line);background:var(--tint)}
-.loop-popover{position:fixed;inset:auto;position-anchor:--loop-card;position-area:right;position-try-fallbacks:flip-inline;margin:8px 16px;width:304px;max-height:calc(100vh - 16px);overflow:auto;border:1px solid var(--line);border-radius:var(--surface);padding:12px 14px;color:var(--ink);background:white;box-shadow:0 6px 24px #172a7e21;user-select:text}
+.loop-popover{position:fixed;inset:auto;position-anchor:--loop-card;position-area:right;position-try-fallbacks:flip-inline;margin:8px 16px;width:304px;max-height:calc(100vh - 16px);overflow:auto;border:1px solid var(--line);border-radius:var(--surface);padding:12px 14px;color:var(--ink);background:var(--paper);box-shadow:0 6px 24px #172a7e21;user-select:text}
 .loop-popover header{margin:0 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
 .loop-popover header b{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 .loop-popover header button{min-height:26px;padding:4px;border:0;color:var(--muted)}
-.loop-popover .loop-settings{margin:0;padding:0;background:white;gap:10px}
+.loop-popover .loop-settings{margin:0;padding:0;background:var(--paper);gap:10px}
 .loop-popover .loop-settings label{width:100%;font-size:13px}
 .loop-popover .loop-settings :is(input,select){margin-left:auto;width:136px}
 .loop-popover input:invalid{border-color:var(--danger)}
@@ -146,6 +146,6 @@ dialog.branch-dialog{width:min(460px,94vw);min-width:0;padding:18px 20px 0;overf
 .flow-card.pickable .card-drag{cursor:pointer;touch-action:auto}
 .flow-card.pickable .card-drag:disabled{opacity:.55;cursor:default}
 .flow-card.pickable.picked .card-drag{background:var(--tint);border-color:var(--accent);outline:1px solid var(--accent)}
-.group-check{margin-left:auto;display:grid;place-items:center;width:18px;height:18px;border:1px solid var(--control-line);background:white;border-radius:4px}
+.group-check{margin-left:auto;display:grid;place-items:center;width:18px;height:18px;border:1px solid var(--control-line);background:var(--paper);border-radius:4px}
 .picked .group-check{color:white;background:var(--accent);border-color:var(--accent)}
 .group-check svg{width:15px;height:15px;stroke-width:3}

@@ -8,6 +8,7 @@ import os
 import platform
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -20,6 +21,7 @@ ROOT = CLIENT.parent
 OUT = CLIENT / "out"
 VERSION = json.loads((CLIENT / "package.json").read_bytes())["version"]
 IDENTIFIER = "com.workflowstudio.desktop"
+ICONS = CLIENT / "packaging/icons"
 EXCLUDE = shutil.ignore_patterns(
     "__pycache__", "*.pyc", "test", "tests", "sitecustomize.py", ".DS_Store",
     "opencode", "opencode.exe", "opencode.json", "opencode.jsonc",
@@ -295,16 +297,19 @@ def mac(work, cache, *, standalone=False):
     plist = contents / "Info.plist"
     info = plistlib.loads(plist.read_bytes())
     info.pop("ElectronAsarIntegrity", None)
+    info.pop("CFBundleIconName", None)
     info.update(
         CFBundleName="WorkflowStudio",
         CFBundleDisplayName="WorkflowStudio",
         CFBundleExecutable="WorkflowStudio",
         CFBundleIdentifier=IDENTIFIER,
+        CFBundleIconFile="WorkflowStudio.icns",
         CFBundleVersion=VERSION,
         CFBundleShortVersionString=VERSION,
     )
     plist.write_bytes(plistlib.dumps(info))
     resources = contents / "Resources"
+    shutil.copy2(ICONS / info["CFBundleIconFile"], resources)
     shutil.copy2(electron / "LICENSES.chromium.html", resources)
     site = mac_runtime(resources / "runtime", standalone)
     common(resources, site, target, cache, standalone=standalone)
@@ -343,6 +348,61 @@ def mac(work, cache, *, standalone=False):
     return package
 
 
+def windows_icon(exe):
+    """Set the shell icon before packaging the app or appending the setup ZIP."""
+    try:
+        from lief import PE
+    except ImportError as exc:
+        raise RuntimeError(
+            "Windows packaging needs LIEF. See docs/installation.md for offline setup."
+        ) from exc
+
+    ico = (ICONS / "WorkflowStudio.ico").read_bytes()
+    reserved, kind, count = struct.unpack_from("<HHH", ico)
+    if reserved or kind != 1 or not count:
+        raise ValueError("Invalid WorkflowStudio.ico")
+    binary = PE.parse(exe)
+    if not binary or binary.has_signatures:
+        raise ValueError(f"Expected an unsigned PE file before branding: {exe.name}")
+    root = binary.resources if binary.has_resources else binary.set_resources(PE.ResourceDirectory())
+    # Retain Electron's manifest, version and cursor resources. Replace only
+    # RT_ICON (3) and RT_GROUP_ICON (14), or add both to the Go installer.
+    for key in (3, 14):
+        if any(node.id == key for node in root.childs):
+            root.delete_child(key)
+    icons = root.add_child(PE.ResourceDirectory(3))
+    groups = root.add_child(PE.ResourceDirectory(14))
+
+    def add(parent, index, content):
+        data = PE.ResourceData(list(content))
+        data.id = 1033  # Same language as the original Electron icon.
+        parent.add_child(PE.ResourceDirectory(index)).add_child(data)
+
+    group = bytearray(ico[:6])
+    frames = []
+    for index in range(1, count + 1):
+        start = 6 + (index - 1) * 16
+        size, offset = struct.unpack_from("<II", ico, start + 8)
+        if not size or offset + size > len(ico):
+            raise ValueError("Truncated WorkflowStudio.ico")
+        frames.append(ico[offset : offset + size])
+        add(icons, index, frames[-1])
+        # In the PE group, a 16-bit resource ID replaces each ICO file offset.
+        group.extend(ico[start : start + 12] + struct.pack("<H", index))
+    add(groups, 1, group)
+    config = PE.Builder.config_t()
+    config.debug = config.load_configuration = config.tls = config.relocations = False
+    binary.optional_header.checksum = 0
+    output = exe.with_suffix(".branded.exe")
+    binary.write(output, config)
+    check = PE.parse(output)
+    if not check or not check.has_resources or [
+        bytes(icon.pixels) for icon in check.resources_manager.icons
+    ] != frames:
+        raise ValueError(f"Failed to embed the application icon in {exe.name}")
+    output.replace(exe)
+
+
 def windows(work, cache, ui=CLIENT, *, standalone=False):
     electron = cache / "downloads/electron-verified.zip"
     embedded = cache / "downloads/python.zip"
@@ -359,7 +419,8 @@ def windows(work, cache, ui=CLIENT, *, standalone=False):
     folder = work / "win"
     with zipfile.ZipFile(electron) as archive:
         archive.extractall(folder)
-    (folder / "electron.exe").rename(folder / "WorkflowStudio.exe")
+    application = (folder / "electron.exe").rename(folder / "WorkflowStudio.exe")
+    windows_icon(application)
     resources = folder / "resources"
     runtime = resources / "runtime"
     with zipfile.ZipFile(embedded) as archive:
@@ -404,6 +465,7 @@ def windows(work, cache, ui=CLIENT, *, standalone=False):
             "GOCACHE": str(OUT / "go-cache"),
         },
     )
+    windows_icon(stub)
     with stub.open("ab") as dest, payload.open("rb") as source:
         shutil.copyfileobj(source, dest)
     with zipfile.ZipFile(stub) as archive:

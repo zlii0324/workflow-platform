@@ -11,8 +11,8 @@ dialog.ai-settings{width:min(560px,94vw);min-width:0;max-height:calc(100vh - 36p
 .ai-settings .ai-clear{display:flex;gap:8px;align-items:center;margin-top:12px;font-weight:400;color:var(--muted)}
 .ai-clear input{margin:0;width:15px;height:15px;accent-color:var(--accent)}
 .ai-settings .ai-warning{color:var(--danger)}
-.ai-probe{padding:8px 12px;border-radius:8px;background:var(--page)}
+.ai-probe{padding:8px 12px;border-radius:8px;background:var(--paper)}
 .ai-settings .error,.ai-settings .ai-success{margin:12px 0 0}
 .ai-success{display:flex;align-items:center;gap:8px;color:var(--success);font-size:14px}
 .ai-success svg{width:16px;height:16px}
-.ai-settings footer{position:sticky;bottom:0;background:white;padding:16px 0 20px;margin:0;flex-wrap:wrap}
+.ai-settings footer{position:sticky;bottom:0;background:var(--paper);padding:16px 0 20px;margin:0;flex-wrap:wrap}

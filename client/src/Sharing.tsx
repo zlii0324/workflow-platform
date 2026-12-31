@@ -315,7 +315,7 @@ function DownloadDialog({item,close,done}:{item:RemoteItem;close:()=>void;done:(
     if(!reviewed||busy)return
     setBusy(true);fail('')
     try{
-      await call('download',{id:item.id})
+      await call('download',{id:item.id,...ref(item)})
       done()
     }catch(e){fail(message(e));setBusy(false)}
   }

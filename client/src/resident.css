@@ -5,7 +5,7 @@ nav>.resident-link .resident-count{font-weight:600;color:inherit}
 .residents header,.residents footer,.resident-dialog header{margin:0}
 .residents h2,.resident-actions{display:flex;align-items:center;gap:8px}
 .residents header span,.residents footer,.residents .resident-scope{color:var(--muted);font-size:12px}
-.resident-grid{background:white;overflow:auto;border:1px solid var(--line);border-radius:var(--radius);min-height:112px}
+.resident-grid{background:var(--paper);overflow:auto;border:1px solid var(--line);border-radius:var(--radius);min-height:112px}
 .resident-grid table{table-layout:fixed;border-collapse:separate;border-spacing:0;width:100%;min-width:846px;text-align:left;font-variant-numeric:tabular-nums}
 .resident-grid :is(td,th){height:48px;padding:8px 12px;border-bottom:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .resident-grid thead th{position:sticky;top:0;z-index:1;height:40px;background:var(--page);color:var(--muted);font-size:12px}
@@ -27,8 +27,8 @@ dialog.resident-dialog{width:min(680px,92vw);min-width:0;padding:20px 24px 0;scr
 .resident-dialog .input-field p,.resident-dialog details p{font-size:12px}
 .resident-pick{margin:12px 0}
 .resident-pick select{font-weight:400}
-.resident-dialog footer{position:sticky;bottom:0;background:white;margin-top:12px;padding:12px 0;border-top:1px solid var(--line)}
-.resident-events{list-style:none;margin:8px 0;max-height:min(38vh,320px);overflow:auto;padding:8px 12px;border-radius:var(--radius);background:var(--page);line-height:1.8}
+.resident-dialog footer{position:sticky;bottom:0;background:var(--paper);margin-top:12px;padding:12px 0;border-top:1px solid var(--line)}
+.resident-events{list-style:none;margin:8px 0;max-height:min(38vh,320px);overflow:auto;padding:8px 12px;border-radius:var(--radius);background:var(--paper);line-height:1.8}
 .resident-events li[data-status=loop_wait],.resident-grid td[data-status=loop_wait]{color:var(--accent);font-weight:600}
 .resident-grid td:is([data-no-output=true],[data-condition-unmet=true],[data-round-ended=true]){white-space:normal;font-size:12px}
 @media(max-height:760px){

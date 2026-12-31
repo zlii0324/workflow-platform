@@ -1,5 +1,5 @@
 import {createContext,useContext,useEffect,useRef,useState,type FormEvent,type ReactNode} from 'react'
-import {ArrowRight,Eye,EyeOff,RefreshCw,Workflow} from 'lucide-react'
+import {ArrowRight,Eye,EyeOff,RefreshCw} from 'lucide-react'
 
 import {RequiredMark} from './RequiredMark.tsx'
 import {OpenCodeButton} from './OpenCode.tsx'
@@ -92,7 +92,7 @@ function Login({message,onLogin,setup}:{setup:boolean;message:string;onLogin:(us
   }
   return <main className="signin">
     <form aria-busy={pending} noValidate onInput={()=>{mark('');setError('')}} onSubmit={submit} className="signin-panel" aria-labelledby="login-heading">
-      <div className="brand"><b><Workflow size={24}/></b>工作流平台</div>
+      <div className="brand"><img src="./app-icon.png" width="36" height="36" alt=""/>工作流平台</div>
       <h1 id="login-heading">{setup?'初始化本机工作区':'登录工作区'}</h1>
       <p>{setup?'首次使用，请设置本机管理员密码。登录后可在管理后台创建用户。':'请使用管理员分配的账号和密码。'}</p>
       {target&&<p className="login-target" title={target}>登录至 {target}</p>}

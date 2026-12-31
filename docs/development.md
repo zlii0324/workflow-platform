@@ -106,15 +106,17 @@
 | GET, POST | /api/resources | 当前用户可见资源。桌面提交完整 manifest 和缺失项 items，按闭包原子校验，失败回滚 |
 | GET | /api/resources/{id}/access | 返回本账号可以管理的共享对象及依赖路径 |
 | POST | /api/resources/{id}/recipients | 已审核资源所有者提交 query，匹配账号、姓名或工号，也可按部门筛选和分页 |
-| GET | /api/resources/{id} | 仅所有者与管理员可查看版本原始定义 |
+| GET | /api/resources/{id} | 仅所有者与管理员可查看版本原始定义。管理台请求还返回当前版本状态、审核结果、风险标记和资源级共享账号 ID |
 | POST | /api/resources/{id}/review | 管理员提交 approved 和 high_risk |
 | POST | /api/resources/{id}/share | 指定 user_id 或由所有者批量提交 user_ids，revoke 为 true 时撤销，对该资源的已审核版本生效 |
 | POST | /api/resources/{id}/delegate | 依赖所有者对根版本下的指定 path 或 paths 授权或撤销 |
 | POST | /api/resources/{id}/disable | 停用版本，同时撤销涉及该版本的未使用下载凭证 |
-| POST | /api/resources/{id}/prepare | 受理并确认完整调用路径，生成签名清单和一次性票据 |
+| POST | /api/resources/{id}/prepare | 检查完整调用路径，生成签名清单。提交 `{"direct":true}` 直接返回 ZIP，提交 `{}` 返回一次性票据 |
 | POST | /api/download | 提交 ticket，原用户限次领取 ZIP |
 | POST | /api/resources/{id}/permit | 为本地执行请求独立许可，普通资源可离线 7 天，任一路径含高风险资源时必须联网 |
 
-下载票据默认 5 分钟，临时包有效期 30 分钟。当前启动服务时清理过期包。普通撤权对新请求生效，紧急停用使未使用票据失效。离线期间无法及时获取撤权信号。服务端请求受理时按完整路径检查一次权限。下载时校验账号、票据状态和包摘要。执行许可与下载票据用途独立。
+新客户端用列表中选定的版本 ID 申请下载，以用户选定的 UUID、版本号校验签名清单。服务端批量读取版本、审核和授权信息，再按每条引用路径核验权限。直传模式在同一事务内签发并消费票据，记录分发、下载审计和包摘要，直接返回 `application/zip`，不在服务器保存临时 ZIP。
+
+旧客户端仍可申请票据，新客户端收到旧版服务端的 JSON 票据时会继续调用 `/api/download`。下载票据默认 5 分钟，临时包有效期 30 分钟。启动服务时清理过期包。普通撤权对新请求生效，紧急停用使未使用票据失效。离线期间无法及时获取撤权信号。执行许可与下载票据用途独立。
 
 下载客户端验证签名、目标账号、版本摘要及引用闭包后写入本地。用户只看到直接取得的根资源，受限依赖不能通过平台单独运行。原生执行无法阻止取得本机文件的用户在平台之外读取或运行代码。静态检查仅用于格式校验。

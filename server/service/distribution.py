@@ -9,7 +9,9 @@ from logging.handlers import RotatingFileHandler
 import zipfile
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from sqlalchemy import insert
 
+from server.database.oceanbase import db_error_code
 from server.service.platform import allow
 from shared.database import now, uid
 from shared.files import publish
@@ -68,6 +70,8 @@ class PackageError(Exception):
             f"cause={cause} errno={getattr(exc, 'errno', None)} "
             f"source={','.join(frames[-5:]) or '-'}"
         )
+        if code == "PACKAGE_DB":
+            self.diagnostic += f" db_code={db_error_code(exc)}"
         super().__init__(f"{msg}（{code} · {self.reference}）")
 
 
@@ -109,7 +113,7 @@ def permit(platform, vid, k):
     return signed(k, dict(**claims, scope=scope))
 
 
-def prepare(platform, vid, k, home, ttl, retention):
+def prepare(platform, vid, k, home, ttl, retention, *, direct=False):
     items, paths, _ = platform.snapshot(vid)
     mid = uid()
     body = manifest(platform, vid, items, paths)
@@ -134,7 +138,8 @@ def prepare(platform, vid, k, home, ttl, retention):
                     ),
                 )
     r = platform.r
-    package = mid + ".zip"
+    payload = blob.getvalue()
+    package = None if direct else mid + ".zip"
     expires = now(retention)
     user = platform.user
     r.add(
@@ -147,29 +152,38 @@ def prepare(platform, vid, k, home, ttl, retention):
         authorized_at=now(),
         expires_at=expires,
         package_key=package,
-        package_hash=hashlib.sha256(blob.getvalue()).hexdigest(),
+        package_hash=hashlib.sha256(payload).hexdigest(),
     )
-    for i, (entry, _) in items.items():
-        r.add(
-            "distribution_item",
-            distribution_id=mid,
-            version_id=i,
-            content_hash=entry["hash"],
+    # Insert each set in dependency order, without a network round trip per node.
+    r.s.execute(
+        insert(r.t["t_distribution_item"]),
+        [dict(distribution_id=mid, version_id=i, content_hash=entry["hash"])
+         for i, (entry, _) in items.items()],
+    )
+    if paths:
+        r.s.execute(
+            insert(r.t["t_distribution_path"]),
+            [dict(distribution_id=mid, **path) for path in paths],
         )
-    for path in paths:
-        r.add("distribution_path", distribution_id=mid, **path)
+    issued = now()
     ticket = r.add(
         "download_ticket",
         distribution_id=mid,
         ticket_uuid=uid(),
-        issued_at=now(),
+        issued_at=issued,
         valid_until=min(now(ttl), expires),
+        consumed_at=issued if direct else None,
     )
     r.audit(user, "package", "distribution", mid)
+    if direct:
+        # Issue and consume in this transaction. Nothing can be redeemed later,
+        # and the signed bytes never have to cross a filesystem or host boundary.
+        r.audit(user, "download", "distribution", mid)
+        return payload
     directory = home / "packages"
     try:
         directory.mkdir(exist_ok=True)
-        publish(directory / package, blob.getvalue())
+        publish(directory / package, payload)
     except OSError as exc:
         raise PackageError("PACKAGE_WRITE", "无法生成执行包，请管理员检查存储空间和权限后重试", mid, exc) from exc
     return {"ticket": ticket.ticket_uuid, "valid_until": ticket.valid_until}

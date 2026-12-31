@@ -49,7 +49,8 @@ def create_app(home=None, password=None, *, standalone=False):
         )
         for d in r.find("distribution", status="ready"):
             if d.expires_at <= now():
-                (app.db.home / "packages" / (d.id + ".zip")).unlink(missing_ok=True)
+                if d.package_key:
+                    (app.db.home / "packages" / (d.id + ".zip")).unlink(missing_ok=True)
                 d.status = "expired"
     app.register_blueprint(api)
 

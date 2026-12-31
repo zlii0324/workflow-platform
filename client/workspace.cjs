@@ -7,7 +7,7 @@ const localReads = new Set(['browse','history','list','get','inspect','outputFil
 const localActions = new Set([...localReads,'save','run','draftGet','draftPut','draftDelete'])
 const remoteFields = new Map([
   ['preflight',['uuid','version']], ['upload',['uuid','version','selected']],
-  ['library',[]], ['download',['id']], ['access',['id']], ['recipients',['id','query']],
+  ['library',[]], ['download',['id','uuid','version']], ['access',['id']], ['recipients',['id','query']],
   ['share',['id','user_ids','revoke']], ['delegate',['id','paths','revoke']]
 ])
 const success = data => ({ok:true,data})

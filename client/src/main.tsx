@@ -161,7 +161,7 @@ function Workspace(){
     {jobs.failure&&<div className="status-note error" role="alert">{jobs.failure}<button onClick={jobs.dismiss}>关闭</button></div>}
     {notice&&!jobs.failure&&<div className="status-note" role="status">{notice}</div>}
     {editor&&error&&<div className="status-note error" role="alert">{error}<button onClick={()=>window.dispatchEvent(new Event('workflow:refresh'))}>重试</button></div>}
-    <nav aria-label="工作区导航"><div className="brand"><b><Workflow size={20}/></b><span>工作流平台</span>
+    <nav aria-label="工作区导航"><div className="brand"><img src="./twin-flow.svg" width="28" height="28" alt=""/><span>工作流平台</span>
       <button className="collapse-nav" aria-expanded={!collapsed} aria-label={collapsed?'展开导航':'折叠导航'} title={collapsed?'展开导航':'折叠导航'} onClick={()=>collapse(!collapsed)}>{collapsed?<PanelLeftOpen/>:<PanelLeftClose/>}</button></div>
       <PlatformAI disabled={running||leaving} onCreate={(kind,prompt)=>navigate(()=>{
         leaveLibrary();showResidents(false);goShared(undefined);menu(kind);query('')

@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from sqlalchemy import event
+
 from client.demos.title import examples
 from server.app import create_app
 from server.repository.unit import Unit
@@ -61,6 +63,30 @@ class DepartmentTests(unittest.TestCase):
                 employee_no=employee_no,
             ),
             status=201,
+        )
+
+    def test_user_list_reads_permissions_in_bulk(self):
+        def listing():
+            queries = []
+
+            def count(conn, cursor, statement, *args):
+                queries.append(statement)
+
+            engine = self.app.db.engine
+            event.listen(engine, "before_cursor_execute", count)
+            try:
+                items = self.request("users")["items"]
+            finally:
+                event.remove(engine, "before_cursor_execute", count)
+            return len(queries), {u["login"]: u["admin"] for u in items}
+
+        initial, roles = listing()
+        self.assertEqual(roles, {"admin": True})
+        self.member("primary", self.root)
+        self.member("secondary", self.sub)
+        self.assertEqual(
+            listing(),
+            (initial, {"admin": True, "primary": False, "secondary": False}),
         )
 
     def test_two_levels_and_restricted_deletion(self):
