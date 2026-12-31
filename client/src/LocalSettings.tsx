@@ -1,10 +1,13 @@
 import {useEffect,useRef,useState} from 'react'
 import {createPortal} from 'react-dom'
-import {FolderOpen,Settings2,X} from 'lucide-react'
+import {FileTerminal,FolderOpen,Settings2,Terminal,X} from 'lucide-react'
 import {confirmAction} from './confirm.ts'
+import {RequiredMark} from './RequiredMark.tsx'
+import type {Paths} from './chatHistory.ts'
+import './local-settings.css'
 
 type Settings={invalid:string[];values:Record<string,string>;locked:string[];defaults:Record<string,string>}
-type Props={disabled?:boolean;onApplied?:()=>void}
+type Props={disabled?:boolean;onApplied?:()=>void;scope?:'login'|'admin'|'cli'}
 const labels:Record<string,string>={
   WF_URL:'登录服务地址',WF_PUBLIC_KEY:'服务签名公钥',WF_OUTPUT_DIR:'脚本输出目录',
   WF_WHEELHOUSE:'本机 Wheel 目录',WF_PIP_INDEX_URL:'内网 pip 镜像',WF_PIP_CERT:'内部 CA 证书',WF_DEPENDENCY_TIMEOUT:'依赖准备超时（秒）',
@@ -17,11 +20,12 @@ async function invoke<T>(action:string,fields:object={}){
   if(!result.ok)throw Error(result.error)
   return result.data
 }
-export function LocalSettingsButton({disabled,onApplied}:Props){
+export function LocalSettingsButton({disabled,onApplied,scope='login'}:Props){
   const [open,show]=useState(false)
   return <>
     <button type="button" title="本机配置" className="config-trigger" onClick={()=>show(true)} disabled={disabled}><Settings2/>本机配置</button>
-    {open&&createPortal(<LocalSettingsDialog close={()=>show(false)} onApplied={onApplied}/>,document.body)}
+    {open&&createPortal(<LocalSettingsDialog key={scope} close={()=>show(false)} onApplied={onApplied}
+      cliOnly={scope==='cli'} showCliTab={scope==='admin'}/>,document.body)}
   </>
 }
 
@@ -39,25 +43,33 @@ function check(name:string,text:string){
   }
   return ''
 }
-function LocalSettingsDialog({close,onApplied}:{close:()=>void;onApplied?:()=>void}){
+type DialogProps={close:()=>void;onApplied?:()=>void;cliOnly?:boolean;showCliTab?:boolean}
+export function LocalSettingsDialog({close,onApplied,cliOnly=false,showCliTab=false}:DialogProps){
   const dialog=useRef<HTMLDialogElement>(null)
+  const [cli,setCli]=useState(cliOnly)
   const [saved,setSaved]=useState<Settings>(),[form,set]=useState<Record<string,string>>({})
   const [busy,wait]=useState('read'),[error,fail]=useState('')
   const [invalid,mark]=useState<Record<string,string>>({}),[touched,touch]=useState<string[]>([])
-  const changes=Object.fromEntries(Object.entries(form).filter(([k,v])=>saved?.values[k]!==v.trim()||(touched.includes(k)&&saved?.invalid.includes(k))))
+  const changes=Object.fromEntries(Object.entries(form).filter(([k,v])=>saved?.values[k]!==(cli?v:v.trim())||(touched.includes(k)&&saved?.invalid.includes(k))))
   const dirty=Object.keys(changes).length>0
   const admin=Object.hasOwn(form,'WF_OUTPUT_DIR')
-  async function read(){
-    wait('read');fail('')
+  async function read(next=cli){
+    wait('read');fail('');setCli(next)
+    setSaved(undefined);set({});mark({});touch([])
     try{
-      const data=await invoke<Settings>('localSettings')
+      const data:Settings=next
+        ?{values:await invoke<Paths>('cliPaths'),invalid:[],locked:[],defaults:{}}
+        :await invoke<Settings>('localSettings')
       setSaved(data);set(data.values)
     }catch(e){fail(String(e))}
     finally{wait('')}
   }
   useEffect(()=>{dialog.current?.showModal();void read()},[])
-  async function leave(){
-    if(!busy&&(!dirty||await confirmAction('放弃本机配置修改？','未保存的设置将丢失。','放弃修改')))close()
+  async function leave(next?:boolean){
+    if(busy||next===cli)return
+    if(dirty&&!await confirmAction('放弃本机配置修改？','未保存的设置将丢失。','放弃修改'))return
+    if(next===undefined)close()
+    else await read(next)
   }
   function change(k:string,v:string){
     if(!touched.includes(k))touch(old=>[...old,k])
@@ -67,7 +79,7 @@ function LocalSettingsDialog({close,onApplied}:{close:()=>void;onApplied?:()=>vo
   async function pick(field:string){
     wait(field);fail('')
     try{
-      const next=await invoke<string|null>('localSettingsPick',{field})
+      const next=await invoke<string|null>(cli?'cliBrowse':'localSettingsPick',{field})
       if(next)change(field,next)
     }catch(e){fail(String(e))}
     finally{wait('')}
@@ -80,15 +92,36 @@ function LocalSettingsDialog({close,onApplied}:{close:()=>void;onApplied?:()=>vo
     if(first){dialog.current?.querySelector<HTMLInputElement>('#'+first)?.focus();return}
     wait('save');fail('')
     try{
-      const result=await invoke<{cancelled?:boolean;reconnect?:boolean}>('localSettingsSave',{changes})
-      if(result.cancelled)return
-      if(result.reconnect){window.location.reload();return}
+      if(cli){
+        const {directory,executable}=form
+        await invoke<Paths>('cliSavePaths',{directory,executable})
+      }else{
+        const result=await invoke<{cancelled?:boolean;reconnect?:boolean}>('localSettingsSave',{changes})
+        if(result.cancelled)return
+        if(result.reconnect){window.location.reload();return}
+      }
       close();onApplied?.()
     }catch(e){
       fail(String(e))
       const field=Object.keys(changes).find(k=>String(e).includes(k))
       if(field)requestAnimationFrame(()=>dialog.current?.querySelector<HTMLInputElement>('#'+field)?.focus())
     }finally{wait('')}
+  }
+  function cliPath(name:keyof Paths){
+    const program=name==='executable'
+    const label=program?'OpenCode 程序':'工作目录'
+    return <div className="config-field" key={name}>
+      <label htmlFor={'cli-'+name}>{label}<RequiredMark/></label>
+      <div>
+        <input id={'cli-'+name} title={form[name]} value={form[name]} readOnly
+          placeholder={program?'请选择可信的 OpenCode 可执行文件':'请选择本机项目目录'}/>
+        {form[name]&&<button type="button" aria-label={'清空'+label} title={'清空'+label} onClick={()=>change(name,'')}><X/></button>}
+        <button type="button" onClick={()=>pick(name)}>
+          {program?<FileTerminal/>:<FolderOpen/>}{busy===name?'选择中…':program?'选择程序':'选择目录'}
+        </button>
+      </div>
+      {program&&<p>支持 OpenCode 1.x 和 2.x。Windows 请直接选择 opencode.exe。</p>}
+    </div>
   }
   function field(k:string){
     const locked=saved?.locked.includes(k)
@@ -106,9 +139,20 @@ function LocalSettingsDialog({close,onApplied}:{close:()=>void;onApplied?:()=>vo
     </div>
   }
   return <dialog ref={dialog} className="device-settings" aria-label="本机配置" onCancel={e=>{e.preventDefault();void leave()}}>
-    <header><h2 className="grow">本机配置</h2><button aria-label="关闭本机配置" disabled={!!busy} onClick={leave}><X/></button></header>
+    <header><h2 className="grow">本机配置</h2><button aria-label="关闭本机配置" disabled={!!busy} onClick={()=>leave()}><X/></button></header>
+    {showCliTab&&!cliOnly&&<div role="group" aria-label="配置类别" className="config-tabs">
+      <button type="button" aria-pressed={!cli} disabled={!!busy} onClick={()=>leave(false)}><Settings2/>常规</button>
+      <button type="button" aria-pressed={cli} disabled={!!busy} onClick={()=>leave(true)}><Terminal/>OpenCode CLI</button>
+    </div>}
     {busy==='read'&&<div className="skeleton" role="status">正在读取本机配置…</div>}
-    {saved&&<fieldset aria-busy={!!busy} disabled={!!busy}>
+    {saved&&cli&&<fieldset className="config-cli" aria-busy={!!busy} disabled={!!busy}>
+      {cliOnly&&<h3><Terminal/>OpenCode CLI</h3>}
+      <p>平台 AI 将使用当前账号选择的程序和目录。两项都设置好后即可执行任务。</p>
+      {cliPath('executable')}
+      {cliPath('directory')}
+      <p>请选择可信的项目。OpenCode 可能加载项目配置，并按已有权限读写工作目录之外的文件。</p>
+    </fieldset>}
+    {saved&&!cli&&<fieldset aria-busy={!!busy} disabled={!!busy}>
       <h3>服务连接</h3>
       <p>地址留空时使用 {saved.defaults.WF_URL}。公钥留空时信任登录服务返回的公钥。</p>
       {field('WF_URL')}{field('WF_PUBLIC_KEY')}
@@ -126,10 +170,10 @@ function LocalSettingsDialog({close,onApplied}:{close:()=>void;onApplied?:()=>vo
     </fieldset>}
     {error&&<div role="alert" className="error">CONFIG · {error}</div>}
     <footer>
-      <small className="grow">{dirty?('有 '+Object.keys(changes).length+' 项修改'):'修改服务地址或公钥后需重新登录'}</small>
-      <button disabled={!!busy} onClick={leave}>取消</button>
+      <small className="grow">{dirty?('有 '+Object.keys(changes).length+' 项修改'):cli?'路径仅保存在本机，保存后立即生效':'修改服务地址或公钥后需重新登录'}</small>
+      <button disabled={!!busy} onClick={()=>leave()}>取消</button>
       {saved?<button className="primary" disabled={!!busy||!dirty} onClick={apply}>{busy==='save'?'应用中…':'保存并应用'}</button>:
-        <button disabled={!!busy} onClick={read}>重试</button>}
+        <button disabled={!!busy} onClick={()=>read()}>重试</button>}
     </footer>
   </dialog>
 }

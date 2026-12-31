@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto'
 import {tmpdir} from 'node:os'
 import {setImmediate as settle} from 'node:timers/promises'
 import {createWorkspace} from '../workspace.cjs'
+import {readActions} from '../reader.cjs'
 import llm from '../llm.cjs'
 
 const alice = {uuid:'08e82bec-6167-4c85-9e4a-308ae30d0738',login:'alice',is_active:true}
@@ -352,6 +353,156 @@ test('打开本地库仅做一次在线校验，详情只能取自当前可见�
   assert.deepEqual((await request({action:'browse',uuid:'hidden',version:'1.0.0'})).data,{items:rows,error:'文件损坏'})
   assert.equal(http.filter(x=>x.url.endsWith('/me')).length,1)
   assert.deepEqual((await request({action:'browse',kind:'assistant'})).data,{items:rows})
+})
+
+test('正则校验只接受表达式，登录后离线走本机只读引擎，不向 MCP 开放',async()=>{
+  let external
+  const received=[]
+  const {request,http,state,sent}=setup({
+    mcp:{bind(access){external=access}},
+    dispatchEngine:async(req,dir)=>{
+      received.push({req,dir})
+      return req.pattern==='('?{ok:false,error:'正则表达式无效'}:{ok:true,data:true}
+    }
+  })
+  const action='validateRegex'
+  assert(readActions.has(action))
+  const valid={action,pattern:'📝'.repeat(1024)}
+  assert.equal((await request(valid)).code,'AUTH_REQUIRED')
+  await request(login)
+  state.offline=true
+  assert.equal((await external(valid,new AbortController().signal)).code,'AUTH_REQUIRED')
+  for(const invalid of [{action},{action,pattern:''},{action,pattern:['a']},
+    {action,pattern:'📝'.repeat(1025)},{...valid,output:'邮件内容'}]){
+    assert.equal((await request(invalid)).ok,false)
+  }
+  assert.equal(received.length,0)
+  assert.deepEqual(await request(valid),{ok:true,data:true})
+  assert.deepEqual(await request({action,pattern:'('}),{ok:false,error:'正则表达式无效'})
+  assert.deepEqual(received.map(r=>r.req),[valid,{action,pattern:'('}])
+  assert.ok(received.every(r=>path.basename(r.dir)===alice.uuid))
+  assert.equal(sent.length,0)
+  assert.equal(http.length,1)
+})
+
+test('退出后丢弃未完成的正则校验结果',async()=>{
+  const result=Promise.withResolvers()
+  const {request}=setup({dispatchEngine:()=>result.promise})
+  await request(login)
+  const pending=request({action:'validateRegex',pattern:'正文'})
+  await request({action:'logout'})
+  result.resolve({ok:true,data:true})
+  assert.equal((await pending).code,'AUTH_REQUIRED')
+})
+
+test('浏览时一并取回空分类，单独 list 和 MCP 查询仍只返回资源',async()=>{
+  const item={uuid:'visible',version:'1.0.0',kind:'step'}
+  const catalog={items:[item],categories:['暂未使用']}
+  let external
+  const {request}=setup({
+    mcp:{bind(access){external=access}},
+    send:async req=>{
+      assert.equal(req.action==='list'||req.action==='get',true)
+      return {ok:true,data:req.action==='get'?item:req.includeCategories?catalog:catalog.items}
+    }
+  })
+  await request(login)
+  assert.deepEqual((await request({action:'browse',kind:'assistant'})).data,catalog)
+  assert.deepEqual((await request({action:'browse',kind:'step'})).data,{...catalog,detail:item})
+  assert.deepEqual((await request({action:'list'})).data,catalog.items)
+  assert.deepEqual((await external({action:'list',includeCategories:true},new AbortController().signal)).data,catalog.items)
+})
+
+test('分类操作只允许本机已登录的账号，离线可写，核对删除范围并过滤附加字段',async()=>{
+  const catalog={items:[],categories:['月报']}
+  const requests=[]
+  let external
+  const {request,state}=setup({
+    mcp:{bind(access){external=access}},
+    send:async(req,dir)=>{requests.push({req,dir});return {ok:true,data:catalog}}
+  })
+  const ref={uuid:'item',version:'1.0.0'}
+  const extra={connection:{token:'other'},dir:'other',spec:{code:'anything'}}
+  const create={action:'categoryCreate',name:' 月报 ',...extra}
+  const remove={action:'categoryDelete',name:'月报',expected:[{...ref,...extra}],...extra}
+  assert.equal((await request(create)).code,'AUTH_REQUIRED')
+  await request(login)
+  for(const req of [create,remove])assert.equal((await external(req,new AbortController().signal)).code,'AUTH_REQUIRED')
+  state.offline=true
+  assert.equal((await request({...create,name:' '})).ok,false)
+  assert.equal((await request({...remove,expected:undefined})).ok,false)
+  assert.equal((await request({...remove,expected:[null]})).ok,false)
+  assert.deepEqual((await request(create)).data,catalog)
+  assert.deepEqual((await request(remove)).data,catalog)
+  assert.deepEqual(requests.map(x=>x.req),[
+    {action:'categoryCreate',name:'月报'},
+    {action:'categoryDelete',name:'月报',expected:[ref]}
+  ])
+  assert.ok(requests.every(x=>path.basename(x.dir)===alice.uuid))
+})
+
+test('分类写入防连点，跨账号的迟到结果会被丢弃',async()=>{
+  const started=Promise.withResolvers(),reply=Promise.withResolvers()
+  const {request,state}=setup({send:async req=>{started.resolve(req);return reply.promise}})
+  await request(login)
+  const remove={action:'categoryDelete',name:'月报',expected:[]}
+  const result=request(remove)
+  assert.deepEqual(await started.promise,remove)
+  assert.equal((await request(remove)).code,'BUSY')
+  assert.equal((await request({action:'categoryCreate',name:'月报'})).code,'BUSY')
+  await request({action:'logout'})
+  state.user=bob
+  await request({...login,login:bob.login})
+  reply.resolve({ok:true,data:{items:[],categories:['私人分类']}})
+  assert.equal((await result).code,'AUTH_REQUIRED')
+})
+
+test('删除资源仅向当前账号本地库发送明确选定的版本，拒绝外部和重复请求',async()=>{
+  const started=Promise.withResolvers(),reply=Promise.withResolvers()
+  let external
+  const {request,state}=setup({
+    mcp:{bind(access){external=access}},
+    send:async(req,dir)=>{started.resolve({req,dir});return reply.promise}
+  })
+  const remove={action:'resourceDelete',uuid:randomUUID(),version:'1.0.0'}
+  assert.equal((await request(remove)).code,'AUTH_REQUIRED')
+  await request(login)
+  assert.equal((await external(remove,new AbortController().signal)).code,'AUTH_REQUIRED')
+  state.offline=true
+  assert.equal((await request({...remove,version:undefined})).ok,false)
+  assert.equal((await request({...remove,uuid:' '})).ok,false)
+  const pending=request({...remove,dir:'other',connection:{token:'other'},force:true,remote:true})
+  const {req,dir}=await started.promise
+  assert.deepEqual(req,remove)
+  assert.equal(path.basename(dir),alice.uuid)
+  assert.equal((await request(remove)).code,'BUSY')
+  assert.equal((await request({action:'categoryDelete',name:'月报',expected:[]})).code,'BUSY')
+  reply.resolve({ok:true,data:null})
+  assert.deepEqual(await pending,{ok:true,data:null})
+})
+
+test('运行中的长期助手及监听步骤不能删除，等待启动和停止期间也不可删除',async()=>{
+  const job={uuid:randomUUID(),step:{uuid:randomUUID()},version:'1.0.0'}
+  const starting=Promise.withResolvers(),started=Promise.withResolvers()
+  const {request,sent}=setup({residents:{
+    attach(){},list(dir){assert.equal(path.basename(dir),alice.uuid);return [job]},
+    start(){starting.resolve();return started.promise}
+  }})
+  await request(login)
+  const remove=uuid=>request({action:'resourceDelete',uuid,version:'1.0.1'})
+  const launch=request({action:'residentStart',uuid:job.uuid})
+  await starting.promise
+  assert.equal((await remove(job.uuid)).code,'BUSY')
+  started.resolve()
+  await launch
+  for(const status of ['starting','running','waiting','exiting','stopping']){
+    job.status=status
+    for(const uuid of [job.uuid,job.step.uuid])assert.match((await remove(uuid)).error,/长期运行助手/)
+  }
+  assert.equal(sent.length,0)
+  assert.ok((await remove(randomUUID())).ok)
+  job.status='stopped'
+  assert.ok((await remove(job.uuid)).ok)
 })
 
 test('只合并同一账号同时发起的读取校验，后续请求和写入独立校验',async()=>{

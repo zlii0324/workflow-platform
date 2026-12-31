@@ -11,7 +11,35 @@ from unittest.mock import patch
 from client.demos.title import EXPECTED, INPUTS, examples
 from client.engine.cli import Local
 from client.engine.debug import Control
-from client.engine.runner import Runner, RunnerError
+from client.engine.runner import Runner, RunnerError, _matches
+from shared.branch_regex import compile_pattern
+
+
+class RegexTests(unittest.TestCase):
+    def test_nested_output_is_searched_as_is(self):
+        rule = dict(op="regex", path="/state/subject", value=r"(?i)order\s*#\d+")
+        subject = "回复：Order #842（已发货）"
+        output = {"state": {"subject": subject}}
+        self.assertTrue(_matches(rule, output))
+        self.assertFalse(_matches(dict(rule, value="(?i)^order"), output))
+        self.assertTrue(_matches(dict(rule, value=" "), output))
+        self.assertEqual(output["state"]["subject"], subject)
+        self.assertTrue(_matches(dict(rule, value="^$"), {"state": {"subject": ""}}))
+        for state in ({}, {"subject": None}, {"subject": 0}, {"subject": ["Order #842"]}):
+            self.assertFalse(_matches(dict(rule, value=".*"), {"state": state}))
+
+    def test_regex_is_bounded_and_does_not_echo_bad_input(self):
+        self.assertTrue(compile_pattern("测" * 1024).search("测" * 1024))
+        self.assertIsNone(compile_pattern("(a+)+$").search("a" * 100000 + "!"))
+        with self.assertRaisesRegex(ValueError, "正则表达式") as failure:
+            compile_pattern("[private")
+        self.assertNotIn("private", str(failure.exception))
+
+    def test_missing_re2_does_not_disable_older_conditions(self):
+        with patch.dict("sys.modules", re2=None):
+            self.assertTrue(_matches(dict(op="eq", path="/status", value="ok"), {"status": "ok"}))
+            with self.assertRaisesRegex(ValueError, "google-re2"):
+                compile_pattern("ok")
 
 
 class WorkflowLoopTests(unittest.TestCase):
@@ -59,6 +87,34 @@ class WorkflowLoopTests(unittest.TestCase):
             )
         finally:
             timeout.cancel()
+
+    def test_regex_routes_mail_through_a_join_and_exits(self):
+        self.first["code"] = '''def execute(inputs, context):
+    if context["node_path"][0] == "normalize":
+        return {"result": ["newsletter", "", "回复：订单 #842", "quit"][context["iteration"] - 1]}
+    if context["node_path"][0] == "report" and inputs["text"] != "回复：订单 #842":
+        raise ValueError("Incorrect mail packet at the join")
+    return {"result": inputs["text"]}
+'''
+        self.node["end_round"] = dict(op="regex", path="/result", value=r"^$|订单")
+        self.node["exit_loop"] = dict(op="regex", path="/result", value=r"(?i)^quit$")
+        analyze = self.append("analyze", "normalize")
+        analyze["conditions"] = {"normalize": dict(op="regex", path="/result", value=r"订单\s*#\d+")}
+        self.append("index", "normalize")["conditions"] = {"normalize": dict(op="always")}
+        self.append("report", "analyze")["depends_on"].append("index")
+        self.bot["outputs"]["result"]["node"] = "report"
+        self.save()
+        self.assertEqual(self.run_bot(), {})
+
+        def rounds(name, status):
+            return [e["iteration"] for e in self.events if e["node_path"] == [name] and e["status"] == status]
+
+        self.assertEqual(rounds("index", "success"), [1, 3])
+        self.assertEqual(rounds("analyze", "success"), [3])
+        self.assertEqual(rounds("report", "success"), [3])
+        self.assertEqual([e["iteration"] for e in self.events
+                          if e["status"] == "loop_wait" and e.get("round_ended")], [2, 3])
+        self.assertEqual(rounds("normalize", "loop_exit"), [4])
 
     def test_empty_workflow_restarts_at_its_first_step_after_interval(self):
         self.node["loop"]["count"] = 2

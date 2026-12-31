@@ -10,6 +10,17 @@ test('空工作区没有预设分类，未分类和旧占位值不会进入建�
   assert(!matchesResource(items[1],'general'))
 })
 
+test('独立新增的空分类跨库可选，分类数量只统计当前库',()=>{
+  const saved=['日报','季度复盘','general',' ']
+  const items=[{category:'日报'},{category:'收件箱'},{}]
+  assert.deepEqual(new Set(categoryOptions(items,saved)),new Set(['日报','季度复盘','收件箱']))
+  const groups=new Map(groupByCategory(items,saved))
+  assert.deepEqual(groups.get('季度复盘'),[])
+  assert.deepEqual(groups.get('日报'),[items[0]])
+  assert.deepEqual(groups.get(''),[items[2]])
+  assert(!groups.has('general'))
+})
+
 test('分类按用户填写的名称保存，保留大小写和内部空格，不重命名或合并别名',()=>{
   const names=['通用','GENERAL','Outlook','outlook','与 Outlook 交互','钉钉','DingTalk','财务   对账']
   for(const name of names)assert.equal(categoryName('  '+name+'  '),name)

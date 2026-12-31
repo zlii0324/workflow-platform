@@ -8,12 +8,16 @@ export function categoryName(value?:string){
 
 const compare=(a:string,b:string)=>a.localeCompare(b,'zh-CN',{numeric:true})
 
-export function categoryOptions(items:Pick<Meta,'category'>[]){
-  return [...new Set(items.map(it=>categoryName(it.category)).filter(Boolean))].sort(compare)
+export type Catalog={items:Meta[];categories:string[]}
+
+export function categoryOptions(items:Pick<Meta,'category'>[],saved:string[]=[]){
+  const labels=[...saved,...items.map(it=>it.category)]
+  return [...new Set(labels.map(categoryName).filter(Boolean))].sort(compare)
 }
 
-export function groupByCategory(items:Meta[]){
+export function groupByCategory(items:Meta[],saved:string[]=[]){
   const groups=new Map<string,Meta[]>()
+  for(const name of saved)if(categoryName(name))groups.set(categoryName(name),[])
   for(const item of items){
     const name=categoryName(item.category)
     if(!groups.has(name))groups.set(name,[])

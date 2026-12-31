@@ -43,6 +43,36 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "助手"):
             validate(self.w, lambda u, v: self.a)
 
+    def test_regex_requires_public_text_and_valid_re2(self):
+        source = self.root["nodes"][0]
+        child = dict(source, id="analysis", depends_on=["normalize"])
+        self.root["nodes"].append(child)
+        props = self.w["output_schema"]["properties"]
+        props.update(
+            state=dict(type="object", description="来信", properties={
+                "subject": dict(type="string", description="主题"),
+            }),
+            count=dict(type="integer", description="数量"),
+            file=dict(type="string", format="file", description="文件"),
+            secret=dict(type="string", writeOnly=True, description="密钥"),
+        )
+        resolve = lambda u, v: self.w
+        rule = dict(op="regex", path="/state/subject", value=r"订单\s*#\d+")
+        child["conditions"] = {"normalize": rule}
+        validate(self.root, resolve)
+        for bad in [
+            dict(op="regex", value="a"), dict(op="regex", path="/result"),
+            *(dict(rule, path="/" + name) for name in ("missing", "count", "state", "file", "secret")),
+            *(dict(rule, value=value) for value in (None, [], False, "", "测" * 1025, "[", r"(a)\1", "(?=abc)")),
+        ]:
+            with self.subTest(rule=bad), self.assertRaises(ValueError):
+                child["conditions"] = {"normalize": bad}
+                validate(self.root, resolve)
+        child["conditions"] = {"normalize": rule}
+        props["state"]["x-sensitive"] = True
+        with self.assertRaisesRegex(ValueError, "敏感"):
+            validate(self.root, resolve)
+
     def test_only_repeating_workflows_and_their_followers_can_end_a_round(self):
         poll = self.root["nodes"][0]
         follow = dict(poll, id="follow", depends_on=["normalize"], end_round=dict(op="empty"))

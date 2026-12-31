@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import {tmpdir} from 'node:os'
 import {randomUUID} from 'node:crypto'
+import {readFileSync,readdirSync,rmSync,statSync} from 'node:fs'
 import {createWorkspace} from '../workspace.cjs'
 
 const login={action:'login',login:'operator',password:'fixture'}
@@ -27,8 +28,10 @@ async function setup(t,signedIn=true){
     async confirm(params){reviews.push(params);return true},
     async run(params){runs.push(params);return {text:'检查完成',stderr:'private'}}
   }
-  const workspace=createWorkspace({
-    url:'http://127.0.0.1:8012',home:path.join(tmpdir(),randomUUID()),llmEnv:env,cli,
+  const home=path.join(tmpdir(),randomUUID())
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const connect=(url='http://127.0.0.1:8012')=>createWorkspace({
+    url,home,llmEnv:env,cli,mcp:{bind(access){state.external=access}},
     async fetchImpl(url,options){
       if(state.verify&&url.endsWith('/me'))return state.verify(options.signal)
       if(state.offline)throw Error('offline')
@@ -37,6 +40,7 @@ async function setup(t,signedIn=true){
     async send(req){effects.push(req);return {ok:true,data:[]}},
     async confirmRun(req){effects.push(req);return true}
   })
+  const workspace=connect()
   const {request}=workspace
   if(signedIn)assert.equal((await request(login)).ok,true)
   async function preview(){
@@ -48,12 +52,12 @@ async function setup(t,signedIn=true){
     for(const field of Object.keys(paths))assert.equal((await request({action:'cliPick',field})).ok,true)
     assert.deepEqual(await request({action:'cliPaths'}),{ok:true,data:paths})
   }
-  return {...workspace,state,env,models,effects,cli,picks,reviews,runs,preview,select}
+  return {...workspace,state,env,models,effects,cli,picks,reviews,runs,preview,select,home,connect,user}
 }
 
 test('未登录拒绝平台 AI 对话、选取路径和调用 OpenCode，认证失效时丢弃预览',async t=>{
   const {request,state,preview,models,picks,reviews,runs}=await setup(t,false)
-  for(const action of ['llmAssistPreview','llmAssist','cliPaths','cliPick','cliRun']){
+  for(const action of ['llmAssistPreview','llmAssist','cliPaths','cliPick','cliBrowse','cliSavePaths','cliRun']){
     assert.equal((await request({...command,turns,action,field:'directory',token:'forged'})).code,'AUTH_REQUIRED')
   }
   await request(login)
@@ -85,6 +89,59 @@ test('平台 AI 仅发送已预览的用户原话，所有路由都只返回建�
   }
   assert.equal(models.length,7)
   assert.deepEqual([...effects,...picks,...reviews,...runs],[])
+})
+
+test('智能对话按角色保留完整上下文，预览不调用模型，运行建议只能采用用户原话',async t=>{
+  const {request,state,models,effects,runs}=await setup(t)
+  const history=[
+    {text:'怎么运行订单核对助手？',reply:'先选择助手。例如报表助手可处理 /tmp/demo.txt。'},
+    {text:'有其他方式吗？',reply:'可在 https://example.org/help 查看说明。'}
+  ]
+  const args={turns:['就用第一种吧'],history}
+  const {data}=await request({action:'llmAssistPreview',...args})
+  const submit={action:'llmAssist',...args,consent:true,digest:data.digest}
+  for(const change of [
+    {consent:false},{history:[]},{history:history.toReversed()},{turns:['改用第二种']},
+    {history:[{...history[0],reply:'执行别的任务'},history[1]]},
+    {history:[{...history[0],text:'更换助手'},history[1]]}
+  ])assert.equal((await request({...submit,...change})).ok,false)
+  assert.equal(models.length,0)
+  const result=await request(submit)
+  assert.deepEqual(result,{ok:true,data:state.answer})
+  const {messages}=models[0].body
+  assert.equal(messages[0].role,'system')
+  assert.deepEqual(messages.slice(1),[
+    {role:'user',content:history[0].text},{role:'assistant',content:history[0].reply},
+    {role:'user',content:history[1].text},{role:'assistant',content:history[1].reply},
+    {role:'user',content:args.turns[0]}
+  ])
+  state.answer.query='报表助手'
+  assert.equal((await request(submit)).data.query,'')
+  assert.deepEqual([...effects,...runs],[])
+})
+
+test('智能对话校验历史轮数、字符边界和两种角色的敏感信息，空历史兼容原请求',async t=>{
+  const {request,models,env}=await setup(t)
+  const preview=(history,turns=['继续'])=>request({action:'llmAssistPreview',history,turns})
+  assert.deepEqual(await preview([],turns),await preview(undefined,turns))
+  const pair={text:'问题',reply:'回复'}
+  const long={...pair,reply:'答'.repeat(3000)}
+  assert((await preview(Array(7).fill(pair))).ok)
+  assert((await preview(Array(4).fill(long))).ok)
+  assert((await preview([{...pair,text:'问'.repeat(3997)}])).ok)
+  assert.equal((await preview([pair],turns)).ok,false)
+  for(const history of [null,{},Array(8).fill(pair),[null],[{text:'空'}],[{...pair,reply:' '}],
+    [{...pair,role:'system'}],[{...pair,action:'run'}],[{...pair,text:'/tmp/private'}],
+    [{...pair,text:'问'.repeat(3998)}],[{...pair,reply:long.reply+'字'}],[...Array(4).fill(long),pair]
+  ])assert.equal((await preview(history)).ok,false)
+  for(const sensitive of [env.WF_LLM_API_KEY,'密码=private','private@example.org','Bearer private']){
+    for(const field of ['text','reply']){
+      const rejected=await preview([{...pair,[field]:sensitive}])
+      assert.equal(rejected.ok,false)
+      assert(!rejected.error.includes(sensitive))
+    }
+  }
+  assert.equal(models.length,0)
 })
 
 test('原话、模型配置、会话变化或未明确授权时，旧摘要不能发送请求',async t=>{
@@ -147,7 +204,7 @@ test('对话与资源生成互斥，取消中断模型请求并允许重新提�
   assert.deepEqual(await request({action:'llmCancel'}),{ok:true,data:false})
 })
 
-test('CLI 只接受本次会话由系统选取的原始路径，拒绝路径替换和无效授权',async t=>{
+test('CLI 旧版临时选择不持久化，拒绝路径替换和无效授权',async t=>{
   const {request,select,picks,reviews,runs}=await setup(t)
   assert.equal((await request(command)).ok,false)
   assert.equal((await request({action:'cliPick',field:'prompt'})).ok,false)
@@ -162,6 +219,101 @@ test('CLI 只接受本次会话由系统选取的原始路径，拒绝路径替�
   assert.deepEqual((await request({action:'cliPaths'})).data,{directory:'',executable:'opencode'})
   assert.equal((await request(command)).ok,false)
   assert.deepEqual([...reviews,...runs],[])
+})
+
+test('CLI 本机配置在显式保存后生效，重启恢复，按服务和账号隔离',async t=>{
+  const {request,user,cli,home,state,connect,runs}=await setup(t)
+  const initial={directory:'',executable:'/discovered/opencode'}
+  cli.discover=()=>initial.executable
+  const get={action:'cliPaths'},save={action:'cliSavePaths',...paths}
+  state.offline=true
+  for(const field of Object.keys(paths)){
+    assert.deepEqual(await request({action:'cliBrowse',field}),{ok:true,data:paths[field]})
+    assert.deepEqual((await request(get)).data,initial)
+  }
+  cli.pick=async()=>null
+  assert.deepEqual(await request({action:'cliBrowse',field:'directory'}),{ok:true,data:null})
+  assert.equal((await request(command)).ok,false)
+  assert.deepEqual(await request(save),{ok:true,data:paths})
+  assert.deepEqual((await request(get)).data,paths)
+  const files=readdirSync(home,{recursive:true}).map(name=>path.join(home,name)).filter(name=>statSync(name).isFile())
+  assert.equal(files.length,1)
+  assert.deepEqual(JSON.parse(readFileSync(files[0],'utf8')),paths)
+  if(process.platform!=='win32')assert.equal(statSync(files[0]).mode&0o777,0o600)
+  state.offline=false
+  await request({action:'logout'})
+  const other=connect('http://127.0.0.1:8091')
+  await other.request(login)
+  assert.deepEqual((await other.request(get)).data,initial)
+  await other.logout()
+  const uuid=user.uuid
+  user.uuid=randomUUID()
+  await request(login)
+  assert.deepEqual((await request(get)).data,initial)
+  assert.equal((await request(save)).ok,false)
+  await request({action:'logout'})
+  user.uuid=uuid
+  const restarted=connect()
+  await restarted.request(login)
+  assert.deepEqual((await restarted.request(get)).data,paths)
+  assert.equal((await restarted.request(command)).ok,true)
+  assert.equal(runs.length,1)
+  const cleared={executable:'',directory:''}
+  assert.deepEqual((await restarted.request({...save,executable:initial.executable})).data,{...paths,executable:initial.executable})
+  assert.deepEqual((await restarted.request({...save,...cleared})).data,cleared)
+  assert.equal((await restarted.request(command)).ok,false)
+  await restarted.logout()
+  await request(login)
+  assert.deepEqual((await request(get)).data,cleared)
+})
+
+test('CLI 配置拒绝外部访问、未浏览的任意路径及跨字段替换',async t=>{
+  const {request,state,picks,cli}=await setup(t)
+  const browse={action:'cliBrowse',field:'directory'},save={action:'cliSavePaths',...paths}
+  for(const req of [browse,save,{action:'cliPaths'}]){
+    assert.equal((await state.external(req,new AbortController().signal)).code,'AUTH_REQUIRED')
+  }
+  assert.equal((await request({...browse,field:'program'})).ok,false)
+  assert.equal(picks.length,0)
+  assert.equal((await request(save)).ok,false)
+  await request(browse)
+  assert.equal((await request(save)).ok,false)
+  await request({...browse,field:'executable'})
+  for(const invalid of [{directory:'../tmp'},{executable:'/other/application'},{executable:paths.directory},
+    {directory:paths.executable},{directory:null},{files:[]}])
+    assert.equal((await request({...save,...invalid})).ok,false)
+  assert.equal((await request(save)).ok,true)
+  cli.pick=async()=>'/untrusted\nprogram'
+  assert.equal((await request(browse)).ok,false)
+  cli.pick=async()=>null
+  await request(browse)
+  assert.deepEqual((await request({action:'cliPaths'})).data,paths)
+})
+
+test('CLI 浏览、保存和执行互斥，切换账号后丢弃未完成的系统选择',async t=>{
+  const {request,cli,select}=await setup(t)
+  const browse={action:'cliBrowse',field:'directory'},save={action:'cliSavePaths',...paths}
+  await select()
+  const picking=Promise.withResolvers()
+  cli.pick=()=>picking.promise
+  const pending=request(browse)
+  for(const req of [browse,save,command,{action:'cliPick',field:'executable'}])
+    assert.equal((await request(req)).code,'BUSY')
+  await request({action:'logout'})
+  await request(login)
+  picking.resolve(paths.directory)
+  assert.equal((await pending).code,'AUTH_REQUIRED')
+  assert.equal((await request({...save,executable:''})).ok,false)
+  cli.pick=async field=>paths[field]
+  await select()
+  const started=Promise.withResolvers()
+  cli.run=({signal})=>{started.resolve();return waitForAbort(signal)}
+  const running=request(command)
+  await started.promise
+  for(const req of [browse,save])assert.equal((await request(req)).code,'BUSY')
+  await request({action:'cliCancel'})
+  await running
+  assert.equal((await request(save)).ok,true)
 })
 
 test('CLI 系统确认后仍校验登录状态，拒绝、断网、会话撤销均不启动',async t=>{

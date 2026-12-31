@@ -10,6 +10,8 @@ from uuid import UUID
 from jsonschema import Draft202012Validator as Validator
 from jsonschema import SchemaError
 
+from shared.branch_regex import compile_pattern
+
 
 def ensure(flag, msg):
     if not flag:
@@ -219,8 +221,8 @@ def validate_conditions(kind, node, outputs):
 def _validate_rule(rule, field):
     ensure(isinstance(rule, dict) and not set(rule) - {"op", "path", "value"}, "分支条件无效")
     op = rule.get("op")
-    ensure(op in ("always", "empty", "not_empty", "eq", "ne"), "分支判断方式无效")
-    compare = op in ("eq", "ne")
+    ensure(op in ("always", "empty", "not_empty", "eq", "ne", "regex"), "分支判断方式无效")
+    compare = op in ("eq", "ne", "regex")
     ensure(compare == ("value" in rule) and (op != "always" or "path" not in rule),
            "分支条件参数无效")
     if "path" not in rule and not compare:
@@ -235,6 +237,10 @@ def _validate_rule(rule, field):
     if compare:
         ensure(not sensitive, "敏感字段只能判空")
         value, ty = rule["value"], field["type"]
+        if op == "regex":
+            ensure(ty == "string" and not file_format(field), "正则表达式只能用于普通文本字段")
+            compile_pattern(value)
+            return
         valid = (
             (ty == "string" and isinstance(value, str) and len(value) <= 1024)
             or (ty == "boolean" and type(value) is bool)

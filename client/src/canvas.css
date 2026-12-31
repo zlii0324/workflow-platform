@@ -87,6 +87,7 @@ dialog.branch-dialog{width:min(460px,94vw);min-width:0;padding:18px 20px 0;overf
 .round-route select{min-width:0;margin:0;padding:7px}
 .branch-dialog label,.branch-dialog p{margin-top:14px}
 .branch-dialog label :is(select,input){font-weight:400;min-width:0}
+.branch-dialog .branch-pattern{font-family:Consolas,"SFMono-Regular",monospace}
 .branch-dialog p{font-size:13px}
 .branch-dialog p[role=status]{color:var(--warning)}
 .branch-dialog footer{position:sticky;bottom:0;gap:8px;flex-wrap:wrap;background:var(--paper);border-top:1px solid var(--line);padding:14px 0}

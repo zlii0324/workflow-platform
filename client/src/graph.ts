@@ -35,9 +35,9 @@ function checkConditions(c:Card,kind:Layer,index:Map<string,Spec>){
 }
 
 function checkRule(rule:BranchCondition,schema:Schema,label:string){
-  if(!rule||!['always','empty','not_empty','eq','ne'].includes(rule.op)||
+  if(!rule||!['always','empty','not_empty','eq','ne','regex'].includes(rule.op)||
     Object.keys(rule).some(k=>!['op','path','value'].includes(k)))throw Error(label+' 的分支条件无效。')
-  const compare=rule.op==='eq'||rule.op==='ne'
+  const compare=rule.op==='eq'||rule.op==='ne'||rule.op==='regex'
   if(compare!==Object.hasOwn(rule,'value')||rule.op==='always'&&Object.hasOwn(rule,'path'))
     throw Error(label+' 的条件参数无效。')
   if(!Object.hasOwn(rule,'path')&&!compare)return
@@ -53,6 +53,12 @@ function checkRule(rule:BranchCondition,schema:Schema,label:string){
   }
   if(!compare)return
   const v=rule.value
+  if(rule.op==='regex'){
+    if(field.type!=='string'||fileOptions(field))throw Error(label+' 的正则表达式只能判断普通文本字段。')
+    // RE2 syntax is checked by the local reader and by the engine on save.
+    if(typeof v!=='string'||!v.length||[...v].length>1024)throw Error(label+' 的正则表达式须为 1 至 1024 个字符。')
+    return
+  }
   const valid=field.type==='boolean'?typeof v==='boolean':field.type==='string'?typeof v==='string'&&[...v].length<=1024:
     field.type==='integer'?Number.isSafeInteger(v):field.type==='number'&&Number.isFinite(v)&&
       (!Number.isInteger(v)||Number.isSafeInteger(v))

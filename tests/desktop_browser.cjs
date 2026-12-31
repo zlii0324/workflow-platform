@@ -76,7 +76,15 @@ const login=async()=>{
   await page.locator('nav').waitFor()
 }
 const kinds=['步骤','流程','助手']
+async function checkWorkspaceOrder(){
+  const order=['长期运行助手','助手库','流程库','步骤库']
+  const positions=await page.locator('nav > button[title]').evaluateAll((buttons,labels)=>
+    buttons.filter(b=>labels.includes(b.title)).map(b=>[b.title,b.getBoundingClientRect().top]),order)
+  assert.deepEqual(positions.map(([title])=>title),order)
+  assert(positions.every(([,top],i)=>!i||top>positions[i-1][1]))
+}
 async function checkNavigation(populated=[]){
+  await checkWorkspaceOrder()
   assert.equal(await page.locator('nav [title="全部资源"]').count(),0)
   for(const kind of kinds){
     const title=kind+'库'
@@ -188,6 +196,8 @@ async function checkResize(preview){
 // workflow server and run the rest of the revision pipeline unmodified.
 const realFetch=globalThis.fetch
 let original,modelCalls=0,creatingAssistant=false,slowReply=false,platformPrompt=''
+const titleRequest='帮我运行报表标题助手',titleQuestion='我应该在哪里填写标题？'
+const titleAdvice='点击下方的 **运行助手**，选择「报表标题助手」，再填写要整理的标题。'
 function assistantProposal(){
   const metadata={description:'把输入的项目代号统一为大写。',scenarios:['整理项目代号']}
   const schema={type:'object',properties:{text:{type:'string',description:'项目代号'}},required:['text'],additionalProperties:false}
@@ -203,12 +213,16 @@ function stubGateway(serverUrl){
     assert(original||creatingAssistant||platformPrompt)
     modelCalls++
     const body=JSON.parse(options.body)
-    const wire=JSON.parse(body.messages[1].content)
     if(platformPrompt){
-      assert.deepEqual(wire,[platformPrompt])
-      const suggestion={reply:'请选择助手并核对输入。',action:'run',query:'报表标题助手'}
+      const followUp=platformPrompt===titleQuestion
+      assert.deepEqual(body.messages.slice(1),followUp?[
+        {role:'user',content:titleRequest},{role:'assistant',content:titleAdvice},{role:'user',content:titleQuestion}
+      ]:[{role:'user',content:JSON.stringify([titleRequest])}])
+      const reply=followUp?'点击 **填写运行参数**，在 `text` 输入框中填写报表标题。核对内容后再点击运行。':titleAdvice
+      const suggestion={reply,action:'run',query:'报表标题助手'}
       return Response.json({choices:[{message:{content:JSON.stringify(suggestion)}}]})
     }
+    const wire=JSON.parse(body.messages[1].content)
     if(creatingAssistant){
       const proposal=assistantProposal(),step=proposal.nodes[0].workflow.nodes[0].step
       if(wire.contract){
@@ -294,13 +308,83 @@ async function checkCategories(){
     await select.selectOption(category)
     await library.locator('.list').getByText(name,{exact:true}).waitFor()
   }
+  const manager=page.getByRole('dialog',{name:'管理分类'})
+  const confirmation=page.getByRole('alertdialog')
+  const detail=page.locator('main .detail')
+  async function manage(){
+    await library.locator('.category-manage').click()
+    await manager.waitFor()
+  }
+  async function openCard(kind,name){
+    await btn(kind+'库').click()
+    await library.locator('.list').getByText(name,{exact:true}).click()
+    await detail.getByRole('heading',{name,exact:true}).waitFor()
+  }
+  async function removeCard(kind,name,blockedBy){
+    await openCard(kind,name)
+    await btn('删除',detail).click()
+    await confirmation.getByText('删除'+kind+'「'+name+'」？',{exact:true}).waitFor()
+    if(!blockedBy&&kind==='助手'){
+      await shot('remove-card')
+      await btn('取消',confirmation).click()
+      await confirmation.waitFor({state:'detached'})
+      assert.equal(await library.locator('.list').getByText(name,{exact:true}).count(),1)
+      await btn('删除',detail).click()
+    }
+    await confirm()
+    if(blockedBy){
+      await page.locator('main [role=alert]').filter({hasText:blockedBy}).waitFor()
+      assert.equal(await library.locator('.list').getByText(name,{exact:true}).count(),1)
+    }else{
+      await library.locator('.list').getByText(name,{exact:true}).waitFor({state:'detached',timeout:15000})
+      assert(!(await readLocal({action:'list'})).some(row=>row.name===name))
+    }
+  }
   await create('步骤','去除空行','')
+  await manage()
+  await manager.locator('input').fill(' 季度复盘 ')
+  await btn('新增分类',manager).click()
+  await manager.waitFor({state:'detached',timeout:15000})
+  assert.equal(await select.inputValue(),'季度复盘')
+  await btn('流程库').click()
+  await select.selectOption('季度复盘')
+  await btn('新增流程',library).click()
+  assert.equal(await editor.locator('input[name=category]').inputValue(),'季度复盘')
+  await btn('返回',editor.locator('header').first()).click()
+  await manage()
+  await manager.locator('input').fill('季度复盘')
+  await btn('新增分类',manager).click()
+  await manager.getByText(/此分类已存在/).waitFor()
+  await btn('关闭',manager).click()
+  await manage()
+  await btn('删除分类「季度复盘」',manager).click()
+  await confirm()
+  await manager.waitFor({state:'detached',timeout:15000})
+  assert.equal(await select.locator('option[value="季度复盘"]').count(),0)
   await create('步骤','整理钉钉消息',ding)
   await create('步骤','推送钉钉提醒',ding)
   await create('步骤','核对明细',custom)
   await create('步骤','读取收件箱',outlook)
   await select.selectOption('')
   await shot('step-categories')
+  const toggle=library.locator('.category-heading button').filter({hasText:ding})
+  await toggle.click()
+  assert.equal(await toggle.getAttribute('aria-expanded'),'false')
+  assert.equal(await library.locator('.list').getByText('推送钉钉提醒',{exact:true}).count(),0)
+  assert.equal(await library.locator('.list').getByText('读取收件箱',{exact:true}).count(),1)
+  await shot('category-folded')
+  await toggle.click()
+  assert.equal(await toggle.getAttribute('aria-expanded'),'true')
+  assert.equal(await library.locator('.list').getByText('推送钉钉提醒',{exact:true}).count(),1)
+  const currentGroup=library.locator('.category-heading button').filter({hasText:outlook})
+  await currentGroup.click()
+  assert(await btn('删除',detail).isDisabled())
+  await currentGroup.click()
+  assert(await btn('删除',detail).isEnabled())
+  const search=library.getByLabel('搜索本地资源')
+  await search.fill('核对明细')
+  assert(await btn('删除',detail).isDisabled())
+  await search.clear()
   await select.selectOption(ding)
   await page.locator('.overview .category-badge').getByText(ding,{exact:true}).waitFor()
   assert.equal(await library.locator('.list').getByText('读取收件箱',{exact:true}).count(),0)
@@ -366,7 +450,29 @@ async function checkCategories(){
   assert.equal(await page.locator('.sharing-library article').count(),3)
   await shot('category-shared')
   await btn('助手库').click()
-  console.log('Desktop categories, filtered canvas, select-all upload and shared library passed')
+  await manage()
+  await shot('category-manager')
+  await btn('删除分类「'+outlook+'」',manager).click()
+  await confirmation.getByText(/1 个步骤、1 个流程、1 个助手/).waitFor()
+  await btn('取消',confirmation).click()
+  await btn('删除分类「'+outlook+'」',manager).click()
+  await confirm()
+  await manager.waitFor({state:'detached',timeout:15000})
+  await page.locator('main .detail').waitFor({timeout:15000})
+  assert.equal(await select.locator('option[value="收件管理"]').count(),0)
+  const kept=(await readLocal({action:'list'})).filter(r=>['邮件整理助手','整理来信','读取收件箱'].includes(r.name))
+  assert.equal(kept.length,3)
+  assert(kept.every(r=>r.category==='general'))
+  await removeCard('步骤','读取收件箱','整理来信')
+  await removeCard('流程','整理来信','邮件整理助手')
+  await removeCard('助手','邮件整理助手')
+  await removeCard('流程','整理来信')
+  await removeCard('步骤','读取收件箱')
+  await btn('共享库').click()
+  await sharedFilter.selectOption(outlook)
+  assert.equal(await page.locator('.sharing-library article').count(),3)
+  await btn('助手库').click()
+  console.log('Desktop category management, collapse, bulk upload and guarded local deletion passed')
 }
 async function checkSharedDownload(url){
   // Upload to the disposable server only. No local copy exists before the click.
@@ -396,7 +502,16 @@ async function checkSharedDownload(url){
   assert.equal(fs.readFileSync(temporary,'utf8'),'unavailable')
   assert.equal((await readLocal({action:'list'})).filter(row=>row.uuid===step.uuid).length,1)
   await shot('downloaded')
-  console.log('Shared library download and local import passed without temporary package storage')
+  await btn('删除',page.locator('main .detail')).click()
+  await page.getByRole('alertdialog').getByText(/只移除本机下载/).waitFor()
+  await confirm()
+  await page.locator('aside .list').getByText(step.name,{exact:true}).waitFor({state:'detached',timeout:15000})
+  assert(!(await readLocal({action:'list'})).some(row=>row.uuid===step.uuid))
+  await btn('共享库').click()
+  await btn('下载到本地',card).click()
+  await btn('确认下载').click()
+  await page.locator('main .detail').getByRole('heading',{name:step.name,exact:true}).waitFor({timeout:15000})
+  console.log('Shared library download, local removal and re-download passed without temporary package storage')
 }
 async function checkCreationPreviews(){
   const count=modelCalls
@@ -732,6 +847,30 @@ async function checkOpenCode(){
     const checkLoop=(await reply()).structuredContent
     assert(checkLoop.valid)
     assert.deepEqual(checkLoop.loops,[{node:1,count:0,interval_seconds:10}])
+    // Verify RE2 through stdio and the Python validator, including a construct
+    // supported by RE2 but not by JavaScript's RegExp, and vice versa.
+    const match=value=>({op:'regex',path:'/result',value})
+    const conditional={...definition,name:'MCP 标题分流助手',nodes:[
+      {resource:'标题标准化',depends_on:[],bindings:{},loop:{},end_round:match('^$'),exit_loop:match('(?i)^stop$')},
+      {resource:'标题标准化',depends_on:[1],bindings:{text:{node:1,field:'result'}},
+        conditions:{1:match('(?i)ticket-\\d+$')}}
+    ]}
+    const branches=[
+      {node:1,action:'end_round',op:'regex',path:'/result'},
+      {node:1,action:'exit_loop',op:'regex',path:'/result'},
+      {node:2,from:1,action:'condition',op:'regex',path:'/result'}
+    ]
+    invoke('create_assistant',{...conditional,validate_only:true})
+    const checked=(await reply()).structuredContent
+    assert(checked.valid,checked.message)
+    assert.deepEqual(checked.branches,branches)
+    const invalid=structuredClone(conditional)
+    invalid.nodes[1].conditions[1]=match('(?=private-pattern)')
+    invoke('create_assistant',{...invalid,validate_only:true})
+    const rejected=await reply()
+    assert.equal(rejected.structuredContent.code,'VALIDATION_ERROR')
+    assert.match(rejected.structuredContent.message,/正则表达式无效/)
+    assert(!JSON.stringify(rejected).includes('private-pattern'))
     assert.equal((await readLocal({action:'list'})).length,initial)
     invoke('create_assistant',definition)
     await decide('拒绝','def execute')
@@ -756,6 +895,21 @@ async function checkOpenCode(){
     await decide('发送结果','ABC-123')
     assert.deepEqual((await reply()).structuredContent.outputs,
       process.platform==='linux'?{result:'ABC-123'}:{text:'ABC-123'})
+    invoke('create_assistant',conditional)
+    await decide('保存到本机','(?i)ticket-')
+    const routed=(await reply()).structuredContent
+    assert(routed.saved)
+    assert.deepEqual(routed.branches,branches)
+    invoke('describe_resource',{resource:routed.ref})
+    const detail=await reply()
+    assert.deepEqual(detail.structuredContent.branches,branches)
+    assert.equal(detail.structuredContent.can_run,false)
+    assert(!JSON.stringify(detail).includes('(?i)'))
+    const [uuid,version]=routed.ref.split('@')
+    const stored=await readLocal({action:'get',uuid,version})
+    assert.deepEqual(stored.nodes[0].end_round,conditional.nodes[0].end_round)
+    assert.deepEqual(stored.nodes[0].exit_loop,conditional.nodes[0].exit_loop)
+    assert.deepEqual(stored.nodes[1].conditions.n1,conditional.nodes[1].conditions[1])
     const connection=fs.readFileSync(args.at(-1),'utf8')
     await btn('退出登录').click()
     await confirm()
@@ -767,7 +921,7 @@ async function checkOpenCode(){
     await login()
     assert.ok(fs.readFileSync(args.at(-1),'utf8')===connection)
     invoke('list_resources')
-    assert.equal((await reply()).structuredContent.total,initial+3)
+    assert.equal((await reply()).structuredContent.total,initial+4)
     await btn('OpenCode 接入').click()
     await btn('停用接入',settings).click()
     await confirm()
@@ -775,7 +929,7 @@ async function checkOpenCode(){
     assert(!fs.existsSync(args.at(-1)))
     await btn('关闭',settings).click()
     assert.equal(modelCalls,count)
-    console.log('OpenCode stdio, desktop approval, nested save, execution, result sharing and revoke passed')
+    console.log('OpenCode stdio, regex conditions, desktop approval, nested save, execution, result sharing and revoke passed')
   }finally{
     if(child.pid&&child.exitCode===null&&child.signalCode===null){
       const exited=once(child,'exit')
@@ -790,7 +944,12 @@ async function checkPlatform(){
   const dialog=page.getByRole('dialog',{name:'平台 AI',exact:true})
   await trigger.click()
   const text=dialog.locator('textarea')
-  platformPrompt='帮我运行报表标题助手'
+  const tabs=dialog.getByRole('group',{name:'选择操作'})
+  await text.waitFor()
+  assert.deepEqual((await tabs.getByRole('button').allInnerTexts()).slice(0,2),['智能对话','OpenCode CLI'])
+  assert.equal(await btn('智能对话',tabs).getAttribute('aria-pressed'),'true')
+  await shot('platform-welcome')
+  platformPrompt=titleRequest
   await text.fill(platformPrompt)
   await text.press('Shift+Enter')
   assert.equal(await text.inputValue(),platformPrompt+'\n')
@@ -800,8 +959,72 @@ async function checkPlatform(){
   await confirm()
   const thread=dialog.getByRole('log')
   await btn('运行助手',thread).waitFor()
+  // Switch off history, cancel the preview and send the same follow-up with context.
+  const context=btn('管理上下文',dialog)
+  await context.click()
+  await btn('仅本条',dialog).click()
+  platformPrompt=titleQuestion
+  await text.fill(titleQuestion)
+  await text.press('Enter')
+  const review=page.locator('.action-confirm')
+  await review.getByText(/在哪里填写标题/).waitFor()
+  assert(!(await review.innerText()).includes(titleRequest))
+  await btn('取消',review).click()
+  assert.equal(await text.inputValue(),titleQuestion)
+  await context.click()
+  await btn('最近 3 轮',dialog).click()
+  await btn('发送',dialog).click()
+  await review.getByText(/最近 1 轮问答/).waitFor()
+  assert((await review.innerText()).includes(titleAdvice))
+  assert.equal(modelCalls,count+1)
+  await confirm()
+  await thread.getByText('填写运行参数',{exact:true}).waitFor()
   platformPrompt=''
   await shot('platform-ai')
+  await context.click()
+  await shot('platform-context')
+  await btn('重置上下文，保留聊天记录',dialog).click()
+  await thread.getByText('已重置上下文').waitFor()
+  await text.fill('重新开始')
+  await text.press('Enter')
+  await review.getByText(/重新开始/).waitFor()
+  assert(!(await review.innerText()).includes(titleQuestion))
+  await btn('取消',review).click()
+  await text.fill('')
+  await btn('新对话',dialog).click()
+  assert.equal(await thread.getByText(titleRequest).count(),0)
+  await text.fill('邮件分类与归档')
+  await btn(titleRequest,dialog).click()
+  await thread.getByText(titleQuestion).waitFor()
+  assert.equal(await text.inputValue(),'')
+  // Opt-in storage includes completed turns but excludes drafts.
+  const local=dialog.getByRole('switch',{name:'本机保存'})
+  assert.equal(await local.getAttribute('aria-checked'),'false')
+  await local.click()
+  await confirm()
+  await dialog.locator('[role=switch][aria-checked=true]').waitFor()
+  const stored=await readLocal({action:'chatLoad'})
+  assert.equal(stored.history.chats.length,1)
+  assert.deepEqual(stored.history.chats[0].turns.map(t=>t.text),[titleRequest,titleQuestion])
+  assert(!JSON.stringify(stored.history).includes('邮件分类与归档'))
+  const historySearch=dialog.getByLabel('搜索对话')
+  await historySearch.fill('在哪里填写')
+  assert.equal(await dialog.locator('.chat-row').count(),1)
+  await btn(titleRequest,dialog).hover()
+  await btn('重命名对话 '+titleRequest,dialog).click()
+  await dialog.getByLabel('对话标题').fill('报表处理')
+  await btn('保存标题',dialog).click()
+  await btn('报表处理',dialog).waitFor()
+  await historySearch.fill('')
+  await dialog.locator('.chat-row').filter({hasText:'邮件分类与归档'}).hover()
+  await btn('删除对话 邮件分类与归档',dialog).click()
+  await confirm()
+  await dialog.getByText('邮件分类与归档',{exact:true}).waitFor({state:'detached'})
+  assert.equal((await readLocal({action:'chatLoad'})).history.chats[0].title,'报表处理')
+  await local.click()
+  await confirm()
+  await dialog.locator('[role=switch][aria-checked=false]').waitFor()
+  assert.equal((await readLocal({action:'chatLoad'})).enabled,false)
   await btn('运行助手',thread).click()
   const selector=dialog.getByLabel('选择助手 *')
   await selector.locator('option').filter({hasText:'报表标题助手'}).waitFor({state:'attached'})
@@ -835,22 +1058,49 @@ async function checkPlatform(){
       'if(process.argv.includes("--version"))console.log("2.7.0");else{'+
       'const fs=require("node:fs");fs.writeFileSync("received",fs.readFileSync(0));'+
       'console.log(JSON.stringify({type:"text",part:{text:"测试文件已写入"}}))}',{mode:0o700})
-    await btn('OpenCode CLI',dialog).click()
+    await btn('OpenCode CLI',tabs).click()
+    await btn('前往本机配置',dialog).waitFor()
     assert.equal(await text.inputValue(),'')
     await text.fill('仅写入测试文件')
-    assert(await btn('核对并执行',dialog).isDisabled())
-    await btn('选择程序',dialog).click()
-    await btn('选择目录',dialog).click()
+    for(const label of ['核对并执行','选择程序','选择目录'])assert.equal(await btn(label,dialog).count(),0)
+    await btn('收起平台 AI',dialog).click()
+    await btn('本机配置',page.locator('nav')).click()
+    const settings=page.getByRole('dialog',{name:'本机配置',exact:true})
+    await btn('OpenCode CLI',settings).click()
+    await btn('选择程序',settings).click()
+    await btn('选择目录',settings).click()
+    await shot('platform-cli-settings')
+    assert.equal((await readLocal({action:'cliPaths'})).directory,'')
+    await btn('保存并应用',settings).click()
+    await settings.waitFor({state:'detached'})
+    assert.deepEqual(await readLocal({action:'cliPaths'}),{executable:path.join(area,'opencode'),directory:path.join(area,'custom')})
+    await trigger.click()
+    await btn('核对并执行',dialog).waitFor()
+    assert.equal(await text.inputValue(),'仅写入测试文件')
     await btn('核对并执行',dialog).click()
     assert(!fs.existsSync(area+'/custom/received'))
     await confirm()
     await dialog.getByText('测试文件已写入',{exact:true}).waitFor()
     assert.equal(fs.readFileSync(area+'/custom/received','utf8').trim(),'仅写入测试文件')
+    assert.equal(await text.inputValue(),'')
     await shot('platform-cli')
+    // A second CLI preview can reference its own last turn without executing
+    // another command or sending any of the platform conversation.
+    await text.fill('再检查刚才写入的文件')
+    await btn('核对并执行',dialog).click()
+    await review.getByText(/再检查刚才写入的文件/).waitFor()
+    const details=await review.innerText()
+    assert(details.includes('测试文件已写入')&&details.includes('仅写入测试文件'))
+    assert(!details.includes(titleRequest))
+    await btn('取消',review).click()
+    await btn('智能对话',tabs).click()
+    await thread.getByText(titleQuestion).waitFor()
+    assert.equal(await thread.getByText('测试文件已写入').count(),0)
+    assert.equal(await text.inputValue(),'')
   }
   await btn('收起平台 AI').click()
-  assert.equal(modelCalls,count+1)
-  console.log('Platform AI typed routing, foreground execution, all generation handoffs and scoped CLI passed')
+  assert.equal(modelCalls,count+2)
+  console.log('Platform AI conversation history, context, encrypted opt-in, routing, creation, CLI settings and execution passed')
 }
 // Use synthetic mail and a per-run temporary checkpoint, never a real mailbox.
 async function checkResident(){
@@ -1018,7 +1268,7 @@ async function checkResident(){
     const exitTarget=await btn('退出循环',board).boundingBox()
     const viewport=await board.locator('.board-scroll').boundingBox()
     assert(exitTarget.y>=viewport.y&&exitTarget.y+exitTarget.height<=viewport.y+viewport.height)
-    // The two branches exercise both the configured and default empty checks.
+    // Regex on one branch, default empty check on the other.
     const edge=board.getByRole('button',{name:'设置连线条件 n1 → topic',exact:true})
     await edge.click()
     const branch=page.getByRole('dialog',{name:'连线条件',exact:true})
@@ -1031,18 +1281,38 @@ async function checkResident(){
     await branch.getByLabel('执行条件').selectOption('not_empty')
     await shot('branch-condition')
     await btn('应用条件',branch).click()
+    await edge.click()
+    await branch.getByLabel('执行条件').selectOption('regex')
+    const pattern=branch.locator('.branch-pattern')
+    assert.equal(await branch.getByLabel('判断对象').inputValue(),'/text')
+    assert(await btn('应用条件',branch).isDisabled())
+    await pattern.fill('[')
+    await branch.getByText(/正则表达式无效/).waitFor()
+    assert(await btn('应用条件',branch).isDisabled())
+    await shot('regex-error')
+    const subjectPattern='(?i)input-\\d+$'
+    await pattern.fill(subjectPattern)
+    await branch.locator('button[type=submit]:enabled').waitFor()
+    await shot('regex-condition')
+    await btn('应用条件',branch).click()
+    await edge.click()
+    assert.equal(await pattern.inputValue(),subjectPattern)
+    await btn('取消',branch).click()
     await btn('n1 输出口',board).click()
     await btn('本轮结束',board).click()
     const endRound=page.getByRole('dialog',{name:'本轮结束条件',exact:true})
     assert.equal(await endRound.getByLabel('执行条件').inputValue(),'empty')
     await endRound.getByLabel('判断对象').selectOption('/text')
     await shot('round-end-condition')
+    await endRound.getByLabel('执行条件').selectOption('regex')
+    await endRound.locator('.branch-pattern').fill('^$')
     await btn('应用条件',endRound).click()
     await board.locator('.wire.end-round').waitFor()
     // End every round, including both rounds with mail. Only the empty
     // second round should skip the two analyses and their join.
     await btn('设置本轮结束条件 n1',board).click()
     assert.equal(await endRound.getByLabel('判断对象').inputValue(),'/text')
+    assert.equal(await endRound.locator('.branch-pattern').inputValue(),'^$')
     await endRound.getByLabel('执行条件').selectOption('always')
     await btn('应用条件',endRound).click()
     assert.equal(await board.locator('.bookend.end').count(),0)
@@ -1063,9 +1333,10 @@ async function checkResident(){
     await board.locator('.wire.exit-loop').waitFor({state:'detached'})
     await board.locator('.wire.end-round').waitFor()
     await btn('设置退出循环条件',board).click()
-    await exitLoop.getByLabel('执行条件').selectOption('eq')
+    await exitLoop.getByLabel('执行条件').selectOption('regex')
     await exitLoop.getByLabel('判断对象').selectOption('/text')
-    await exitLoop.getByLabel('比较值').fill(exitValue)
+    const exitPattern='^'+exitValue+'$'
+    await exitLoop.locator('.branch-pattern').fill(exitPattern)
     await btn('应用条件',exitLoop).click()
     await checkBackground('.editor .board-scroll',warmWhite)
     await checkBackground('.editor .card-drag',white)
@@ -1118,7 +1389,7 @@ async function checkResident(){
     await btn('保存',header).click()
     await confirm()
     await page.locator('.preview .loop-groups').getByText(/3 个流程.*持续循环/).waitFor()
-    await page.locator('.preview .branch-summary').getByText(/text 不为空/).waitFor()
+    await page.locator('.preview .branch-summary').getByText('text 匹配正则表达式「'+subjectPattern+'」').waitFor()
     await page.locator('.preview .branch-summary').getByText('n1 → 本轮结束').waitFor()
     await page.locator('.preview .branch-summary').getByText('n1 → 退出循环').waitFor()
     await page.locator('.preview .wire.exit-loop').waitFor()
@@ -1128,9 +1399,9 @@ async function checkResident(){
     const saved=await readLocal({action:'get',uuid:active.uuid,version:active.version})
     for(const n of saved.nodes){
       assert.deepEqual(n.loop,n.id==='merge'?undefined:{group:'g1',count:0,interval_seconds:10})
-      assert.deepEqual(n.conditions,n.id==='topic'?{n1:{op:'not_empty',path:'/text'}}:undefined)
+      assert.deepEqual(n.conditions,n.id==='topic'?{n1:{op:'regex',path:'/text',value:subjectPattern}}:undefined)
       assert.deepEqual(n.end_round,n.id==='n1'?{op:'always'}:undefined)
-      assert.deepEqual(n.exit_loop,n.id==='n1'?{op:'eq',path:'/text',value:exitValue}:undefined)
+      assert.deepEqual(n.exit_loop,n.id==='n1'?{op:'regex',path:'/text',value:exitPattern}:undefined)
     }
     background.version=active.version
     await page.locator('.preview').scrollIntoViewIfNeeded()
@@ -1410,6 +1681,7 @@ async function checkResident(){
    assert.deepEqual(overflow,[], '横向溢出 '+width+'px '+overflow.join(', '))
  }
  await btn('折叠导航').click()
+ await checkWorkspaceOrder()
  await shot('collapsed')
  await btn('展开导航').click()
  await page.setViewportSize({width:1280,height:720})

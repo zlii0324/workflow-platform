@@ -51,21 +51,29 @@ test('助手生成与 OpenCode 说明周期检查绑定下游和脚本监听的�
     assert.match(text,/只绑定邮件列表，不绑定 count/)
     assert.match(text,/将全部流程放入同一循环组/)
     assert.match(text,/从循环起点的第一步重新执行/)
-    assert.match(text,/助手画布设置，不要在方案中输出 conditions、end_round/)
     assert.match(text,/「本轮结束」不停止持续循环/)
     assert.match(text,/有数据的分支仍按连线条件执行.*全为空.*「始终执行」.*跳过/)
     assert.match(text,/定时查邮件/)
     assert.match(text,/普通节点省略 loop/)
     assert.doesNotMatch(text,/恰好三个字段/)
   }
-  const {loop,workflow}=create.inputSchema.properties.nodes.items.properties
+  for(const text of [instruction('assistant',''),planningInstruction('assistant','',12)]){
+    assert.match(text,/助手画布设置，不要在方案中输出 conditions、end_round/)
+  }
+  assert.doesNotMatch(create.description,/不要在方案中输出 conditions/)
+  assert.match(create.description,/conditions.*regex.*RE2/)
+  const {loop,workflow,conditions,end_round,exit_loop}=create.inputSchema.properties.nodes.items.properties
   assert.deepEqual(Object.keys(loop.properties).sort(),['count','group','interval_seconds'])
   assert.equal(loop.properties.count.default,0)
   assert.equal(loop.properties.count.maximum,0)
   assert.equal(loop.properties.interval_seconds.default,10)
   assert.equal(loop.properties.group.pattern,'^[a-zA-Z][a-zA-Z0-9_-]{0,31}$')
-  for(const field of ['conditions','end_round','exit_loop'])assert(!Object.hasOwn(create.inputSchema.properties.nodes.items.properties,field))
-  assert(!Object.hasOwn(workflow.properties.nodes.items.properties,'loop'))
+  for(const rule of [conditions.additionalProperties,end_round,exit_loop]){
+    assert(rule.properties.op.enum.includes('regex'))
+    assert.equal(rule.properties.value.maxLength,1024)
+  }
+  assert(!exit_loop.properties.op.enum.includes('always'))
+  for(const field of ['loop','conditions','end_round','exit_loop'])assert(!Object.hasOwn(workflow.properties.nodes.items.properties,field))
   assert.match(implementationInstruction(''),/定时轮询由平台调度/)
 })
 

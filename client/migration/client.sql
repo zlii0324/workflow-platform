@@ -5,6 +5,7 @@ CREATE TABLE t_category (
   id TEXT NOT NULL CHECK (length(trim(id))>0),
   code TEXT NOT NULL CHECK (length(trim(code))>0),
   name TEXT NOT NULL CHECK (length(trim(name))>0),
+  is_explicit INTEGER NOT NULL DEFAULT 0 CHECK (is_explicit IN (0,1)),
   PRIMARY KEY (id),
   UNIQUE (code)
 );

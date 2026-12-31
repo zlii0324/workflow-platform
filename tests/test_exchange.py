@@ -215,6 +215,29 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(self.action("reader", "get", **ref), self.items[-1])
         self.assertEqual(self.publish(ref)["uploaded"], 0)
 
+        # Imported dependencies still reference this group. They must not
+        # repopulate a selector or alter the signed root and its execution grant.
+        reader = self.local["reader"]
+        cleared = reader.action(dict(action="categoryDelete", name=category, expected=[ref]))
+        self.assertEqual(cleared["categories"], [])
+        row, = cleared["items"]
+        self.assertEqual(row["category"], "general")
+        self.assertEqual(self.action("reader", "get", **ref), self.items[-1])
+        remote, = self.action("reader", "library")
+        self.assertEqual(remote["category"], category)
+        self.assertTrue(remote["downloaded"])
+
+        # A local edit can be published again under fresh versions. The
+        # existing server versions are unchanged for other accounts.
+        refs = [dict(uuid=s["uuid"], version=s["version"]) for s in self.items]
+        cleared = self.local["author"].action(dict(
+            action="categoryDelete", name=category, expected=refs,
+        ))
+        self.assertEqual(cleared["categories"], [])
+        self.assertEqual(self.publish(dict(ref, version="2.0.1"))["uploaded"], 4)
+        remote, = self.action("reader", "library")
+        self.assertEqual((remote["version"], remote["category"]), ("2.0.0", category))
+
     def test_resource_visibility_is_batched_and_uses_latest_review_and_hash(self):
         author = Remote(**self.connections["author"])
         reader = Remote(**self.connections["reader"])
@@ -306,6 +329,39 @@ class ExchangeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "400.*所有者"):
             self.admin.call(f"resources/{vid}/share", dict(user_id=self.user["author"]["id"]))
         self.assertEqual(self.action("author", "access", id=vid)["recipients"], [])
+
+    def test_remove_download_keeps_other_signed_packages_and_server_grants(self):
+        bot = self.publish(self.root)["id"]
+        self.approve()
+        step = {k: self.items[0][k] for k in self.root}
+        users = [self.user["reader"]["id"]]
+        info = self.action("author", "share", id=bot, user_ids=users, revoke=False)
+        self.action("author", "delegate", id=bot, paths=[p["path"] for p in info["paths"]], revoke=False)
+        self.action("reader", "download", id=bot)
+        with self.assertRaisesRegex(ValueError, "不可见"):
+            self.action("reader", "resourceDelete", **step)  # Dependency-only.
+        sid = self.publish(step)["id"]
+        self.action("author", "share", id=sid, user_ids=users, revoke=False)
+        self.action("reader", "download", id=sid)
+        self.action("reader", "run", **step, inputs={"text": " test "}, confirmed=True)
+        self.action("reader", "resourceDelete", **step)
+        self.assertEqual([key(r) for r in self.action("reader", "list")], [key(self.root)])
+        with self.assertRaises(ValueError):
+            self.action("reader", "run", **step, inputs={}, confirmed=True, offline=True)
+        result = self.action("reader", "run", **self.root, inputs={"text": " test "}, confirmed=True)
+        self.assertEqual(result, {"result": "TEST"})
+        self.action("reader", "resourceDelete", **self.root)
+        self.assertEqual(self.action("reader", "list"), [])
+        self.assertEqual({r["id"]: r["downloaded"] for r in self.action("reader", "library")},
+                         {bot: False, sid: False})
+        db = self.local["reader"].db
+        with db.session() as s:
+            transfer = db.tables["t_resource_transfer"]
+            self.assertIsNone(s.query(transfer).filter_by(resource_uuid=self.root["uuid"]).one().local_version_id)
+            self.assertFalse(s.query(db.tables["t_execution_permit"]).count())
+        self.assertFalse(list((db.home / "proofs").glob("*.json")))
+        self.action("reader", "download", id=bot)
+        self.assertEqual(self.action("reader", "get", **self.root), self.items[-1])
 
     def test_direct_download_survives_unavailable_package_storage(self):
         vid = self.publish(self.root)["id"]
@@ -443,6 +499,36 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(self.action("reader", "library"), [])
         self.assertEqual(self.action("reader", "list"), [])
         self.assertNotIn(self.connections["reader"]["token"], json.dumps(events))
+
+    def test_shared_assistant_preserves_and_executes_regex_condition(self):
+        spec = dict(self.items[-1], version="1.1.0")
+        ref = dict(self.root, version=spec["version"])
+        source, = spec["nodes"]
+        rule = dict(op="regex", path="/result", value=r"工单\s+#\d{3}\b")
+        spec["nodes"] = [source, dict(
+            source, id="route", depends_on=[source["id"]],
+            bindings={"text": spec["outputs"]["result"]},
+            conditions={source["id"]: rule},
+        )]
+        self.action("author", "save", spec=spec)
+        vid = self.publish(ref)["id"]
+        self.approve()
+        info = self.action("author", "share", id=vid,
+                           user_ids=[self.user["reader"]["id"]], revoke=False)
+        self.action("author", "delegate", id=vid, revoke=False,
+                    paths=[row["path"] for row in info["paths"]])
+        self.action("reader", "download", id=vid)
+        self.assertEqual(self.action("reader", "get", **ref), spec)
+
+        for offline, text, status in (
+            (False, "待处理工单 #123", "success"),
+            (True, "待处理工单 #1234", "skipped"),
+        ):
+            events = []
+            self.action("reader", "run", offline=offline, confirmed=True,
+                        inputs={"text": text}, _on_event=events.append, **ref)
+            self.assertTrue(any(e["node_path"] == ["route"] and e["status"] == status
+                                for e in events))
 
     def test_shared_assistant_preserves_rounds_and_downstream_bindings(self):
         spec = dict(self.items[-1], version="1.1.0")

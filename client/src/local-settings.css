@@ -1,0 +1,22 @@
+dialog.device-settings{min-width:0}
+.device-settings .config-tabs{
+  display:flex;gap:4px;align-items:center;margin:12px 0 16px;
+  padding:4px;background:var(--tint);border-radius:10px
+}
+.config-tabs button{flex:1;min-height:34px;border:0;background:transparent;color:var(--muted)}
+.config-tabs button[aria-pressed=true]{
+  background:var(--paper);color:var(--accent);font-weight:600;
+  box-shadow:0 1px 4px #172a7e1a;border-radius:7px
+}
+.config-tabs button:hover:enabled{color:var(--accent)}
+.device-settings .config-cli{min-width:0;padding-bottom:4px}
+.device-settings .config-cli .config-field{margin:18px 0 6px}
+.config-cli .config-field>div{margin-top:8px}
+.config-cli input[readonly]{background:var(--page);text-overflow:ellipsis}
+.config-cli input[readonly]:focus{text-overflow:clip}
+.config-cli button[aria-label]{width:32px;padding:6px;border-color:transparent;color:var(--muted)}
+.config-cli button[aria-label]:hover{background:var(--danger-bg);color:var(--danger)}
+@media(max-width:560px){
+  .config-cli .config-field>div{flex-wrap:wrap;justify-content:flex-end}
+  .config-cli input[readonly]{flex-basis:100%}
+}

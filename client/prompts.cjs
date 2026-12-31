@@ -43,11 +43,13 @@ const pythonRules=`每一段 code 必须从 def execute(inputs, context): 开始
 const listenerPlan='仅当用户明确要求长期监听或持续订阅且脚本需要保持连接时，设计一个明确命名的监听步骤，写清事件来源、逐条处理方式和停止条件。脚本监听期间不会触发下游节点，每条事件的动作须在该步骤内完成。长期任务不使用桌面控制或剪贴板。凭据仅用运行时敏感输入，标记 x-sensitive=true 且无默认值，禁止填入真实凭据。普通任务保持单次执行。'
 const listenerCode='定时轮询由平台调度，脚本每次只检查一次并返回，不自行循环或等待下一轮。查不到新数据时仍返回符合 output_schema 的字典，数据字段用允许的空值。禁止用报错或返回 None 表示无数据，真实异常须正常报错。仅在明确要求长期监听的步骤中，当 context.get("long_running") 为真才循环，每轮和等待期间检查 context["stop_requested"]()，为真即停止并在 finally 中释放连接。连接和流式读取设置短超时，等待可中断，空闲不忙轮询。禁止硬编码、记录或返回凭据。普通运行只作一次有界检查并按接口返回。禁止自行派生后台进程或自动重启。仍声明 1 至 3600 秒的 timeout_seconds，不新增运行模式字段。'
 const roundEndRule='「退出循环」优先于「本轮结束」。「本轮结束」不停止持续循环。命中后，有数据的分支仍按连线条件执行。若该流程传给某条分支的字段全为空，即使设为「始终执行」也跳过该分支。未命中时可按连线条件处理空值。下游处理完再按间隔继续。'
-const loopPlan=`只有明确要求定时轮询或重复执行时，才在助手的流程节点增加可选字段 "loop":{"count":0,"interval_seconds":10}。count 固定为 0，表示持续循环，interval_seconds 是每轮结束后的间隔秒数（1 至 86400 的整数）。新循环默认持续、间隔 10 秒。普通节点省略 loop，禁止用空对象占位。流程内的步骤不能设 loop。
+const loopInstructions=branches=>`只有明确要求定时轮询或重复执行时，才在助手的流程节点增加可选字段 "loop":{"count":0,"interval_seconds":10}。count 固定为 0，表示持续循环，interval_seconds 是每轮结束后的间隔秒数（1 至 86400 的整数）。新循环默认持续、间隔 10 秒。普通节点省略 loop，禁止用空对象占位。流程内的步骤不能设 loop。
 多个流程一起循环时，给每个成员写相同的 "loop":{"group":"g1","count":0,"interval_seconds":10}。每组至少两个流程，group 用 g1、g2 等不同编号。组内按依赖执行，全组完成后才触发组外下游。把每组视作一个节点后仍不能出现环路。独立循环省略 group。要从头重复整个多流程助手时，将全部流程放入同一循环组。
 循环默认按本轮输出判断。若下游从某个前驱读取的本轮字段全为空，平台自动跳过依赖该结果的流程。未绑定字段时看该前驱的整个输出。空对象、空数组、空白文本和 null 视为空，0 和 false 有效。并行汇合不沿用上轮结果，独立分支照常执行。空轮也继续循环。本轮结束后整组只等待一次，经过 interval_seconds 秒从循环起点的第一步重新执行。草稿中的持续循环只试一轮。
-自定义连线、本轮结束条件和退出循环条件由用户在助手画布设置，不要在方案中输出 conditions、end_round、exit_loop 或其他分支字段。${roundEndRule}只有手动停止或满足「退出循环」条件才结束整个循环助手。需要按条件退出时，让流程输出可判断的字段，不要在脚本里退出助手。
+${branches}${roundEndRule}只有手动停止或满足「退出循环」条件才结束整个循环助手。需要按条件退出时，让流程输出可判断的字段，不要在脚本里退出助手。
 定时查邮件并分析时，若未要求组合循环，只给检查流程设置 loop，每次查一次。让输出定义允许空列表，无新邮件时返回 {"emails": []}。分析流程只绑定邮件列表，不绑定 count 等统计字段，以免无新邮件时误触发。下游不要再设独立循环或改成脚本监听，否则可能阻塞下一轮。`
+const loopPlan=loopInstructions('自定义连线、本轮结束条件和退出循环条件由用户在助手画布设置，不要在方案中输出 conditions、end_round、exit_loop 或其他分支字段。')
+const mcpLoopPlan=loopInstructions('在下游节点用 "conditions":{"1":{"op":"regex","path":"/subject","value":"发票|报销"}} 指定直接前驱 1 的条件。正则用 RE2，仅匹配普通文本。显式条件覆盖连线默认规则，汇合须满足全部前驱条件。循环范围内用 end_round 和 exit_loop 判断当前流程的输出，仅在用户明确要求结束整个助手时设置 exit_loop。不要在条件中填写敏感数据。')
 
 const ports=`仅从本轮对应层级的候选中选择可复用的资源。matches 是需求中命中的词，排序不代表可用性或执行顺序。仅凭类型相同不能断定业务用途。禁止用无关节点代替。
 resource 是候选代号。depends_on 和 bindings 中的 node 是 nodes 数组从 1 开始的整数位置。输入 i1 属于当前节点，输出 o1 属于所选前驱。显式绑定只引用直接前驱真实存在的端口，且含义匹配、类型相同或由 integer 传给 number。未确定的映射省略该项，交由本地匹配或开放为运行入参。无映射写 {}。不得写固定值、路径或画布坐标。上游 format=file 的结果可以传给下游 file 输入，save-file 由用户另选输出位置，不得绑定到已有文件。`
@@ -193,4 +195,4 @@ function implementationInstruction(extra){
     listenerCode,pythonRules
   ].join('\n')
 }
-module.exports={abilities,layers,examples,guidance,instruction,planningInstruction,implementationInstruction,listenerPlan,listenerCode,loopPlan,roundEndRule}
+module.exports={abilities,layers,examples,guidance,instruction,planningInstruction,implementationInstruction,listenerPlan,listenerCode,loopPlan,mcpLoopPlan,roundEndRule}

@@ -4,9 +4,68 @@ import json
 from pathlib import Path
 from uuid import UUID
 
+from sqlalchemy import event, select
+
 from shared.database import now, uid
 from shared.files import publish
 from shared.protocol import canonical, ensure
+
+
+def _path(directory, row):
+    ensure(
+        not directory.is_symlink() and not directory.is_junction()
+        and Path(row.workspace_path).name == row.workspace_path
+        and row.workspace_path.endswith(".json"),
+        "草稿路径无效",
+    )
+    path = directory / row.workspace_path
+    ensure(not path.is_symlink(), "草稿文件不能是软链接")
+    return path
+
+
+def read_document(directory, row):
+    document = json.loads(_path(directory, row).read_bytes())
+    ensure(isinstance(document, dict), "草稿内容无效")
+    return document
+
+
+def clear_draft_category(repo, name):
+    """Keep unfinished edits, including generated children, on category removal."""
+    directory = repo.root.parent / "drafts"
+    session = repo.session
+    old, new = [], []
+
+    def discard(paths):
+        for path in paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass  # Committed drafts already point at complete new files.
+
+    event.listen(session, "after_commit", lambda _: discard(old), once=True)
+    event.listen(session, "after_rollback", lambda _: discard(new), once=True)
+    for row in session.scalars(select(repo.tables["t_resource_draft"])):
+        try:
+            doc = read_document(directory, row)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"无法检查草稿「{row.title}」的分类，请先修复或丢弃该草稿。") from exc
+        resources = [doc]
+        for field in ("generatedWorkflows", "generatedSteps"):
+            if isinstance(doc.get(field), list):
+                resources.extend(r for r in doc[field] if isinstance(r, dict))
+        changed = False
+        for resource in resources:
+            category = resource.get("category")
+            if isinstance(category, str) and category.strip() == name:
+                resource.pop("category")
+                changed = True
+        if changed:
+            old.append(directory / row.workspace_path)
+            row.workspace_path = uid() + ".json"
+            row.revision_no += 1
+            row.updated_at = now()
+            new.append(directory / row.workspace_path)
+            publish(new[-1], canonical(doc))
 
 
 def draft(app, req):
@@ -17,7 +76,7 @@ def draft(app, req):
     Version = db.tables["t_resource_version"]
     Draft = db.tables["t_resource_draft"]
     directory = db.home / "drafts"
-    ensure(not directory.is_symlink(), "草稿目录不能是软链接")
+    ensure(not directory.is_symlink() and not directory.is_junction(), "草稿目录不能是软链接")
     previous = None
     with db.session(write=action != "draftGet") as s:
         # One autosave slot for each new kind and for each specific revision.
@@ -39,20 +98,12 @@ def draft(app, req):
             ensure(version, "找不到本地原始版本")
         slot = kind + "-" + (version.id if version else "new")
         row = s.get(Draft, slot)
-        if row:
-            ensure(
-                Path(row.workspace_path).name == row.workspace_path
-                and row.workspace_path.endswith(".json"),
-                "草稿路径无效",
-            )
-            previous = directory / row.workspace_path
-            ensure(not previous.is_symlink(), "草稿文件不能是软链接")
         if action == "draftGet":
             if not row:
                 return None
-            return dict(
-                document=json.loads(previous.read_bytes()), updated_at=row.updated_at
-            )
+            return dict(document=read_document(directory, row), updated_at=row.updated_at)
+        if row:
+            previous = _path(directory, row)
         if action == "draftDelete":
             if not row:
                 return None

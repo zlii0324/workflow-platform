@@ -15,7 +15,7 @@ import {excelStep} from './excel.ts'
 const template='def execute(inputs: dict, context: dict) -> dict:\n    text = inputs["text"].strip()\n    return {"text": text}'
 const schema=(description:string)=>({type:'object',properties:{text:{type:'string',description}},required:['text'],additionalProperties:false})
 const abilities={file_read:'读取文件',file_write:'写入文件',file_delete:'删除文件',network:'网络',clipboard:'剪贴板',desktop_control:'桌面控制',subprocess:'子进程',database:'数据库'}
-type Props={aiPrompt?:string;initialCategory?:string;beforeLeave:RefObject<null|(()=>Promise<boolean>)>;kind:Kind;base?:Spec;library:Meta[];done:(m:Meta)=>void;cancel:()=>void}
+type Props={aiPrompt?:string;initialCategory?:string;categories?:string[];beforeLeave:RefObject<null|(()=>Promise<boolean>)>;kind:Kind;base?:Spec;library:Meta[];done:(m:Meta)=>void;cancel:()=>void}
 type Settings={platforms?:string[];category?:string;tags?:string[];idempotent?:boolean;max_retries?:number;retry_interval_seconds?:number}
 function initial(base?:Spec & Settings,initialCategory?:string){
   return {uuid:base?.uuid??crypto.randomUUID(),name:base?.name??'',description:base?.description??'',scenes:base?.scenarios.join('\n')??'',
@@ -53,7 +53,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
     const draft=refreshDraftReferences(stored.document,library)
     return {...draft,category:categoryName(draft.category)}
   })
-  const categories=categoryOptions(library)
+  const categories=categoryOptions(library,props.categories)
   const counted=kind==='assistant'&&[...(base?.nodes??[]),...(stored?.document.graph??[])].some(n=>n.loop&&n.loop.count!==0)
   const [error,fail]=useState(''),[busy,setBusy]=useState(false),[note,notify]=useState(
     !stored?'':doc.graph===stored.document.graph?'已恢复本机草稿':'草稿已关联最新资源，请核对映射')
@@ -137,6 +137,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
       if(!String(doc[field]).trim())return focusField(field,'请填写'+title+'。')
     }
     if(Array.from(doc.category.trim()).length>256)return focusField('category','分类最多 256 个字符。')
+    if(doc.category.trim()==='general')return focusField('category','general 是旧版的空分类标识，请换个名称或留空。')
     if(doc.name.trim()===doc.description.trim())return focusField('description','请说明具体用途和处理结果，避免与名称完全相同。')
     if(kind==='step'){
       for(const field of ['input','output'] as const){

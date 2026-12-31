@@ -30,6 +30,7 @@ from referencing import Registry
 from client.engine.debug import Control, open_journal, preview, trim_logs
 from client.engine.dependencies import DependencyError, prepare, venv_python
 from client.engine.processes import resident_tree, terminate
+from shared.branch_regex import compile_pattern
 from shared.protocol import (
     check_files, group_dependencies, loop_scope, loop_units, script_alias,
     validate_conditions, validate_loop, validate_round_ends,
@@ -126,6 +127,8 @@ def _matches(rule, output):
     value = _read_field(output, rule.get("path", ""))
     if op in ("empty", "not_empty"):
         return _has_data(value) == (op == "not_empty")
+    if op == "regex":
+        return isinstance(value, str) and compile_pattern(rule["value"]).search(value) is not None
     return value is not _MISSING and (value == rule["value"]) == (op == "eq")
 
 

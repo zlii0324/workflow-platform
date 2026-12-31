@@ -45,10 +45,12 @@ def _interface(schema):
     return result
 
 
-def _updated_graph(repo, row, heads, origins):
+def _updated_spec(repo, row, heads, origins, clear_category):
     spec = repo.load(*key(row))
-    changed = False
-    for node in spec["nodes"]:
+    if clear_category:
+        spec.pop("category", None)
+    changed = clear_category
+    for node in spec.get("nodes", []):
         child = heads[node["uuid"]]
         if child["version"] == node["version"] or child["status"] != "ready":
             continue
@@ -63,16 +65,18 @@ def _updated_graph(repo, row, heads, origins):
         return None
     major, minor, patch = version_number(row)
     spec["version"] = f"{major}.{minor}.{patch + 1}"
-    spec["changelog"] = "同步本机依赖"
+    spec["changelog"] = "移除本机分类" if clear_category else "同步本机依赖"
     validate(spec, repo.load)
     return spec
 
 
-def _advance(repo, row, heads, origins):
+def _advance(repo, row, heads, origins, clear_category):
     """Rebuild indices via the normal save path. Never patch a signed manifest."""
     try:
-        spec = _updated_graph(repo, row, heads, origins)
+        spec = _updated_spec(repo, row, heads, origins, clear_category)
     except (KeyError, ValueError):
+        if clear_category:
+            raise  # Explicit changes must succeed together or roll back.
         # A damaged manifest or missing script must not block other resources.
         # Leave this graph and its exact dependencies in place for repair.
         return row
@@ -88,12 +92,12 @@ def _advance(repo, row, heads, origins):
     return dict(row, id=vid, version=spec["version"])
 
 
-def compact(repo, owner, saved_base=None):
+def compact(repo, owner, saved_base=None, *, clear_categories=frozenset()):
     """Run inside the caller's write transaction, including on legacy upgrade."""
     s, tables = repo.session, repo.tables
     rows = repo.list()
     heads = {row["uuid"]: row for row in latest_rows(rows)}
-    if len(rows) == len(heads):
+    if len(rows) == len(heads) and not clear_categories:
         return
     origin = tables["t_local_origin"]
     origins = dict(s.execute(select(origin.version_id, origin.origin_kind)).all())
@@ -107,15 +111,16 @@ def compact(repo, owner, saved_base=None):
             # Never delete the last intact copy in a damaged workspace.
             damaged.add(uuid)
     retired = {r["id"] for r in old if r["uuid"] not in damaged}
-    # Advance workflows first so a single assistant revision picks up all changes.
-    for kind in ("workflow", "assistant"):
+    # Apply metadata and dependency changes in one revision per resource.
+    for kind in ("step", "workflow", "assistant"):
         for uuid, row in heads.items():
             vid = row["id"]
-            if (row["kind"] != kind or not links[vid] & retired
+            clear_category = vid in clear_categories
+            if (row["kind"] != kind or not (clear_category or links[vid] & retired)
                     or row["owner"] != owner or row["status"] != "ready"
                     or origins.get(vid) not in ("local", "generated")):
                 continue
-            updated = _advance(repo, row, heads, origins)
+            updated = _advance(repo, row, heads, origins, clear_category)
             if updated is not row:
                 heads[uuid] = updated
                 retired.add(vid)
@@ -159,6 +164,14 @@ def compact(repo, owner, saved_base=None):
     _remove(repo, retired - keep, files)
 
 
+def _remove_permits(repo, batch, files):
+    permit = repo.tables["t_execution_permit"]
+    affected = permit.root_version_id.in_(batch)
+    files.extend(("proofs", name) for name in repo.session.scalars(
+        select(permit.proof_key).where(affected)) if name)
+    repo.session.execute(delete(permit).where(affected))
+
+
 def _remove(repo, obsolete, files):
     """Respect RESTRICT constraints. Keep transfer audit rows and their hashes."""
     s, t = repo.session, repo.tables
@@ -175,11 +188,7 @@ def _remove(repo, obsolete, files):
         transfer = t["t_resource_transfer"]
         s.execute(update(transfer).where(transfer.local_version_id.in_(batch))
                   .values(local_version_id=None))
-        permit = t["t_execution_permit"]
-        affected = permit.root_version_id.in_(batch)
-        files.extend(("proofs", name) for name in s.scalars(
-            select(permit.proof_key).where(affected)) if name)
-        s.execute(delete(permit).where(affected))
+        _remove_permits(repo, batch, files)
         source, param = t["t_parameter_source"], t["t_resource_parameter"]
         params = select(param.id).where(param.version_id.in_(batch))
         s.execute(delete(source).where(source.parameter_id.in_(params)))

@@ -109,7 +109,7 @@ class PackagingTests(unittest.TestCase):
                     self.assertIs(config["workflowStandalone"], standalone)
                     self.assertTrue((app / config["main"]).is_file())
                     for name in ("ai-settings.cjs", "ai-revision.cjs", "candidate-shapes.cjs", "local-settings.cjs", "reader.cjs",
-                                 "mcp-service.cjs", "mcp-tools.cjs", "mcp-transport.cjs",
+                                 "chat-store.cjs", "mcp-service.cjs", "mcp-tools.cjs", "mcp-transport.cjs",
                                  "residents.cjs", "opencode-cli.cjs", "opencode-config.cjs"):
                         self.assertTrue((app / name).is_file())
                     backend = resources / "backend"
@@ -125,8 +125,12 @@ class PackagingTests(unittest.TestCase):
                         "client/demos/excel.py",
                         "client/migration/client.sql",
                         "client/migration/client_v12_publisher.sql",
+                        "client/migration/client_v12_categories.sql",
+                        "client/engine/categories.py",
+                        "client/engine/removal.py",
                         "client/engine/generated.py",
                         "shared/database.py",
+                        "shared/branch_regex.py",
                         "shared/resources.py",
                     ):
                         self.assertTrue((backend / file).is_file(), file)
@@ -162,7 +166,7 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(len(names), len(set(names)))
             self.assertNotIn("lief", names)
             self.assertTrue(
-                {"pip", "sqlalchemy", "cryptography", "psutil"} <= set(names)
+                {"pip", "sqlalchemy", "cryptography", "psutil", "google-re2"} <= set(names)
             )
             for name in ("flask", "waitress", "python-dotenv", "colorama"):
                 self.assertEqual(name in names, standalone)

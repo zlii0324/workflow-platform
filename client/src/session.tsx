@@ -32,9 +32,11 @@ export type McpReview={id:string;action:'save'|'run'|'output';title:string;detai
 export type ModelProgress={phase:'plan'|'implement'|'validate'|'assemble';calls:number;completed:number;total:number}
 export type RunEvent=ProgressStatus & {name:string;iteration?:number;node_path:string[];duration_ms?:number;script_line?:number;error_code?:string;attempt?:number;inputs?:unknown;outputs?:unknown;execution_id?:string;at?:string}
 type Action='browse'|'outputFile'|'llmSettingsOpenCode'|'chooseFile'|'config'|'llmTest'|'history'|'admin'|'llmPreview'|'llmGenerate'|'llmValidate'|'control'|'list'|'get'|'save'|'run'|'inspect'|'draftPut'|'draftGet'|'draftDelete'
+  |'categoryCreate'|'categoryDelete'|'resourceDelete'|'validateRegex'
   |'llmSettings'|'llmSettingsSave'|'llmSettingsReset'|'llmSettingsTest'|'llmCancel'
   |'residentList'|'residentStart'|'residentStop'
   |'llmAssistPreview'|'llmAssist'|'cliPaths'|'cliPick'|'cliRun'|'cliCancel'
+  |'chatLoad'|'chatSave'|'chatClear'
   |'preflight'|'upload'|'library'|'download'|'access'|'recipients'|'share'|'delegate'
 type Session={
   user:User

@@ -5,7 +5,7 @@ export type Property={type:string;description:string;default?:unknown}
 export type Schema={type:'object';properties:Record<string,Property>;required?:string[]}
 export type Binding={source:'input'|'node'|'constant';node?:string;path?:string;value?:unknown}
 export type WorkflowLoop={count:number;interval_seconds:number;group?:string}
-export type BranchCondition={op:'empty'|'not_empty'|'eq'|'ne'|'always';path?:string;value?:string|number|boolean}
+export type BranchCondition={op:'empty'|'not_empty'|'eq'|'ne'|'regex'|'always';path?:string;value?:string|number|boolean}
 export const loopGroupLabel=(id:string)=>'循环组 '+id.replace(/^g([1-9][0-9]*)$/,'$1')
 type NodeRef=Ref & {id:string;x?:number;y?:number;confirm_required?:boolean;loop?:WorkflowLoop;conditions?:Record<string,BranchCondition>;end_round?:BranchCondition;exit_loop?:BranchCondition;bindings:Record<string,Binding>;depends_on:string[]}
 export type Spec=Meta & {scenarios:string[];input_schema:Schema;output_schema:Schema;

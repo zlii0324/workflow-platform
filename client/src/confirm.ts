@@ -1,7 +1,7 @@
 // A second deliberate action is required. Keep the safe option focused, including
 // when opened from a form or from another modal dialog.
 let pending = false
-export function confirmAction(title:string, detail:string, accept='确认继续'):Promise<boolean>{
+export function confirmAction(title:string, detail:string, accept='确认继续',danger=false):Promise<boolean>{
   if(pending)return Promise.resolve(false)
   pending=true
   const trigger=document.activeElement
@@ -21,7 +21,7 @@ export function confirmAction(title:string, detail:string, accept='确认继续'
     const cancel=document.createElement('button'), ok=document.createElement('button')
     cancel.textContent='取消'
     ok.textContent=accept
-    ok.className='primary'
+    ok.className=danger?'primary danger-confirm':'primary'
     ok.disabled=true
     const guard=window.setTimeout(()=>{ok.disabled=false},300)
     cancel.autofocus=true

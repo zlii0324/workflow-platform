@@ -111,7 +111,7 @@ for(const kind of ['workflow','assistant']){
         ...(kind==='assistant'?{loop:{count:0,interval_seconds:10},
           end_round:{op:'eq',path:'/private_output',value:'私有终止值'},
           exit_loop:{op:'eq',path:'/private_output',value:'私有退出值'},
-          conditions:{old_a:{op:'eq',path:'/private_output',value:'私有分支值'}}}:{}),
+          conditions:{old_a:{op:'regex',path:'/private_output',value:'^私有分支值\\d+$'}}}:{}),
         bindings:{private_input:{source:'node',node:'old_a',path:'/private_output'},
           private_fixed:{source:'constant',value:'禁止外发常量'}}}
     ]}

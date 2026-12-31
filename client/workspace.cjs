@@ -1,10 +1,17 @@
 // Only the Electron main process holds the bearer token and chooses the local directory.
 const path = require('node:path')
-const {createHash} = require('node:crypto')
+const fs = require('node:fs')
+const {createHash,randomUUID} = require('node:crypto')
 const {createAiSettings} = require('./ai-settings.cjs')
+const {createChatStore} = require('./chat-store.cjs')
 const settingsActions=new Set(['llmSettings','llmSettingsOpenCode','llmSettingsSave','llmSettingsReset','llmSettingsTest'])
 const localReads = new Set(['browse','history','list','get','inspect','outputFile'])
-const localActions = new Set([...localReads,'save','run','draftGet','draftPut','draftDelete'])
+const categoryWrites = new Set(['categoryCreate','categoryDelete'])
+const catalogWrites = [...categoryWrites,'resourceDelete']
+const cliChanges = ['cliPick','cliBrowse','cliSavePaths','cliRun']
+const cliFields = ['directory','executable']
+const activeResidentStates = new Set(['starting','running','waiting','exiting','stopping'])
+const localActions = new Set([...localReads,...catalogWrites,'save','run','draftGet','draftPut','draftDelete'])
 const remoteFields = new Map([
   ['preflight',['uuid','version']], ['upload',['uuid','version','selected']],
   ['library',[]], ['download',['id','uuid','version']], ['access',['id']], ['recipients',['id','query']],
@@ -36,6 +43,45 @@ function serverURL(value) {
     throw Error('登录服务须使用 HTTPS 或本机回环地址。')
   }
   return url.href.replace(/\/+$/, '')
+}
+
+// Keep chooser results in this login only. A renderer may commit a path it
+// browsed for, but cannot select a different program by typing an IPC payload.
+function validCliPath(value){
+  return typeof value==='string'&&value.length<=32768&&path.isAbsolute(value)&&
+    !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(value)
+}
+function cliPreferences(dir,cli){
+  const file=path.join(dir,'cli-paths.json')
+  const detected=cli.discover?.()??'opencode'
+  let paths={directory:'',executable:detected}
+  try{
+    const info=fs.lstatSync(file,{throwIfNoEntry:false})
+    if(info){
+      if(!info.isFile()||info.size>256*1024)throw Error()
+      const {directory,executable}=JSON.parse(fs.readFileSync(file,'utf8'))
+      if(directory!==''&&!validCliPath(directory)||
+         executable!==''&&executable!==detected&&!validCliPath(executable))throw Error()
+      paths={directory,executable}
+    }
+  }catch{throw Error('无法读取本机 OpenCode 配置，请检查账号目录中的 cli-paths.json。')}
+  const allowed={directory:new Set(['',paths.directory]),executable:new Set(['',detected,paths.executable])}
+  function save({directory,executable}){
+    if(!allowed.directory.has(directory)||!allowed.executable.has(executable))
+      throw Error('请通过系统选择窗口指定 OpenCode 程序和工作目录。')
+    const tmp=file+'.'+randomUUID()+'.tmp'
+    try{
+      fs.mkdirSync(dir,{recursive:true,mode:0o700})
+      fs.writeFileSync(tmp,JSON.stringify({directory,executable}),{flag:'wx',mode:0o600})
+      fs.renameSync(tmp,file)
+    }catch{
+      try{fs.unlinkSync(tmp)}catch{}
+      throw Error('无法保存 OpenCode 配置，请检查本机工作区权限。')
+    }
+    Object.assign(paths,{directory,executable})
+    return {...paths}
+  }
+  return {paths,allowed,save}
 }
 
 function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader,confirmRun,control,llmEnv,onModelProgress,safeStorage,confirmHost,openAdmin,revealConfig,chooseFile,outputFile,localSettings,mcp,residents,cli,fetchImpl=fetch}) {
@@ -81,6 +127,7 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
       if(typeof refresh_token==='string'&&refresh_token)next.refreshToken=refresh_token
       if(epoch!==loginEpoch){void revoke(next);return denied()}
       next.ai=createAiSettings({dir:next.dir,defaults:llmEnv,safeStorage,confirmHost})
+      next.chats=createChatStore(next.dir,safeStorage)
       await residents?.attach(next.dir,next.expires)
       if(epoch!==loginEpoch){residents?.detach(next.dir,false);void revoke(next);return denied()}
       current=next
@@ -178,13 +225,24 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
   async function openCodeTask(session,req){
     if(!cli)return {ok:false,error:'未安装 OpenCode 调用组件。'}
     if(session.cliTask)return busy()
-    const paths=session.cliPaths??={directory:'',executable:cli.discover?.()??'opencode'}
+    const {paths,allowed,save}=session.cliPreferences??=cliPreferences(session.dir,cli)
     if(req.action==='cliPaths')return success({...paths})
-    if(req.action==='cliPick'){
-      if(!['directory','executable'].includes(req.field))return {ok:false,error:'请选择目录或程序。'}
-      const selected=await cli.pick(req.field)
+    if(req.action==='cliSavePaths'){
+      if(Object.keys(req).some(k=>k!=='action'&&!cliFields.includes(k)))
+        return {ok:false,error:'OpenCode 配置参数无效。'}
+      return success(save(req))
+    }
+    if(req.action==='cliPick'||req.action==='cliBrowse'){
+      const {field}=req
+      if(!cliFields.includes(field))return {ok:false,error:'请选择目录或程序。'}
+      const selected=await cli.pick(field)
       if(current!==session||session.expires<=Date.now())return locked(session)
-      if(selected)paths[req.field]=selected
+      if(selected){
+        if(!validCliPath(selected))return {ok:false,error:'请重新选择有效的本机绝对路径。'}
+        allowed[field].add(selected)
+      }
+      if(req.action==='cliBrowse')return success(selected||null)
+      if(selected)paths[field]=selected
       return success({...paths})
     }
     // Only accept the exact program and working directory shown in this session.
@@ -272,24 +330,49 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
   }
 
   async function browse(session,req){
-    const list=await dispatchEngine({action:'list'},session.dir)
+    const list=await dispatchEngine({action:'list',includeCategories:true},session.dir)
     if(current!==session||session.expires<=Date.now())return locked(session)
     if(!list.ok)return list
-    const items=list.data
+    const catalog=Array.isArray(list.data)?{items:list.data}:{items:list.data.items,categories:list.data.categories}
+    const {items}=catalog
     const matches=items.filter(x=>!req.kind||req.kind==='all'||x.kind===req.kind)
     const selected=matches.find(x=>x.uuid===req.uuid)
       ??matches.find(x=>x.kind==='assistant')??matches[0]
-    if(!selected)return success({items})
+    if(!selected)return success(catalog)
     const {uuid,version}=selected
     const detail=await dispatchEngine({action:'get',uuid,version},session.dir)
     if(current!==session||session.expires<=Date.now())return locked(session)
-    return success(detail.ok?{items,detail:detail.data}:{items,error:detail.error})
+    return success(detail.ok?{...catalog,detail:detail.data}:{...catalog,error:detail.error})
   }
 
   async function request(req,external) {
     if(external&&(external.session!==current||external.signal.aborted||
         !['list','get','inspect','session','llmCandidates','validate','save','run'].includes(req.action)))return denied()
     if(req?.action==='cliCancel')return success(await stopCli())
+    // Keep account-local history synchronous and independent of the network,
+    // the Python reader, and OpenCode. The external allow-list runs first.
+    if(['chatLoad','chatSave','chatClear'].includes(req?.action)){
+      if(!current)return denied()
+      if(current.expires<=Date.now())return locked(current)
+      const save=req.action==='chatSave'
+      if(Object.keys(req).some(k=>k!=='action'&&!(save&&k==='history')))
+        return {ok:false,error:'对话记录参数无效。'}
+      const {chats}=current
+      return success(save?chats.save(req.history):req.action==='chatClear'?chats.clear():chats.load())
+    }
+    // The editor only compiles the expression locally. Do not send sample
+    // outputs to the reader or trigger a network check on each keystroke.
+    if(req?.action==='validateRegex'){
+      const session=current
+      if(!session)return denied()
+      if(session.expires<=Date.now())return locked(session)
+      const {pattern}=req
+      if(Object.keys(req).length!==2||typeof pattern!=='string'||!pattern||
+          pattern.length>2048||[...pattern].length>1024)
+        return {ok:false,error:'请仅提供 1 至 1024 个字符的正则表达式。'}
+      const result=await dispatchEngine({action:'validateRegex',pattern},session.dir)
+      return current===session&&session.expires>Date.now()?result:locked(session)
+    }
     // Sleep may span the entire access lifetime, including the scheduled timer.
     // Wait only on expiry so ordinary actions and cancellation stay synchronous.
     if(current&&current.expires<=Date.now()&&
@@ -336,7 +419,7 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
       return success(await localSettings(req,false))
     }
     if (!session) return action==='session' ? success(null) : denied()
-    if(['cliPaths','cliPick','cliRun'].includes(action))return openCodeTask(session,req)
+    if(action==='cliPaths'||cliChanges.includes(action))return openCodeTask(session,req)
     const fields = remoteFields.get(action)
     if (action==='session') {
       const check=await verify(session)
@@ -439,6 +522,25 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
         }
       }
       const payload = {action}
+      if(categoryWrites.has(action)){
+        if(typeof req.name!=='string'||!req.name.trim())return {ok:false,error:'请输入分类名称。'}
+        payload.name=req.name.trim()
+        if(action==='categoryDelete'){
+          if(!Array.isArray(req.expected)||!req.expected.every(row=>
+            typeof row?.uuid==='string'&&typeof row.version==='string'))
+            return {ok:false,error:'请刷新资源列表后再删除分类。'}
+          payload.expected=req.expected.map(({uuid,version})=>({uuid,version}))
+        }
+      }
+      if(action==='resourceDelete'){
+        const {uuid,version}=req
+        if(typeof uuid!=='string'||!uuid.trim()||typeof version!=='string'||!version.trim())
+          return {ok:false,error:'请刷新列表后重新选择要删除的资源。'}
+        if(residents?.list(session.dir).some(job=>activeResidentStates.has(job.status)&&
+            (job.uuid===uuid||job.step?.uuid===uuid)))
+          return {ok:false,error:'该资源正在使用，请先到「长期运行助手」停止对应任务，待其完全停止后再删除。'}
+        Object.assign(payload,{uuid,version})
+      }
       if (fields || isRun) {
         payload.connection = {url:base,token:session.token,account:session.user.uuid,public_key:session.publicKey,offline}
         for(const field of fields||[]) payload[field]=req[field]
@@ -475,15 +577,18 @@ function createWorkspace({url,publicKey,home,send,dispatchEngine=send,stopReader
   }
   // Synchronous guard before verification, dialogs or network I/O. Background
   // reads remain concurrent, autosaves are serialized by the editor.
-  const guarded=new Set(['login','logout','save','run','upload','download','share','delegate','control',
+  const guarded=new Set([...catalogWrites,'login','logout','save','run','upload','download','share','delegate','control',
     'llmTest','llmSettingsTest','llmSettingsSave','llmSettingsReset','llmSettingsOpenCode',
     'draftDelete','localSettingsSave','localSettingsPick','chooseFile','admin','residentStart','residentStop',
-    'cliPick','cliRun','cliCancel'])
+    ...cliChanges,'cliCancel'])
   const pending=new Set()
   async function dispatch(req,external){
     const action=req?.action
     if((pending.has('localSettingsSave')&&!['llmCancel','residentStop','residentList'].includes(action))||
-       (pending.has('cliPick')&&action==='cliRun')||
+       (catalogWrites.includes(action)&&catalogWrites.some(write=>pending.has(write)))||
+       (action==='resourceDelete'&&pending.has('residentStart'))||
+       (action==='residentStart'&&pending.has('resourceDelete'))||
+       (cliChanges.includes(action)&&cliChanges.some(change=>pending.has(change)))||
        (action==='localSettingsSave'&&(pending.size||current?.generation))||pending.has(action))return busy()
     const lock=guarded.has(action)
     if(lock)pending.add(action)

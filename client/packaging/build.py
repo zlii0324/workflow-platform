@@ -35,6 +35,7 @@ CLIENT_SOURCES = (
     "client/demos/*.py",
     "client/migration/client.sql",
     "client/migration/client_v12_publisher.sql",
+    "client/migration/client_v12_categories.sql",
     "shared/*.py",
 )
 SERVER_SOURCES = (
@@ -123,6 +124,7 @@ def common(resources, site, target, cache, ui=CLIENT, *, standalone=False):
         "reader.cjs",
         "local-settings.cjs",
         "ai-settings.cjs",
+        "chat-store.cjs",
         "ai-revision.cjs",
         "candidate-shapes.cjs",
         "mcp-service.cjs",
@@ -278,7 +280,7 @@ def mac_runtime(runtime, standalone):
         "-I",
         "-B",
         "-c",
-        "import sys,ssl,sqlite3,cryptography,pip,sqlalchemy,jsonschema,psutil;"
+        "import sys,ssl,sqlite3,cryptography,pip,sqlalchemy,jsonschema,psutil,re2;"
         "assert sys.prefix == sys.argv[1];"
         + ("import flask,waitress,dotenv" if standalone else ""),
         runtime,

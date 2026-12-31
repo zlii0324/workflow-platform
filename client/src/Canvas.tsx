@@ -100,7 +100,7 @@ function withoutEnd(card:Card,action:LoopAction){
   const {[action]:_,...rest}=card
   return rest
 }
-const badge={always:'始终',empty:'为空',not_empty:'非空',eq:'等于',ne:'不等'}
+const badge={always:'始终',empty:'为空',not_empty:'非空',eq:'等于',ne:'不等',regex:'正则'}
 function edge(x:number,y:number,tx:number,ty:number){
   const bend=Math.max(36,Math.abs(tx-x)*.43)
   return 'M'+x+' '+y+' C'+(x+bend)+' '+y+', '+(tx-bend)+' '+ty+', '+tx+' '+ty

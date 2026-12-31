@@ -72,6 +72,34 @@ test('工具只暴露检索、描述、创建和运行助手，顺序创建复�
   assert.equal(state.runs.length,1)
 })
 
+test('MCP 资源摘要和搜索隐藏未分类占位值，保留用户自定义分类',async()=>{
+  const {send}=setup()
+  const child={...flow,category:'general',nodes:[{...first,step:{...step,category:'general'}}]}
+  const saved=await send('create_assistant',{...assistant,category:'general',nodes:[{...first,workflow:child}]})
+  assert.deepEqual(saved.created.map(item=>item.category),['',''])
+  assert.deepEqual((await send('list_resources')).items.map(item=>item.category),['','',''])
+  assert.equal((await send('describe_resource',{resource:saved.ref})).category,'')
+  assert.equal((await send('run_assistant',{resource:saved.ref,inputs:{text:'x'}})).category,'')
+  assert.equal((await send('list_resources',{query:'general'})).total,0)
+  await send('create_step',{...step,category:'GENERAL'})
+  assert.deepEqual((await send('list_resources',{query:'general'})).items.map(item=>item.category),['GENERAL'])
+})
+
+test('MCP 按 UUID 防止重复创建，桌面删除后允许使用新的请求号重建',async()=>{
+  const {state,send}=setup()
+  const create=request_id=>send('create_step',{...step,request_id})
+  const saved=await create('original')
+  state.rows[0].version='1.0.1'
+  await assert.rejects(create('after-upgrade'),{code:'ALREADY_PROCESSED'})
+  state.rows=[]
+  await assert.rejects(create('original'),{code:'ALREADY_PROCESSED'})
+  const fresh=await create('after-deletion')
+  assert.notEqual(fresh.ref,saved.ref)
+  await assert.rejects(create('another'),{code:'ALREADY_PROCESSED'})
+  assert.equal(state.reviews.length,2)
+  assert.equal(state.writes.length,2)
+})
+
 test('单次创建整套助手，先校验，拒绝、校验失败和仅验证均不落库',async()=>{
   const {state,send}=setup()
   const result=await send('create_assistant',{...assistant,validate_only:true})
@@ -198,6 +226,102 @@ test('MCP 创建、仅校验和描述均展示实际循环参数，普通下游�
     await assert.rejects(send('create_assistant',{...assistant,nodes:[{workflow:flow,...first,loop}]}))
   await assert.rejects(send('create_workflow',{...flow,nodes:[{step,...first,loop:{}}]}))
   assert.equal(state.writes.length,2)
+})
+
+test('MCP 校验和保存正则分支，审批展示完整表达式，工具返回的条件摘要不含比较值',async()=>{
+  const {state,send}=setup()
+  const source=await send('create_workflow',flow)
+  const end_round={op:'regex',path:'/result',value:'^$'}
+  const exit_loop={op:'regex',path:'/result',value:'^stop-checking$'}
+  const rule={op:'regex',path:'/result',value:'(?i)ticket-\\d+$'}
+  const args={...assistant,nodes:[
+    {...first,resource:source.ref,loop:{},end_round,exit_loop},
+    {...second,workflow:flow,conditions:{1:rule}}
+  ]}
+  const expected=[
+    {node:1,action:'end_round',op:'regex',path:'/result'},
+    {node:1,action:'exit_loop',op:'regex',path:'/result'},
+    {node:2,from:1,action:'condition',op:'regex',path:'/result'}
+  ]
+  const preview=await send('create_assistant',{...args,validate_only:true})
+  assert.equal(state.reviews.length,1)
+  state.approvals.push(false)
+  await assert.rejects(send('create_assistant',args),{code:'DECLINED'})
+  assert.equal(state.writes.length,1)
+  const saved=await send('create_assistant',args)
+  const [poll,analyze]=state.writes.at(-1).spec.nodes
+  assert.deepEqual(poll.end_round,end_round)
+  assert.deepEqual(poll.exit_loop,exit_loop)
+  assert.deepEqual(analyze.conditions,{n1:rule})
+  assert.deepEqual(analyze.bindings.text,{source:'node',node:'n1',path:'/result'})
+  for(const condition of [rule,end_round,exit_loop])
+    assert(state.reviews.at(-1).content.includes(JSON.stringify(condition.value)))
+  // Desktop-authored assistants can use arbitrary node IDs rather than n1, n2.
+  poll.id='mail'
+  analyze.depends_on=['mail']
+  analyze.conditions={mail:rule}
+  analyze.bindings.text.node='mail'
+  const detail=await send('describe_resource',{resource:saved.ref})
+  for(const result of [preview,saved,detail]){
+    assert.deepEqual(result.branches,expected)
+    assert.doesNotMatch(JSON.stringify(result),/stop-checking|ticket-/)
+  }
+  assert.equal(detail.can_run,false)
+  assert.equal(state.runs.length,0)
+})
+
+test('MCP 多前驱按序号绑定条件，保留空字符串、数字 0 和布尔 false',async()=>{
+  const {state,send}=setup()
+  const {ref:resource}=await send('create_workflow',flow)
+  Object.assign(state.rows.at(-1).output_schema.properties,{
+    count:{type:'integer',description:'计数'},done:{type:'boolean',description:'完成'}
+  })
+  const a={op:'ne',path:'/result',value:''},b={op:'eq',path:'/count',value:0},c={op:'eq',path:'/done',value:false}
+  const entry={...first,resource}
+  await send('create_assistant',{...assistant,nodes:[
+    entry,entry,entry,{...second,resource,depends_on:[1,2,3],conditions:{1:a,2:b,3:c}}
+  ]})
+  const last=state.writes.at(-1).spec.nodes.at(-1)
+  assert.deepEqual(last.conditions,{n1:a,n2:b,n3:c})
+})
+
+test('MCP 敏感字段和文件仅可判空，条件摘要不返回判空路径',async()=>{
+  const {state,send}=setup()
+  const {ref:resource}=await send('create_workflow',flow)
+  Object.assign(state.rows.at(-1).output_schema.properties,{
+    private_note:{type:'string',description:'内部备注','x-sensitive':true},
+    inbox:{type:'string',description:'邮件文件',format:'file'}
+  })
+  const check=rule=>send('create_assistant',{...assistant,validate_only:true,nodes:[
+    {...first,resource},{...second,workflow:flow,conditions:{1:rule}}
+  ]})
+  for(const path of ['/private_note','/inbox']){
+    await assert.rejects(check({op:'regex',path,value:'x'}))
+    const preview=await check({op:'not_empty',path})
+    assert.deepEqual(preview.branches,[{node:2,from:1,action:'condition',op:'not_empty'}])
+    assert.doesNotMatch(JSON.stringify(preview),/private_note|inbox/)
+  }
+})
+
+test('MCP 在审批前拒绝非法条件、非直接前驱、跨层条件及循环范围外的结束规则',async()=>{
+  const {state,send}=setup()
+  const poll={...first,workflow:flow},child={...second,workflow:flow}
+  const create=(...nodes)=>send('create_assistant',{...assistant,nodes})
+  const rule={op:'regex',path:'/result',value:'订单'}
+  for(const condition of [
+    {...rule,op:'unknown'},{op:'regex',value:'a'},{op:'regex',path:'/result'},
+    {...rule,path:'/missing'},{...rule,value:0},{...rule,value:''},{...rule,value:'字'.repeat(1025)},
+    {...rule,flags:'i'},{op:'empty',value:false},{op:'always',path:'/result'}
+  ])await assert.rejects(create(poll,{...child,conditions:{1:condition}}))
+  for(const key of ['0','2','01','n1','1.0'])await assert.rejects(create(poll,{...child,conditions:{[key]:rule}}))
+  await assert.rejects(create(poll,child,{...child,depends_on:[2],bindings:{},conditions:{1:rule}}))
+  await assert.rejects(create({...poll,loop:{},exit_loop:{op:'always'}}))
+  for(const field of [{end_round:rule},{exit_loop:rule},{conditions:{1:rule}}]){
+    await assert.rejects(create({...poll,...field}))
+    await assert.rejects(send('create_workflow',{...flow,nodes:[{...first,step,...field}]}))
+  }
+  assert.equal(state.reviews.length,0)
+  assert.equal(state.writes.length,0)
 })
 
 test('MCP 每个循环组只列出一次，独立循环仍用单个序号，审批展示所有组员',async()=>{

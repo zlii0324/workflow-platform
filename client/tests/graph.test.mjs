@@ -36,6 +36,27 @@ test('助手连线保留条件和映射，拒绝无效来源、错误类型及�
   assert.throws(()=>compileGraph('workflow',[poll,{...child,conditions:{poll:{op:'empty'}}}],[part(),part()]),/助手/)
 })
 
+test('正则条件可用于连线、本轮结束和退出循环，限普通文本字段并保留转义',()=>{
+  const rule={op:'regex',path:'/mail/subject',value:'(?i)工单\\s+#\\d{3}\\b'}
+  const poll={...card('poll'),loop:{count:0,interval_seconds:10},end_round:rule,exit_loop:rule}
+  const child=card('analyze',['poll'])
+  const props={text,mail:field('object',{properties:{subject:text}}),count:integer,
+    private:field('string',{writeOnly:true}),attachment:field('string',{format:'file'}),
+    hidden:field('object',{'x-sensitive':true,properties:{title:text}})}
+  const parts=[flow(undefined,props),flow()]
+  const compile=predicate=>compileGraph('assistant',[poll,{...child,conditions:{poll:predicate}}],parts)
+  const graph=compile(rule)
+  assert.deepEqual(graph.nodes[0].end_round,rule)
+  assert.deepEqual(graph.nodes[0].exit_loop,rule)
+  assert.deepEqual(graph.nodes[1].conditions,{poll:rule})
+  assert.deepEqual(compileGraph('assistant',graph.nodes,parts),graph)
+  for(const path of [undefined,'/count','/private','/attachment','/hidden/title','/mail','/missing']){
+    assert.throws(()=>compile({...rule,path}))
+  }
+  for(const value of [false,3,undefined,'','字'.repeat(1025)])assert.throws(()=>compile({...rule,value}))
+  assert.throws(()=>compile({op:'regex',path:'/text'}))
+})
+
 test('循环流程、组内流程和跟随者均可指向本轮结束，脱离循环后拒绝无效条件',()=>{
   const loop={group:'g1',count:0,interval_seconds:10}
   const poll={...card('poll'),loop,end_round:{op:'empty',path:'/text'}}

@@ -7,6 +7,8 @@
 | 标准版，默认 | Electron 界面、Python 引擎、公共底层、SQLite、pip | 使用[独立服务端](../server/README.md)的账号。默认连接本机 8001 端口 |
 | 单机版，`--standalone` | 标准版加本机服务和管理页 | `WF_URL` 留空时设置本机 `admin` 密码，默认端口 18765。指定地址时使用对应服务的账号 |
 
+升级到支持正则条件的版本时，请更新客户端和服务端的 Python 依赖。源码运行时，在各自环境中执行 `python -m pip install -r client/requirements.txt` 和 `python -m pip install -r server/requirements.txt`，重新构建客户端并重启两端。离线打包时请刷新下方的依赖缓存，确保包含 `google-re2`。已打包的客户端需使用新构建的安装包。
+
 ## Windows x64 重新打包
 
 ### 1. 检查工具

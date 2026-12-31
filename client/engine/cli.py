@@ -8,12 +8,10 @@ import threading
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import select
-
 from client.demos import NAMES, definitions, run_example
 from client.engine.debug import Control, history
 from client.engine.dependencies import available
-from client.engine.latest import compact, latest_rows, version_number
+from client.engine.latest import compact, version_number
 from client.engine.runner import Runner
 from client.engine.storage import ClientDatabase
 from shared.database import now, uid
@@ -86,6 +84,12 @@ class Local:
                 "请明确选择常驻步骤及其版本",
             )
             resident = key(choice)
+        if act == "validateRegex":
+            from shared.branch_regex import compile_pattern
+
+            ensure(set(req) == {"action", "pattern"}, "正则校验仅接受表达式")
+            compile_pattern(req["pattern"])
+            return True
         if act == "llmContracts":
             # The planner has no executable source. Check every interface before
             # a paid implementation request. Never use this as save validation.
@@ -112,6 +116,10 @@ class Local:
             )
         if act == "history":
             return history(self.db.home / "logs", key(req))
+        if act == "resourceDelete":
+            from client.engine.removal import remove_resource
+
+            return remove_resource(self, req)
         if act in ("draftGet", "draftPut", "draftDelete"):
             from client.engine.drafts import draft
 
@@ -179,24 +187,6 @@ class Local:
                     is not None
                 )
 
-            def catalog():
-                # Fetch provenance and current visibility together. Never expose
-                # imported dependency-only versions as stand-alone resources.
-                state = self.db.tables["t_remote_state"]
-                allowed = select(state.version_id).where(
-                    state.can_execute == 1, state.remote_status == "ready"
-                )
-                origins = dict(s.execute(
-                    select(Origin.version_id, Origin.origin_kind).where(
-                        Origin.origin_kind.in_(["local", "generated"])
-                        | Origin.version_id.in_(allowed)
-                    )
-                ).all())
-                return latest_rows([
-                    dict(r, origin=origins[r["id"]])
-                    for r in repo.list() if r["id"] in origins
-                ])
-
             if act in ("validate", "save") or draft_run:
                 root = req["draft"] if draft_run else req["spec"]
                 for child in proposed.values():
@@ -221,7 +211,7 @@ class Local:
                     sys.platform, sys.platform
                 )
                 candidates = []
-                for row in catalog():
+                for row in repo.catalog():
                     if row["kind"] not in kinds or row["origin"] == "imported":
                         continue
                     try:
@@ -251,15 +241,21 @@ class Local:
                     )
                     candidates.append({k: spec[k] for k in fields if k in spec})
                 return candidates
+            if act in ("categoryCreate", "categoryDelete") or (
+                act == "list" and req.get("includeCategories") is True
+            ):
+                from client.engine.categories import categories
+
+                return categories(repo, self.owner, req)
             if act == "list":
-                return catalog()
+                return repo.catalog()
             if act in ("save", "seed"):
                 items = (
                     definitions(req.get("demo", "title"))
                     if act == "seed"
                     else [*proposed.values(), req["spec"]]
                 )
-                current = {r["uuid"]: r for r in catalog()}
+                current = {r["uuid"]: r for r in repo.catalog()}
                 base = req.get("base") if act == "save" else None
                 if base:
                     previous = current.get(root["uuid"])
@@ -289,7 +285,7 @@ class Local:
                         )
                         s.flush()
                 compact(repo, self.owner, key(base) if base else None)
-                rows = catalog()
+                rows = repo.catalog()
                 return (
                     rows
                     if act == "seed"
@@ -492,7 +488,7 @@ def main():
     try:
         app = Local(os.getenv("WF_CLIENT_HOME", str(Path.home() / ".workflow-local")))
         if cmd == "reader":
-            allowed = {"list", "get", "history", "inspect", "draftGet", "llmCandidates", "llmContracts", "validate"}
+            allowed = {"list", "get", "history", "inspect", "draftGet", "llmCandidates", "llmContracts", "validate", "validateRegex"}
             for line in messages():
                 try:
                     req = json.loads(line)
