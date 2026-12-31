@@ -32,6 +32,7 @@ print(server.effective_port,flush=True)
 server.run()`],{env:{...process.env,TEST_PASSWORD:password,PYTHON_DOTENV_DISABLED:'1',WF_SERVER_HOME:area+'/server'}})
 server.stderr.pipe(process.stderr)
 let browser,page,window,handler,ready,encrypt=true,errors=[],calls=[],agreements=[],vault=[]
+let failUploadAt=0
 const appEvents=new EventEmitter()
 const electron={
   powerMonitor:new EventEmitter(),
@@ -247,6 +248,125 @@ async function readLocal(request){
   const result=await page.evaluate(req=>window.workflow.request(req),request)
   assert.equal(result.ok,true,result.error)
   return result.data
+}
+async function checkCategories(){
+  const library=page.locator('aside'),editor=page.locator('.editor')
+  const outlook='收件管理',ding='团队通知'
+  const custom='财务对账'
+  const select=library.getByLabel('资源分类')
+  async function create(kind,name,category,child){
+    await page.locator('nav').getByTitle(kind+'库',{exact:true}).click()
+    await btn('新增'+kind,library).click()
+    await editor.locator('input[name=name]').fill(name)
+    await editor.locator('input[name=description]').fill('整理每日工作记录。')
+    await editor.locator('textarea[name=scenes]').fill('日常办公')
+    const field=editor.locator('input[name=category]')
+    const suggestions=await editor.locator('#resource-categories option').evaluateAll(nodes=>nodes.map(n=>n.value))
+    assert(!suggestions.some(label=>['与 Outlook 交互','与钉钉交互','通用','general'].includes(label)))
+    if(!category){
+      assert.equal(await field.inputValue(),'')
+      assert(!await field.evaluate(el=>el.required))
+      if(!await readLocal({action:'list'}).then(rows=>rows.length)){
+        assert.deepEqual(suggestions,[])
+        await shot('blank-category')
+      }
+    }else{
+      if(child)assert(suggestions.includes(custom)&&suggestions.includes(category))
+      await field.fill(category)
+    }
+    if(child){
+      const palette=editor.locator('.palette')
+      if(kind==='流程'){
+        await palette.getByLabel('资源分类').selectOption(outlook)
+        assert.equal(await palette.getByText('推送钉钉提醒',{exact:true}).count(),0)
+      }
+      await palette.getByText(child,{exact:true}).click()
+      await editor.locator('.card-drag').filter({hasText:child}).waitFor()
+    }
+    await btn('保存',editor.locator('header').first()).click()
+    await page.locator('.detail').getByText(name,{exact:true}).waitFor({timeout:15000})
+    if(!category){
+      assert.equal(await page.locator('.overview .category-badge').count(),0)
+      assert.equal(await library.locator('.category-heading').filter({hasText:/通用|general/}).count(),0)
+      return
+    }
+    assert.equal(await page.locator('.overview .category-badge').innerText(),category)
+    await select.selectOption(category)
+    await library.locator('.list').getByText(name,{exact:true}).waitFor()
+  }
+  await create('步骤','去除空行','')
+  await create('步骤','整理钉钉消息',ding)
+  await create('步骤','推送钉钉提醒',ding)
+  await create('步骤','核对明细',custom)
+  await create('步骤','读取收件箱',outlook)
+  await select.selectOption('')
+  await shot('step-categories')
+  await select.selectOption(ding)
+  await page.locator('.overview .category-badge').getByText(ding,{exact:true}).waitFor()
+  assert.equal(await library.locator('.list').getByText('读取收件箱',{exact:true}).count(),0)
+  await btn('批量上传',library).click()
+  const batch=page.getByRole('dialog',{name:'批量上传'})
+  const selectAll=batch.getByLabel('全选当前列表')
+  assert.equal(await batch.locator('.transfer-item').count(),2)
+  await selectAll.check()
+  await batch.locator('.transfer-item input').first().uncheck()
+  assert(await selectAll.evaluate(el=>el.indeterminate))
+  await selectAll.check()
+  await shot('batch-select')
+  await btn('检查所选资源',batch).click()
+  const upload=page.getByRole('dialog',{name:'上传到服务器'})
+  const consent=upload.getByLabel(/我已核对上传内容/)
+  await consent.waitFor({timeout:15000})
+  assert.deepEqual(await upload.locator('.transfer-category').allInnerTexts(),[ding,ding])
+  assert(await btn('确认上传',upload).isDisabled())
+  // The first version is committed. Simulate losing the connection before the second.
+  failUploadAt=2
+  await consent.check()
+  await btn('确认上传',upload).click()
+  await upload.getByRole('alert').filter({hasText:/已处理 1 \/ 2 项.*模拟连接中断/}).waitFor({timeout:20000})
+  await btn('重新检查',upload).click()
+  await consent.waitFor({timeout:15000})
+  assert(!await consent.isChecked())
+  assert.equal(await upload.locator('.transfer-badge.reuse').count(),1)
+  assert.equal(await upload.locator('.transfer-badge.missing').count(),1)
+  await consent.check()
+  await btn('确认上传',upload).click()
+  await page.getByText(/已上传 1 个版本，复用 1 个版本/).waitFor({timeout:20000})
+  await btn('完成').click()
+  await btn('新增步骤',library).click()
+  assert.equal(await editor.locator('input[name=category]').inputValue(),ding)
+  await btn('返回',editor.locator('header').first()).click()
+  await create('流程','整理来信',outlook,'读取收件箱')
+  await create('助手','邮件整理助手',outlook,'整理来信')
+  await btn('上传到服务器').click()
+  const all=upload.getByRole('checkbox',{name:'全选缺失依赖'})
+  const checks=upload.locator('.transfer-items input[type=checkbox]')
+  await all.waitFor({timeout:15000})
+  assert.deepEqual(await upload.locator('.transfer-category').allInnerTexts(),[outlook,outlook,outlook])
+  assert.equal(await checks.count(),3)
+  assert(await checks.last().isChecked()&&await checks.last().isDisabled())
+  await checks.first().check()
+  assert(await all.evaluate(el=>el.indeterminate))
+  await all.check()
+  assert(await checks.nth(1).isChecked())
+  assert(await btn('确认上传',upload).isDisabled())
+  await consent.check()
+  await all.uncheck()
+  assert(!await consent.isChecked()&&await consent.isDisabled())
+  assert(await checks.last().isChecked()&&!await checks.first().isChecked())
+  await all.check()
+  await shot('category-upload')
+  await consent.check()
+  await btn('确认上传',upload).click()
+  await btn('前往共享库').click({timeout:15000})
+  const sharedFilter=page.locator('.sharing-library').getByLabel('资源分类')
+  await sharedFilter.selectOption(ding)
+  assert.equal(await page.locator('.sharing-library article').count(),2)
+  await sharedFilter.selectOption(outlook)
+  assert.equal(await page.locator('.sharing-library article').count(),3)
+  await shot('category-shared')
+  await btn('助手库').click()
+  console.log('Desktop categories, filtered canvas, select-all upload and shared library passed')
 }
 async function checkSharedDownload(url){
   // Upload to the disposable server only. No local copy exists before the click.
@@ -1159,6 +1279,7 @@ async function checkResident(){
  page.on('pageerror',e=>errors.push(e.message))
  await page.exposeFunction('invoke',async req=>{
     calls.push(req.action)
+    if(req.action==='upload'&&failUploadAt>0&&--failUploadAt===0)return {ok:false,error:'模拟连接中断'}
     if(creatingAssistant&&req.action==='llmGenerate'){
       assert.equal(req.progressive,true)
       assert.equal(req.allowRetry,false)
@@ -1323,6 +1444,7 @@ async function checkResident(){
  await checkPlatform()
  if(process.platform==='linux')await checkRevisions()
  await checkResident()
+ await checkCategories()
  await checkSharedDownload(url)
  await btn('退出登录').click()
  await confirm()

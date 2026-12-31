@@ -10,6 +10,8 @@ import {confirmAction} from './confirm.ts'
 import {ResizeHandle} from './ResizeHandle.tsx'
 import {RequiredMark} from './RequiredMark.tsx'
 import {BranchDialog,conditionLabel} from './BranchDialog.tsx'
+import {CategoryFilter} from './CategoryFilter.tsx'
+import {groupByCategory,matchesResource,categoryName} from './categories.ts'
 import './canvas.css'
 
 const W=184,H=90,GAP=74
@@ -382,7 +384,10 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
   const [loaded,store]=useState<Record<string,Spec>>({})
   const requests=useRef(new Map<string,Promise<Spec>>())
   const allowed=library.filter(x=>isLocal(x)&&(!x.status||x.status==='ready')&&x.kind===(assistant?'workflow':'step'))
-  const filtered=allowed.filter(m=>[m.name,m.description,m.category,...m.tags??[]].join(' ').toLowerCase().includes(search.trim().toLowerCase()))
+  const [category,setCategory]=useState('')
+  const groups=groupByCategory(allowed)
+  const selectedCategory=groups.some(([name])=>name===category)?category:''
+  const filtered=allowed.filter(m=>(!selectedCategory||categoryName(m.category)===selectedCategory)&&matchesResource(m,search))
   const selection=find(cards,selected)
   const {repeated,followers,continuous}=loopScope(cards)
   const scopes={end_round:repeated,exit_loop:continuous}
@@ -551,11 +556,12 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
       </div>:<div className="palette">
         <h3>{assistant?'流程':'步骤'}库</h3>
         <div className="search"><Search size={16}/><input aria-label="搜索本机资源" value={search} onChange={e=>query(e.target.value)} placeholder="查找本机资源"/></div>
+        {groups.length>1&&<CategoryFilter groups={groups} value={selectedCategory} onChange={setCategory}/>}
         {assistant&&<select aria-label="新增节点方式" value={parallel?'branch':'after'} onChange={e=>mode(e.target.value==='branch')}>
           <option value="after">接在末尾 / 汇合</option><option value="branch">新建并行分支</option></select>}
         {filtered.map(m=>
           <button key={key(m)} draggable onDragStart={e=>e.dataTransfer.setData('text/plain',key(m))}
-            onClick={e=>{if(e.detail<=1)add(m)}} title={m.name+' · '+m.description}><span className="grow">{m.name}{proposals.has(key(m))&&<small>待保存</small>}</span><Plus/></button>)}
+            onClick={e=>{if(e.detail<=1)add(m)}} title={[categoryName(m.category),m.name,m.description].filter(Boolean).join(' · ')}><span className="grow">{m.name}{proposals.has(key(m))&&<small>待保存</small>}</span><Plus/></button>)}
         {!allowed.length&&<p>暂时没有本机{assistant?'流程':'步骤'}。可选择上方「{base?'AI 修订':'AI 编排'}」自动生成所需{assistant?'流程和步骤':'步骤'}。</p>}
         {!!allowed.length&&!filtered.length&&<><p>没有匹配的资源。</p><button onClick={()=>query('')}>清空搜索</button></>}
       </div>}

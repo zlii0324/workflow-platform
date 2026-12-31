@@ -218,9 +218,16 @@ def run_browser():
             if result.status_code != 201:
                 raise RuntimeError(result.status_code)
 
-        create("resources", items=examples())
+        create("resources", items=[dict(x, category="月度报表") for x in examples()])
         for i in range(1, 10):
-            create("resources", items=[dict(x, version=f"1.0.{i}") for x in examples()[:2]])
+            categories = {
+                1: ("资料  QA", "资料  QA"),
+                2: ("资料  qa", "GENERAL"),
+            }.get(i, ("general", "通用"))
+            create("resources", items=[
+                dict(x, version=f"1.0.{i}", category=category)
+                for x, category in zip(examples()[:2], categories)
+            ])
         for i in range(2):
             create("users", login=f"member-{i}", display_name=f"成员 {i}", password=pwd)
         with make_server("127.0.0.1", 0, app, threaded=True) as server:

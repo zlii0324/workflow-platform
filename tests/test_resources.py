@@ -192,6 +192,35 @@ class ClientResources(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "完整性"):
                 self.repo(session).load(obj["uuid"], obj["version"])
 
+    def test_custom_categories_only_trim_outer_whitespace_and_preserve_definitions(self):
+        groups = {
+            "general": [" ", "general"],
+            "通用": ["通用"],
+            "GENERAL": ["GENERAL"],
+            "Outlook": ["Outlook"],
+            "outlook": ["outlook"],
+            "钉钉": ["钉钉"],
+            "DingTalk": ["DingTalk"],
+            "IT 运维": [" IT 运维 ", "IT 运维"],
+            "IT   运维": ["IT   运维"],
+            "it 运维": ["it 运维"],
+        }
+        expected = {}
+        with self.db.session(write=True) as session:
+            repo = self.repo(session)
+            for code, labels in groups.items():
+                for label in labels:
+                    spec = sample(category=label)
+                    expected[spec["uuid"]] = code
+                    repo.save(spec, self.owner)
+                    self.assertEqual(repo.load(spec["uuid"], spec["version"]), spec)
+            category = self.db.tables["t_category"]
+            self.assertCountEqual(session.scalars(select(category.code)), groups)
+            # Rows written by an older release may include outer whitespace.
+            session.query(category).filter_by(code="钉钉").one().code = " 钉钉 "
+            session.flush()
+            self.assertEqual({r["uuid"]: r["category"] for r in repo.list()}, expected)
+
     def test_rollback_and_failed_file_publish(self):
         with self.assertRaises(RuntimeError), self.db.session(write=True) as session:
             self.repo(session).save(sample(), self.owner)

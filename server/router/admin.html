@@ -120,6 +120,7 @@ summary::-webkit-details-marker{display:none}
 #filters{padding:16px;border-bottom:1px solid var(--line)}
 #filters label{display:flex;align-items:center;gap:8px;white-space:nowrap}
 #filters select{max-width:200px;width:auto;margin:0}
+#filters #category{max-width:216px}
 #search{width:252px}
 #accountNotice,#promptStatus{font-size:12px;color:var(--success);overflow-wrap:anywhere}
 #toolbar{padding:8px 16px}
@@ -161,10 +162,12 @@ dialog h2{max-width:85%}
 dialog header{margin-bottom:16px}
 dialog header button{padding:4px 8px}
 dialog .warning{padding:12px;border-left:4px solid currentColor;white-space:pre-wrap}
+#confirmation:has(#changes:not([hidden])){width:min(660px,94vw)}
 #changes{overflow:auto;max-height:42vh;border-top:1px solid var(--line)}
 #changes p{padding:8px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 #accept.danger{background:var(--danger);color:white;border-color:var(--danger)}
 #accept.danger:hover{background:#8e1f25}
+#riskChoice small{display:block;margin-top:4px;font-weight:400}
 #detail{margin:0 0 0 auto;border-radius:0;max-height:none;height:100vh;height:100dvh;width:min(600px,100vw)}
 #detail section{border-top:1px solid var(--line);margin-top:16px;padding-top:16px}
 #identity{margin:8px 0;font:12px/1.5 monospace;white-space:pre-wrap}
@@ -307,7 +310,8 @@ dialog .warning{padding:12px;border-left:4px solid currentColor;white-space:pre-
     </section>
     <section class="panel" id="catalogPanel" aria-labelledby="title">
       <div class="row" id="filters">
-        <label>关键词<input type="search" id="search" placeholder="搜索名称、描述或所有者"></label>
+        <label>关键词<input type="search" id="search" placeholder="名称、分类、描述或所有者"></label>
+        <label id="categoryLabel">资源分类<select id="category" aria-label="资源分类" title="括号中为该分类的资源版本总数"></select></label>
         <label id="kindLabel">资源类型<select id="kind" aria-label="资源类型"><option value="">全部</option><option value="step">步骤</option><option value="workflow">流程</option><option value="assistant">助手</option></select></label>
         <label id="reviewLabel">审核状态<select id="review" aria-label="审核状态"><option value="">全部</option><option value="pending">待审核</option><option value="approved">已通过</option><option value="rejected">已驳回</option></select></label>
         <div id="departmentSearch" class="row" hidden>
@@ -320,6 +324,10 @@ dialog .warning{padding:12px;border-left:4px solid currentColor;white-space:pre-
       <div id="toolbar" class="row between">
         <div id="bulk" class="row">
           <small id="selection" role="status"></small>
+          <button id="pagePending" class="link">全选本页待审核</button>
+          <button id="allPending" class="link" title="选择所有符合当前筛选条件的待审核版本，包括其他页">全选筛选结果中的待审核项</button>
+          <button id="approveBatch" class="primary">批量通过</button>
+          <button id="rejectBatch">批量驳回</button>
           <button id="enableBatch" hidden>批量启用</button>
           <button id="disableBatch" class="danger">批量停用</button>
           <button id="clearSelection" class="link" hidden>取消选择</button>
@@ -431,6 +439,9 @@ dialog .warning{padding:12px;border-left:4px solid currentColor;white-space:pre-
   <div class="stack">
     <h2 id="question"></h2>
     <p class="warning" id="consequence"></p>
+    <label id="riskChoice" hidden><input type="checkbox" id="batchRisk">全部标记为高风险
+      <small>勾选后每次执行均需在线授权。未勾选时，所列版本将按普通风险通过。</small>
+    </label>
     <div id="changes" hidden></div>
     <div class="row between">
       <button id="cancel" autofocus>取消</button>
@@ -490,7 +501,7 @@ function signOut(message=''){
   $('app').hidden=true;$('gate').hidden=false;$('retrySession').hidden=true;
   resources=[];users=[];departments=[];current=null;selection.clear();failures={};page='resources';
   $('global').value='';$('results').hidden=true;$('userMenu').open=$('columnsConfig').open=false;
-  document.querySelectorAll('#departmentSearch select,#shareDepartment,select[name="department_id"],select[name="parent_id"]').forEach(el=>el.replaceChildren());
+  document.querySelectorAll('#category,#departmentSearch select,#shareDepartment,select[name="department_id"],select[name="parent_id"]').forEach(el=>el.replaceChildren());
   for(const id of ['rows','name','metrics','synced','loadError','accountNotice','shareUser','description','identity','detailTitle','resourceInfo','spec','code','results','batchResult','environment','changes','consequence','question'])$(id).replaceChildren();
   $('entry').elements.login.focus();
 }
@@ -518,10 +529,11 @@ async function api(path,body,method=body?'POST':'GET'){
   return data;
 }
 // One modal lock covers the preview. The write lock lasts through the refresh.
-function ask(title,note,accept='确认',changes=[],danger=false){
+function ask(title,note,accept='确认',changes=[],danger=false,chooseRisk=false){
   const dialog=$('confirmation');
   if(dialog.open||saving)return Promise.resolve(false);
   $('question').textContent=title;$('consequence').textContent=note;
+  $('riskChoice').hidden=!chooseRisk;$('batchRisk').checked=false;
   $('changes').replaceChildren(...changes.map(v=>element('p',v)));$('changes').hidden=!changes.length;
   $('accept').textContent=accept;$('accept').className=danger?'danger':'primary';
   $('accept').disabled=true;
@@ -855,7 +867,21 @@ function departmentOptions(select,current,empty,enabledOnly=false){
     .map(d=>new Option(departmentLabel(d.id),d.id)));
   select.value=byId(current)?current:'';
 }
+function categoryName(resource){
+  const name=resource.category?.trim()||'';
+  return name==='general'?'':name;
+}
 function refreshFilters(){
+  const category=$('category'),selected=category.value,counts=new Map();
+  for(const resource of resources){
+    const name=categoryName(resource);
+    if(!name)continue;
+    counts.set(name,(counts.get(name)||0)+1);
+  }
+  const collator=new Intl.Collator('zh-CN',{numeric:true});
+  category.replaceChildren(new Option('全部分类',''),...[...counts.keys()].sort(collator.compare)
+    .map(name=>new Option(name+'（'+counts.get(name)+'）',name)));
+  if(counts.has(selected))category.value=selected;
   const first=$('primaryFilter'),second=$('secondaryFilter'),primary=first.value,secondary=second.value;
   first.replaceChildren(new Option('全部一级部门',''),new Option('未分配部门','unassigned'),
     ...roots().map(d=>new Option(deptName(d),d.id)));
@@ -874,7 +900,7 @@ function resetPage(){
   pageNo=1;selection.clear();$('batchResult').textContent='';render();
 }
 function resetFilters(){
-  for(const key of ['search','kind','review','accountState','primaryFilter','secondaryFilter'])$(key).value='';
+  for(const key of ['search','kind','category','review','accountState','primaryFilter','secondaryFilter'])$(key).value='';
   refreshFilters();resetPage();
 }
 $('primaryFilter').onchange=()=>{refreshFilters();resetPage();};
@@ -882,23 +908,23 @@ $('secondaryFilter').onchange=resetPage;
 $('clearFilters').onclick=resetFilters;
 function selectPage(next){
   if(page==='prompts'&&token&&!canReplacePrompt())return false;
-  page=next;selection.clear();order='';direction=1;
+  page=next;selection.clear();order=page==='resources'&&!hiddenCols[page]?.has('资源分类')?'资源分类':'';direction=1;
   $('promptPanel').hidden=page!=='prompts';
   $('catalogPanel').hidden=page==='prompts';
   const userPage=page==='users';
   for(const id of pages)$(id).setAttribute('aria-pressed',id===page);
   $('title').textContent=$('crumb').textContent=nameOf(page);
-  $('kindLabel').hidden=$('reviewLabel').hidden=page!=='resources';
+  $('kindLabel').hidden=$('categoryLabel').hidden=$('reviewLabel').hidden=page!=='resources';
   $('add').hidden=$('stateLabel').hidden=$('departmentSearch').hidden=!userPage;
   $('addDepartment').hidden=page!=='departments';
   $('accountNotice').textContent=$('batchResult').textContent='';
   $('columnsConfig').open=$('userMenu').open=false;
   if(page==='prompts'){loadPrompt();return true;}
-  $('search').placeholder=userPage?'搜索姓名、账号或工号':page==='departments'?'搜索部门名称或编码':'搜索名称、描述或所有者';
+  $('search').placeholder=userPage?'搜索姓名、账号或工号':page==='departments'?'搜索部门名称或编码':'名称、分类、描述或所有者';
   resetFilters();configureColumns();return true;
 }
 for(const key of pages)$(key).onclick=()=>selectPage(key);
-for(const key of ['search','kind','review','accountState','size'])$(key).oninput=resetPage;
+for(const key of ['search','kind','category','review','accountState','size'])$(key).oninput=resetPage;
 $('density').onchange=()=>$('catalogPanel').classList.toggle('compact',$('density').value==='compact');
 function nextPage(step){
   pageNo+=step;selection.clear();render();
@@ -908,7 +934,7 @@ $('prev').onclick=()=>nextPage(-1);
 const ownerName=id=>failures.users?'所有者未加载':owners.get(id)||'已删除用户';
 const rowName=(key,r)=>key==='resources'?r.name+' · v'+r.version:key==='users'?r.display_name+' · '+r.login:r.name+' · '+r.code;
 function matchesText(key,r,query){
-  const fields=key==='departments'?[r.name,r.code,byId(r.parent_id)?.name]:key==='users'?[r.display_name,r.login,r.employee_no]:[r.name,r.description,ownerName(r.owner),r.uuid];
+  const fields=key==='departments'?[r.name,r.code,byId(r.parent_id)?.name]:key==='users'?[r.display_name,r.login,r.employee_no]:[r.name,categoryName(r),r.description,ownerName(r.owner),r.uuid];
   return fields.join(' ').toLowerCase().includes(query);
 }
 function globalSearch(){
@@ -923,7 +949,8 @@ function globalSearch(){
       $('search').value=$('global').value.trim();
       $('global').value='';list.hidden=true;resetPage();$('search').focus();
     });
-    button.append(element('span',rowName(key,result[0])),element('small',nameOf(key)+' · '+result.length));
+    const first=result[0],category=key==='resources'?categoryName(first):'';
+    button.append(element('span',[category,rowName(key,first)].filter(Boolean).join(' · ')),element('small',nameOf(key)+' · '+result.length));
     list.append(button);
   }
   if(!list.childElementCount)list.append(element('p','无匹配结果，请更换关键词','muted'));
@@ -958,11 +985,12 @@ const statusCol=['状态',96,r=>states[stateKey(r)],r=>badge(stateKey(r))];
 const columns={
   resources:[
     ['资源名称',232,r=>r.name,r=>[element('b',r.name),element('small',r.description)]],
-    ['资源类型',112,r=>kinds[r.kind],r=>element('span',kinds[r.kind],'pill')],
-    ['版本',100,r=>r.version],['所有者',136,r=>ownerName(r.owner)],
-    ['审核状态',112,r=>states[reviewKey(r)],r=>badge(reviewKey(r))],
+    ['资源类型',96,r=>kinds[r.kind],r=>element('span',kinds[r.kind],'pill')],
+    ['资源分类',136,categoryName,r=>categoryName(r)||'—'],
+    ['版本',90,r=>r.version],['所有者',128,r=>ownerName(r.owner)],
+    ['审核状态',108,r=>states[reviewKey(r)],r=>badge(reviewKey(r))],
     ['状态',96,r=>states[r.status],r=>badge(r.status)],
-    ['操作',108,null,r=>action('查看详情',()=>openDetail(r))],
+    ['操作',104,null,r=>action('查看详情',()=>openDetail(r))],
   ],
   users:[
     ['姓名',132,r=>r.display_name,r=>element('b',r.display_name)],
@@ -998,6 +1026,7 @@ function configureColumns(){
   }
 }
 function allowed(r){return page==='resources'?r.status==='ready':!r.admin;}
+const pendingReview=r=>r.status==='ready'&&r.review==='pending';
 function filtered(){
   const query=$('search').value.trim().toLowerCase();
   const rows=page==='departments'?orderedDepartments():dataFor(page);
@@ -1006,6 +1035,7 @@ function filtered(){
     if(page==='users')return matches(r,$('secondaryFilter').value||$('primaryFilter').value)&&
       (!$('accountState').value||$('accountState').value===stateKey(r));
     if(page==='resources')return (!$('kind').value||r.kind===$('kind').value)&&
+      (!$('category').value||categoryName(r)===$('category').value)&&
       (!$('review').value||reviewKey(r)===$('review').value);
     return true;
   });
@@ -1018,21 +1048,44 @@ function filtered(){
 }
 function updateSelection(){
   const list=dataFor(page).filter(r=>selection.has(r.id));
-  $('selection').textContent='本页已选 '+selection.size+' 项';
-  $('clearSelection').hidden=!selection.size;
-  $('enableBatch').hidden=page==='resources';
-  $('enableBatch').disabled=!list.some(r=>!r.is_active);
-  $('disableBatch').disabled=!list.some(r=>page==='resources'||r.is_active);
   const boxes=[...$('rows').querySelectorAll('input:not(:disabled)')];
-  $('allRows').disabled=!boxes.length;
-  $('allRows').checked=!!boxes.length&&selection.size===boxes.length;
-  $('allRows').indeterminate=!!selection.size&&selection.size<boxes.length;
+  let checked=0;
   for(const input of boxes){
     input.checked=selection.has(input.value);
+    if(input.checked)checked++;
     input.closest('tr').classList.toggle('selected',input.checked);
   }
+  $('allRows').disabled=!boxes.length;
+  $('allRows').checked=!!boxes.length&&checked===boxes.length;
+  $('allRows').indeterminate=checked>0&&checked<boxes.length;
+  const otherPages=selection.size-checked;
+  $('selection').textContent=otherPages?'已选 '+selection.size+' 项（含其他页 '+otherPages+' 项）':'本页已选 '+selection.size+' 项';
+  $('clearSelection').hidden=!selection.size;
+  $('approveBatch').hidden=$('rejectBatch').hidden=page!=='resources';
+  $('approveBatch').disabled=$('rejectBatch').disabled=!list.some(pendingReview);
+  $('enableBatch').hidden=page==='resources';
+  $('enableBatch').disabled=!list.some(r=>!r.is_active);
+  // Only review actions support a selection that spans multiple pages.
+  $('disableBatch').hidden=otherPages>0;
+  $('disableBatch').disabled=otherPages>0||!list.some(r=>page==='resources'||r.is_active);
 }
 $('clearSelection').onclick=()=>{selection.clear();updateSelection();};
+function reviewSelection(list,slice){
+  const pending=page==='resources'?list.filter(pendingReview):[];
+  const local=page==='resources'?slice.filter(pendingReview):[];
+  function offer(button,label,items){
+    button.hidden=page!=='resources';
+    button.textContent=label+'（'+items.length+'）';
+    button.disabled=!items.length;
+    button.onclick=()=>{
+      selection=new Set(items.map(r=>r.id));
+      updateSelection();
+    };
+  }
+  offer($('pagePending'),'全选本页待审核',local);
+  offer($('allPending'),'全选筛选结果中的待审核项',pending);
+  $('allPending').hidden=pending.length===local.length;
+}
 function render(){
   if(page==='prompts')return;
   owners=new Map(users.map(u=>[u.id,u.display_name||u.login]));
@@ -1043,6 +1096,7 @@ function render(){
   const total=Math.max(1,Math.ceil(n/size));
   if(!loading)pageNo=Math.min(Math.max(1,pageNo),total);
   const slice=list.slice((pageNo-1)*size,pageNo*size);
+  reviewSelection(list,slice);
   const all=checkbox('选择本页可操作的行',false,checked=>{
     selection.clear();if(checked)for(const r of slice)if(allowed(r))selection.add(r.id);
     updateSelection();
@@ -1121,25 +1175,43 @@ async function batch(enable){
     (enable?'部门可用于新成员分配。':'部门停用后不可分配新成员，现有账号与授权保留。');
   const changes=list.map(r=>rowName(key,r)+'　'+(resourcesPage?'可用':states[stateKey(r)])+' → '+(enable?'启用':'已停用'));
   const skipped=selection.size-list.length;
-  await commit(['批量'+title+' '+list.length+' 项',impact+(skipped?' 已跳过 '+skipped+' 项无变化的记录。':''),'确认'+title,changes,!enable],async()=>{
-    const errors=[];let success=0,attempted=0;
-    for(const r of list){
-      if(!token)return;
-      const path=key+'/'+encodeURIComponent(r.id);
-      $('busyNote').textContent='提交中 '+(++attempted)+' / '+list.length;
-      try{
-        await api(path+(resourcesPage?'/disable':''),resourcesPage?{}:{is_active:enable});success++;
-      }catch(e){
-        errors.push(rowName(key,r)+' · '+e.message);
-        if(typeof e.status!=='number'||e.status>=500)break;
-      }
-    }
-    if(!token)return;
-    $('accountNotice').textContent='已'+title+' '+success+' 项';
-    $('batchResult').textContent=errors.length?'未确认成功 '+errors.length+' 项，未提交 '+(list.length-attempted)+' 项。请核对列表后处理。\n'+errors.join('\n'):'';
-    await refresh();
-  });
+  await commit(['批量'+title+' '+list.length+' 项',impact+(skipped?' 已跳过 '+skipped+' 项无变化的记录。':''),'确认'+title,changes,!enable],
+    ()=>submitBatch(key,list,title,resourcesPage?'/disable':'',resourcesPage?{}:{is_active:enable}));
 }
+async function reviewBatch(approved){
+  if(page!=='resources'||loading)return;
+  const list=filtered().filter(r=>selection.has(r.id)&&pendingReview(r));
+  if(!list.length)return;
+  const title=approved?'通过':'驳回',skipped=selection.size-list.length;
+  const visible=new Set([...$('rows').querySelectorAll('input:checked')].map(n=>n.value));
+  const offPage=list.filter(r=>!visible.has(r.id)).length;
+  const changes=list.map(r=>[categoryName(r),kinds[r.kind],rowName(page,r),ownerName(r.owner)].filter(Boolean).join(' · ')+
+    '　待审核 → 已'+title);
+  const effect=approved?'通过后可授权分发，已授权用户可访问这些版本。审核结果不可更改。':
+    '驳回后这些版本无法分发，需发布新版本才能再次提交。';
+  const note=(offPage?'包含其他页的 '+offPage+' 个版本。':'')+effect+(skipped?' 已排除 '+skipped+' 项非待审核记录。':'');
+  await commit(['批量'+title+' '+list.length+' 个版本',note,'确认'+title,changes,!approved,approved],
+    ()=>submitBatch('resources',list,title,'/review',{approved,high_risk:approved&&$('batchRisk').checked}));
+}
+async function submitBatch(key,list,title,suffix,body){
+  const errors=[];let success=0,attempted=0;
+  for(const r of list){
+    if(!token)return;
+    $('busyNote').textContent='提交中 '+(++attempted)+' / '+list.length;
+    try{
+      await api(key+'/'+encodeURIComponent(r.id)+suffix,body);success++;
+    }catch(e){
+      errors.push(rowName(key,r)+' · '+e.message);
+      if(typeof e.status!=='number'||e.status>=500)break;
+    }
+  }
+  if(!token)return;
+  $('accountNotice').textContent='已'+title+' '+success+' 项';
+  $('batchResult').textContent=errors.length?'未确认成功 '+errors.length+' 项，未提交 '+(list.length-attempted)+' 项。请核对列表后处理。\n'+errors.join('\n'):'';
+  await refresh();
+}
+$('approveBatch').onclick=()=>reviewBatch(true);
+$('rejectBatch').onclick=()=>reviewBatch(false);
 $('enableBatch').onclick=()=>batch(true);
 $('disableBatch').onclick=()=>batch(false);
 function departmentActions(dept){
@@ -1298,7 +1370,7 @@ async function openDetail(resource){
   $('detailTitle').textContent=resource.name+' · '+resource.version;
   $('description').textContent=resource.description;
   $('technical').open=false;
-  $('resourceInfo').textContent=kinds[resource.kind]+' · 所有者 '+ownerName(resource.owner);
+  $('resourceInfo').textContent=[kinds[resource.kind],categoryName(resource),'所有者 '+ownerName(resource.owner)].filter(Boolean).join(' · ');
   $('identity').textContent='UUID  '+resource.uuid+'\nSHA-256  '+resource.content_hash;
   $('viewer').hidden=true; $('actions').disabled=false;
   $('feedback').textContent=''; $('inspectError').replaceChildren(element('div','','skeleton'));

@@ -39,6 +39,13 @@ def _pointer(key):
     return "/" + path_key(key)
 
 
+def _category_code(value):
+    """Trim only the index. Empty labels use the existing storage placeholder."""
+    if not isinstance(value, str):
+        raise ValueError("分类必须是文本")
+    return value.strip() or "general"
+
+
 def _publish(session, directory, manifest, script):
     """Publish one complete directory before commit, clean up on rollback.
 
@@ -145,7 +152,8 @@ class VersionStore:
                 kind=res.resource_type,
                 name=version.name,
                 description=version.description,
-                category=category_code,
+                # Older workspaces may have stored the label with outer whitespace.
+                category=_category_code(category_code),
                 tags=tags.get(version.id, []),
                 owner=getattr(res, self.owner_column),
                 status=version.status,
@@ -252,7 +260,7 @@ class VersionStore:
                 **{self.owner_column: owner},
             )
 
-        category = spec.get("category", "general")
+        category = _category_code(spec.get("category", ""))
         cat = self.tables["t_category"]
         category_row = self.session.scalar(select(cat).where(cat.code == category))
         if not category_row:

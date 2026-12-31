@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState,useImperativeHandle,type RefObject} from 'react'
 import {FileSpreadsheet,Play,Save,SquareTerminal,X} from 'lucide-react'
 import {RequiredMark} from './RequiredMark.tsx'
+import {categoryName,categoryOptions} from './categories.ts'
 import {ref,kinds,nextPatch,pretty,parseObject,type Spec,type Kind,type Meta} from './model.ts'
 import {generatedSummary,referencedGenerated,refreshDraftReferences,type Generated} from './generated.ts'
 import type {Card} from './graph.ts'
@@ -14,11 +15,11 @@ import {excelStep} from './excel.ts'
 const template='def execute(inputs: dict, context: dict) -> dict:\n    text = inputs["text"].strip()\n    return {"text": text}'
 const schema=(description:string)=>({type:'object',properties:{text:{type:'string',description}},required:['text'],additionalProperties:false})
 const abilities={file_read:'读取文件',file_write:'写入文件',file_delete:'删除文件',network:'网络',clipboard:'剪贴板',desktop_control:'桌面控制',subprocess:'子进程',database:'数据库'}
-type Props={aiPrompt?:string;beforeLeave:RefObject<null|(()=>Promise<boolean>)>;kind:Kind;base?:Spec;library:Meta[];done:(m:Meta)=>void;cancel:()=>void}
+type Props={aiPrompt?:string;initialCategory?:string;beforeLeave:RefObject<null|(()=>Promise<boolean>)>;kind:Kind;base?:Spec;library:Meta[];done:(m:Meta)=>void;cancel:()=>void}
 type Settings={platforms?:string[];category?:string;tags?:string[];idempotent?:boolean;max_retries?:number;retry_interval_seconds?:number}
-function initial(base?:Spec & Settings){
+function initial(base?:Spec & Settings,initialCategory?:string){
   return {uuid:base?.uuid??crypto.randomUUID(),name:base?.name??'',description:base?.description??'',scenes:base?.scenarios.join('\n')??'',
-    category:base?.category??'general',tags:base?.tags?.join('，')??'',changelog:'',
+    category:categoryName(base?base.category:initialCategory),tags:base?.tags?.join('，')??'',changelog:'',
     input:pretty(base?.input_schema??schema('输入文本')),output:pretty(base?.output_schema??schema('处理后的文本')),
     code:base?.code??template,timeout:base?.timeout_seconds??60,confirm:!!base?.confirm_required,
     platforms:base?.platforms??['windows','macos'],abilities:base?.capabilities??[],
@@ -47,10 +48,15 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
   const {kind,base,library,done,cancel,stored,discard}=props
   const {call}=useSession()
   const version=base?nextPatch(base,library):'1.0.0'
-  const [doc,update]=useState<Draft>(()=>stored?refreshDraftReferences(stored.document,library):initial(base))
+  const [doc,update]=useState<Draft>(()=>{
+    if(!stored)return initial(base,props.initialCategory)
+    const draft=refreshDraftReferences(stored.document,library)
+    return {...draft,category:categoryName(draft.category)}
+  })
+  const categories=categoryOptions(library)
   const counted=kind==='assistant'&&[...(base?.nodes??[]),...(stored?.document.graph??[])].some(n=>n.loop&&n.loop.count!==0)
   const [error,fail]=useState(''),[busy,setBusy]=useState(false),[note,notify]=useState(
-    !stored?'':doc===stored.document?'已恢复本机草稿':'草稿已关联最新资源，请核对映射')
+    !stored?'':doc.graph===stored.document.graph?'已恢复本机草稿':'草稿已关联最新资源，请核对映射')
   const [revision,remount]=useState(0)
   const [test,setTest]=useState<Spec>()
   const locked=useRef(false),root=useRef<HTMLElement>(null)
@@ -97,7 +103,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
   useEffect(()=>()=>window.clearTimeout(timer.current),[])
   async function applyExcelTemplate(){
     if(!await confirmAction('应用 Excel 整理模板？','当前步骤草稿将被完整替换，已保存的版本保持不变。','替换草稿'))return
-    change({...initial({...excelStep,uuid:doc.uuid,version}),generated:false})
+    change({...initial({...excelStep,uuid:doc.uuid,version}),category:doc.category,generated:false})
     fail('')
   }
   async function clear(){
@@ -125,11 +131,12 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
     catch(e){fail(String(e));setBusy(false)}
   }
   async function save(debug=false){
-    const checks:[keyof Draft,string][]=[['name','名称'],['description','功能描述'],['scenes','使用场景'],['category','分类']]
+    const checks:[keyof Draft,string][]=[['name','名称'],['description','功能描述'],['scenes','使用场景']]
     if(kind==='step')checks.push(['code','Python 脚本'],['input','输入 JSON Schema'],['output','输出 JSON Schema'])
     for(const [field,title] of checks){
       if(!String(doc[field]).trim())return focusField(field,'请填写'+title+'。')
     }
+    if(Array.from(doc.category.trim()).length>256)return focusField('category','分类最多 256 个字符。')
     if(doc.name.trim()===doc.description.trim())return focusField('description','请说明具体用途和处理结果，避免与名称完全相同。')
     if(kind==='step'){
       for(const field of ['input','output'] as const){
@@ -159,7 +166,7 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
         }),code:doc.code,input_schema:parseObject(doc.input),output_schema:parseObject(doc.output)
       }:await canvas.current!.compile()
       const spec={...base,...content,uuid:base?.uuid??doc.uuid,kind,version,name:doc.name.trim(),description:doc.description.trim(),
-        category:doc.category.trim(),tags:Array.from(new Set(doc.tags.split(/[,，]/).map(t=>t.trim()).filter(Boolean))),
+        category:doc.category.trim()||undefined,tags:Array.from(new Set(doc.tags.split(/[,，]/).map(t=>t.trim()).filter(Boolean))),
         changelog:doc.changelog.trim()||(base?'基于 '+base.version+' 修订':'初始版本'),
         scenarios:doc.scenes.split('\n').map(x=>x.trim()).filter(Boolean)}
       window.clearTimeout(timer.current)
@@ -205,15 +212,20 @@ function DocumentEditor(props:Props & {stored:Stored|null;discard:()=>void;consu
     {error&&<div className="error" role="alert" id="editor-error">{error}</div>}
     {counted&&<div className="notice">原编排包含按次数执行的循环。编辑时已改为持续循环，请核对退出条件。保存后才会更新助手。</div>}
     <div inert={busy}>
-      <div className="meta-fields">
+      <div className="meta-fields resource-fields">
         <label>名称<RequiredMark/><input autoFocus {...required('name','名称')} value={doc.name} placeholder={kinds[kind]+'名称'} onChange={e=>change({name:e.target.value})}/></label>
         <label>功能描述<RequiredMark/><input {...required('description','功能描述')} value={doc.description} placeholder="说明用途和处理结果" onChange={e=>change({description:e.target.value})}/></label>
         <label>使用场景<RequiredMark/><textarea {...required('scenes','使用场景')} rows={1} value={doc.scenes} placeholder="每行一个场景" onChange={e=>change({scenes:e.target.value})}/></label>
+        <label>分类<input name="category" list="resource-categories" autoComplete="off"
+          aria-invalid={invalid==='category'} aria-describedby={invalid==='category'?'editor-error':undefined}
+          value={doc.category} placeholder={categories.length?'选择或输入分类（选填）':'输入分类（选填）'}
+          onChange={e=>change({category:e.target.value})}/>
+          <datalist id="resource-categories">{categories.map(name=><option key={name} value={name}/>)}</datalist>
+        </label>
       </div>
       <details className="settings">
-        <summary>分类、标签与变更说明{kind==='step'?' · 运行设置与依赖':''}</summary>
-        <div className="meta-fields">
-          <label>分类<RequiredMark/><input {...required('category','分类')} value={doc.category} onChange={e=>change({category:e.target.value})}/></label>
+        <summary>标签与变更说明{kind==='step'?' · 运行设置与依赖':''}</summary>
+        <div className="meta-fields secondary-fields">
           <label>标签<input value={doc.tags} placeholder="逗号分隔" onChange={e=>change({tags:e.target.value})}/></label>
           <label>变更说明<input value={doc.changelog} onChange={e=>change({changelog:e.target.value})}/></label>
         </div>

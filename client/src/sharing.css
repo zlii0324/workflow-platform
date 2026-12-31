@@ -60,6 +60,11 @@ dialog.sharing-dialog{width:min(690px,94vw);min-width:0;max-height:92vh}
 .transfer-item{padding:12px 16px;font-size:14px}
 .transfer-item+.transfer-item{border-top:1px solid var(--line)}
 .transfer-item .uuid{margin-bottom:0}
+.transfer-select-all{margin-top:16px;padding:0 16px}
+.transfer-select-all small{margin-left:auto;color:var(--muted);font-weight:400}
+.transfer-category{max-width:40%;font-size:12px;font-weight:500;color:var(--muted)}
+.transfer-items.upload-items{margin-top:8px;max-height:clamp(150px,92vh - 430px,42vh)}
+.upload-items .transfer-preview{margin-top:6px;font-size:13px}
 .transfer-matches .transfer-items{max-height:24vh}
 .transfer-danger{color:var(--danger);border-color:var(--danger-line)}
 .transfer-danger:hover{background:var(--danger-bg);border-color:var(--danger-line)}

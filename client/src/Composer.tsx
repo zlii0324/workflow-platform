@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState} from 'react'
 import {ArrowRight,CheckCircle2,Send,Sparkles,X} from 'lucide-react'
 import {RequiredMark} from './RequiredMark.tsx'
+import {categoryName} from './categories.ts'
 import {compileGraph,loopScope,type Card} from './graph.ts'
 import {key,kinds,loopGroupLabel,ref,parseObject,pretty,type Kind,type Meta,type Spec} from './model.ts'
 import {generatedSummary,referencedGenerated,type Generated} from './generated.ts'
@@ -176,8 +177,9 @@ function ComposerDialog({kind,base,draft,onApply,close,initialPrompt}:Props & {c
         const catalog=[...preview.catalog,...(kind==='assistant'?generated.generatedWorkflows:generated.generatedSteps)]
         if(!step)compile(nodes!,catalog)
         setName(base?draft.name.trim()||base.name:name);describe(description);setScenes(scenarios.join('\n'));setCode(code??'')
-        const defaults=base?{...options,category:draft.category.trim()||options.category,
-          tags:draft.tags.split(/[,，]/).map(t=>t.trim()).filter(Boolean)}:options
+        const defaults={...options}
+        defaults.category=categoryName(draft.category)||undefined
+        if(base)defaults.tags=draft.tags.split(/[,，]/).map(t=>t.trim()).filter(Boolean)
         setConfig(pretty(step?defaults:{...defaults,nodes}))
         remember({...preview,catalog,...generated,includeSource,stages:result.stages});check(false);mark('')
         setHistory([...history,{request:prompt.trim(),reply:(result.retried?'已自动重新生成一次。':'')+'已生成'+kinds[kind]+'建议，可预览并编辑。'}])
@@ -206,7 +208,7 @@ function ComposerDialog({kind,base,draft,onApply,close,initialPrompt}:Props & {c
       const generated=referencedGenerated(kind,graph?.nodes,sent)
       await call('llmValidate',{kind,turns,...revision,includeSource:sent.includeSource,progressive:!!sent.progressive,digest:sent.digest,value:content,...generated})
       const patch:Patch={name:fields.name,description:fields.description,scenes:scenarios.join('\n'),
-        category:options.category??'general',tags:(options.tags??[]).join('，'),changelog:'AI 辅助生成，待本机测试'}
+        category:categoryName(options.category),tags:(options.tags??[]).join('，'),changelog:'AI 辅助生成，待本机测试'}
       if(step)Object.assign(patch,{
         code,input:pretty(options.input_schema),output:pretty(options.output_schema),timeout:options.timeout_seconds??60,
         abilities:options.capabilities??[],platforms:options.platforms??['windows','macos'],confirm:true,idempotent:false,retries:0,interval:3,

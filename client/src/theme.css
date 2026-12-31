@@ -69,6 +69,7 @@ header{margin-bottom:20px}
 footer{justify-content:flex-end;margin-top:20px}
 aside header{color:var(--accent);margin:0 4px 8px}
 aside header button,dialog header button{border:none;padding:8px;color:var(--accent)}
+aside header .batch-upload{padding:4px;gap:4px;font-size:13px}
 .search{position:relative}
 .search svg{position:absolute;top:11px;left:10px}
 .search input{padding-left:32px;font-size:14px;margin:0}
@@ -80,7 +81,15 @@ aside header button,dialog header button{border:none;padding:8px;color:var(--acc
 .list button.selected{background:var(--tint);border-color:var(--accent-line)}
 .list button.selected strong{color:var(--accent)}
 .list strong{display:block;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
-.list p{font-size:12px;margin-top:4px}
+.list p{font-size:12px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.list>button{flex:none}
+.category-filter{margin-top:0;font-size:14px;text-overflow:ellipsis}
+.category-heading{font-size:13px;flex:none;padding:10px 8px 6px}
+.category-heading:first-child{padding-top:0}
+.category-heading span,.category-badge{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.category-heading small{color:var(--muted);font-size:12px;font-weight:400}
+.category-heading::after{content:"";height:1px;background:var(--line);flex:1}
+.category-badge{font-size:12px;font-weight:500;max-width:60%;background:var(--tint);padding:4px 8px;border-radius:var(--radius)}
 .icon{display:grid;place-items:center;min-width:35px;height:35px;border-radius:8px}
 .icon svg{width:19px;height:19px}
 .icon.step,.icon.workflow,.icon.assistant{background:var(--tint);color:var(--accent)}
@@ -141,6 +150,9 @@ dialog .code{min-height:110px;margin-bottom:16px}
 .studio>header{margin-bottom:16px}
 .studio>header small{color:var(--muted)}
 .studio .meta-fields{display:grid;gap:16px;grid-template-columns:minmax(135px,.8fr) 1.3fr 1fr}
+.studio .resource-fields{grid-template-columns:1fr 1.4fr 1.1fr minmax(158px,.75fr)}
+.studio .secondary-fields{grid-template-columns:1fr 2fr}
+@media(max-width:1040px){.studio .resource-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .studio .meta-fields textarea{height:36px;min-height:36px;resize:vertical}
 .studio .settings{font-size:14px;margin:12px 0 16px}
 .studio .settings[open]{background:var(--paper);border:1px solid var(--line);padding:16px;border-radius:8px}

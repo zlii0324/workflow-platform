@@ -1,10 +1,12 @@
 import {RequiredMark} from './RequiredMark.tsx'
 import {fieldLabel} from './inputModel.ts'
-import {useEffect,useRef,useState} from 'react'
+import {Fragment,useEffect,useRef,useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Play,Plus,Search,RefreshCw,Database,Code2,Braces,Workflow,Layers3,CircleAlert,Pencil,LogOut,CircleUserRound,Cloud,CloudOff,PanelLeftClose,PanelLeftOpen,Activity} from 'lucide-react'
 import {kinds,key,ref,pretty,isLocal,type Kind,type Spec,type Meta,type Ref,type Schema} from './model.ts'
 import {Editor} from './Editor.tsx'
+import {CategoryFilter} from './CategoryFilter.tsx'
+import {categoryName,groupByCategory,matchesResource} from './categories.ts'
 import {AiSettingsButton} from './AiSettings.tsx'
 import {OpenCodeButton} from './OpenCode.tsx'
 import {PlatformAI} from './PlatformAI.tsx'
@@ -12,7 +14,7 @@ import {Run} from './Run.tsx'
 import {ListenerButton,Residents,useResidents} from './Resident.tsx'
 import {GraphPreview} from './Canvas.tsx'
 import {ResizeHandle} from './ResizeHandle.tsx'
-import {UploadButton,SharedLibrary} from './Sharing.tsx'
+import {BatchUploadButton,UploadButton,SharedLibrary} from './Sharing.tsx'
 import {SessionGate,useSession} from './session.tsx'
 import {LocalSettingsButton} from './LocalSettings.tsx'
 import {confirmAction} from './confirm.ts'
@@ -33,6 +35,7 @@ function Parameters({schema,label}:{schema:Schema,label:string}){
 }
 function Detail({spec,library,open,revise,goShared,onResidentStarted}:{onResidentStarted:()=>void,goShared:(id:string)=>void,spec:Spec,library:Meta[],open:(r:Ref)=>void,revise:()=>void}){
   const local=isLocal(library.find(it=>key(it)===key(spec)))
+  const category=categoryName(spec.category)
   const [run,setRun]=useState(false),[view,setView]=useState(false)
   return <section>
     <header className="detail"><Icon kind={spec.kind}/><h2>{spec.name}</h2><div className="grow"/>
@@ -43,7 +46,8 @@ function Detail({spec,library,open,revise,goShared,onResidentStarted}:{onResiden
       <button className="primary" onClick={()=>setRun(true)}><Play/>{spec.nodes?.some(n=>n.loop?.count===0)?'启动循环':'本机运行'}</button></header>
     {!local&&<div className="notice"><CircleAlert/>已导入 · 只读。运行时自动检查执行许可。</div>}
     {view?<pre>{pretty(spec)}</pre>:<>
-      <div className="sheet overview"><h3>{kinds[spec.kind]}说明</h3><p>{spec.description}</p>
+      <div className="sheet overview"><h3>{kinds[spec.kind]}说明
+        {category&&<span className="category-badge" title={category}>{category}</span>}</h3><p>{spec.description}</p>
         <h4>使用场景</h4>{spec.scenarios.map((s,i)=><p key={i}>{s}</p>)}</div>
       {spec.kind==='step'?<div className="sheet"><h3><Code2/>Python 源码</h3><pre className="source-code">{spec.code}</pre></div>:
         <GraphPreview spec={spec} library={library} onOpen={open}/>}
@@ -58,6 +62,7 @@ function Workspace(){
   const {user,call,logout,running,leaving,refreshCatalog}=useSession()
   const [items,setItems]=useState<Meta[]>([]),[item,setItem]=useState<Spec>(),[filter,menu]=useState<Kind>('assistant')
   const [search,query]=useState(''),[editor,edit]=useState<Kind|'revision'>(),[error,fail]=useState(''),[loading,busy]=useState(true)
+  const [category,setCategory]=useState('')
   const [shared,goShared]=useState<string>()
   const [resident,showResidents]=useState(false)
   const [aiPrompt,setPrompt]=useState<string>()
@@ -77,7 +82,17 @@ function Workspace(){
       next()
     }finally{switching.current=false}
   }
-  const visible=items.filter(it=>it.kind===filter&&[it.name,it.description,it.category,...(it.tags??[])].join(' ').toLowerCase().includes(search.toLowerCase()))
+  const groups=groupByCategory(items.filter(it=>it.kind===filter))
+  const visible=groups.filter(([name])=>!category||name===category)
+    .map(([name,rows])=>({name,rows:rows.filter(row=>matchesResource(row,search))}))
+    .filter(group=>group.rows.length)
+  function selectCategory(name:string){
+    setCategory(name)
+    if(!name||item&&categoryName(item.category)===name)return
+    const rows=groups.find(([label])=>label===name)?.[1]
+    const first=rows?.find(row=>matchesResource(row,search))??rows?.[0]
+    if(first)void open(first)
+  }
   async function open(r:Meta){
     const token=++seq.current
     menu(r.kind);setItem(undefined);busy(true);fail('')
@@ -94,6 +109,7 @@ function Workspace(){
         {kind:scope,...(target?ref(target):{})})
       if(token!==seq.current)return
       setItems(result.items);setItem(result.detail)
+      if(!result.detail||categoryName(result.detail.category)!==category)setCategory('')
       if(result.error)fail(result.error)
     }catch(e){if(token===seq.current)fail(String(e))}
     finally{if(token===seq.current)busy(false)}
@@ -143,13 +159,14 @@ function Workspace(){
   }
   function showLibrary(kind:Kind,select?:Ref){
     showResidents(false);goShared(undefined);menu(kind);query('')
+    if(!select||kind!==filter||resident||shared!==undefined)setCategory('')
     // A previous category's browse may still be pending, including at login.
     if(select||loading||error||editor||resident||shared!==undefined||item?.kind!==kind)void reload(select,kind)
   }
   function openRelated(r:Ref){
     const related=items.find(it=>it.uuid===r.uuid)
     if(!related)return notify('该关联资源无法在本机单独打开。')
-    query('');void open(related)
+    query('');setCategory('');void open(related)
   }
   function closeEditor(saved?:Meta){
     edit(undefined);setPrompt(undefined)
@@ -164,7 +181,7 @@ function Workspace(){
     <nav aria-label="工作区导航"><div className="brand"><img src="./twin-flow.svg" width="28" height="28" alt=""/><span>工作流平台</span>
       <button className="collapse-nav" aria-expanded={!collapsed} aria-label={collapsed?'展开导航':'折叠导航'} title={collapsed?'展开导航':'折叠导航'} onClick={()=>collapse(!collapsed)}>{collapsed?<PanelLeftOpen/>:<PanelLeftClose/>}</button></div>
       <PlatformAI disabled={running||leaving} onCreate={(kind,prompt)=>navigate(()=>{
-        leaveLibrary();showResidents(false);goShared(undefined);menu(kind);query('')
+        leaveLibrary();showResidents(false);goShared(undefined);menu(kind);query('');setCategory('')
         if(item?.kind!==kind)setItem(undefined)
         setPrompt(prompt);edit(kind)
       })} onResidents={()=>navigate(showRunning)}/>
@@ -201,15 +218,23 @@ function Workspace(){
       </div>
     </nav>
     {resident?<Residents jobs={jobs} openLibrary={()=>showLibrary('assistant')}/>:
-      editor?<Editor key={editor+String(aiPrompt)} aiPrompt={aiPrompt} beforeLeave={beforeLeave} kind={editor==='revision'?item!.kind:editor} base={editor==='revision'?item:undefined} library={items} done={closeEditor} cancel={()=>closeEditor()}/>:shared!==undefined?
+      editor?<Editor key={editor+String(aiPrompt)} aiPrompt={aiPrompt} initialCategory={category} beforeLeave={beforeLeave} kind={editor==='revision'?item!.kind:editor} base={editor==='revision'?item:undefined} library={items} done={closeEditor} cancel={()=>closeEditor()}/>:shared!==undefined?
       <SharedLibrary focusId={shared||undefined} onDownloaded={r=>showLibrary(r.kind,r)}/>:<>
-      <aside><header><h2 className="grow">{name}</h2><button disabled={loading} title="刷新" onClick={()=>reload()}><RefreshCw/></button></header>
+      <aside><header><h2 className="grow">{name}</h2>
+        <BatchUploadButton items={visible.flatMap(group=>group.rows.filter(isLocal))}
+          disabled={loading||running||leaving||!!user.offline} onShared={showShared}/>
+        <button disabled={loading} title="刷新" onClick={()=>reload()}><RefreshCw/></button></header>
         <div className="search"><Search size={15}/><input aria-label="搜索本地资源" placeholder="搜索名称、分类、标签或描述" value={search} onChange={e=>query(e.target.value)}/></div>
+        {!!groups.length&&<CategoryFilter groups={groups} value={category} onChange={selectCategory} disabled={loading}/>}
         <div className="create"><button disabled={loading||running||leaving} className="primary" onClick={()=>edit(filter)}><Plus/>新增{kinds[filter]}</button></div>
-        <div className="list" ref={listBox}>{visible.map(it=><button key={key(it)} disabled={loading} className={item&&key(item)===key(it)?'selected':''} onClick={()=>open(it)}>
-          <Icon kind={it.kind}/><span className="grow"><strong title={it.name}>{it.name}</strong><p>{kinds[it.kind]}{!isLocal(it)&&'　导入只读'}</p></span></button>)}
+        <div className="list" ref={listBox}>{visible.map(({name,rows})=><Fragment key={name}>
+          {!category&&name&&<h3 className="category-heading"><span title={name}>{name}</span><small>{rows.length}</small></h3>}
+          {rows.map(it=><button key={key(it)} disabled={loading} className={item&&key(item)===key(it)?'selected':''} onClick={()=>open(it)}>
+            <Icon kind={it.kind}/><span className="grow"><strong title={it.name}>{it.name}</strong>
+              <p title={it.description}>{!isLocal(it)&&'导入只读 · '}{it.description}</p></span></button>)}
+        </Fragment>)}
           {!visible.length&&!error&&(loading?<div role="status" className="skeleton">读取资源列表…</div>:<>
-            <p>{search?'没有匹配的资源':'此分类暂无资源'}</p>
+            <p>{search?'没有匹配的资源':'暂无资源'}</p>
             {search&&<button onClick={()=>query('')}>清空搜索</button>}
           </>)}</div>
       </aside>

@@ -1,7 +1,9 @@
 import {fieldLabel} from './inputModel.ts'
 import {useEffect,useRef,useState,type ReactNode} from 'react'
+import {createPortal} from 'react-dom'
 import {CheckCircle2,ChevronDown,CloudDownload,CloudUpload,Code2,Layers3,RefreshCw,Search,Share2,Workflow,X} from 'lucide-react'
 import {key,kinds,pretty,ref,type Kind,type Meta,type Ref,type Schema,type Spec} from './model.ts'
+import {categoryName,categoryOptions} from './categories.ts'
 import {useSession} from './session.tsx'
 import './sharing.css'
 
@@ -45,11 +47,11 @@ function useReviewDelay(value:unknown){
 function Dialog({title,busy,close,children}:{title:string;busy:boolean;close:()=>void;children:ReactNode}){
   const dialog=useRef<HTMLDialogElement>(null)
   useEffect(()=>{dialog.current?.showModal()},[])
-  return <dialog className="sharing-dialog" aria-label={title} ref={dialog}
+  return createPortal(<dialog className="sharing-dialog" aria-label={title} ref={dialog}
     onCancel={e=>{e.preventDefault();if(!busy)close()}}>
     <header aria-busy={busy}><h2 className="grow">{title}</h2><button disabled={busy} onClick={close} aria-label="关闭"><X/></button></header>
     {children}
-  </dialog>
+  </dialog>,document.body)
 }
 
 function Preview({item}:{item:Check}){
@@ -68,50 +70,135 @@ export function UploadButton(props:UploadProps){
   const [open,setOpen]=useState(false)
   return <>
     <button onClick={()=>setOpen(true)}><CloudUpload/>上传到服务器</button>
-    {open&&<UploadDialog {...props} close={()=>setOpen(false)}/>}
+    {open&&<UploadDialog roots={[props.spec]} onShared={props.onShared} close={()=>setOpen(false)}/>}
   </>
 }
-function UploadDialog({spec,close,onShared}:UploadProps & {close:()=>void}){
+export function BatchUploadButton({items,disabled,onShared}:{items:Meta[];disabled:boolean;onShared:(id:string)=>void}){
+  // Freeze the filtered list while a refresh or external save can change the catalog.
+  const [snapshot,setSnapshot]=useState<Meta[]>()
+  const [selected,choose]=useState(new Set<string>())
+  const [roots,review]=useState<Meta[]>()
+  function close(){
+    setSnapshot(undefined);choose(new Set());review(undefined)
+  }
+  if(!snapshot&&items.length<2)return null
+  return <>
+    <button className="batch-upload" disabled={disabled} onClick={()=>setSnapshot(items)}><CloudUpload/>批量上传</button>
+    {roots?<UploadDialog roots={roots} onShared={onShared} close={close}/>:snapshot&&
+      <Dialog title="批量上传" busy={false} close={close}>
+        <p>只列出当前筛选范围内可上传的{kinds[snapshot[0].kind]}。下一步会检查所选资源和依赖。</p>
+        <label className="transfer-row transfer-select-all">
+          <input type="checkbox" aria-label="全选当前列表" checked={selected.size===snapshot.length}
+            ref={el=>{if(el)el.indeterminate=selected.size>0&&selected.size<snapshot.length}}
+            onChange={e=>choose(new Set(e.target.checked?snapshot.map(key):[]))}/>
+          全选当前列表<small aria-live="polite">已选 {selected.size} / {snapshot.length}</small>
+        </label>
+        <div className="transfer-items">{snapshot.map(item=>
+          <label className="transfer-row transfer-item" key={key(item)}>
+            <input type="checkbox" checked={selected.has(key(item))} onChange={e=>{
+              const next=new Set(selected)
+              if(e.target.checked)next.add(key(item))
+              else next.delete(key(item))
+              choose(next)
+            }}/>
+            <span className="grow">{item.name}</span>
+            {categoryName(item.category)&&<span className="transfer-category">{categoryName(item.category)}</span>}
+            <code>v{item.version}</code>
+          </label>)}</div>
+        <footer><button onClick={close}>取消</button>
+          <button className="primary" disabled={!selected.size}
+            onClick={()=>review(snapshot.filter(item=>selected.has(key(item))))}>检查所选资源</button></footer>
+      </Dialog>}
+  </>
+}
+type UploadPlan={root:Meta;missing:Check[]}
+function UploadDialog({roots,close,onShared}:{roots:Meta[];close:()=>void;onShared?:UploadProps['onShared']}){
   const {call}=useSession()
+  const [plans,setPlans]=useState<UploadPlan[]>([]),[progress,setProgress]=useState('')
+  const closed=useRef(false)
   const [items,setItems]=useState<Check[]>([]),[consent,setConsent]=useState(false)
-  const [chosen,choose]=useState<string[]>([]),[done,finish]=useState<Uploaded>()
+  const [chosen,choose]=useState(new Set<string>()),[done,finish]=useState<Uploaded>()
   const [busy,setBusy]=useState<'checking'|'uploading'|''>('checking'),[error,fail]=useState('')
   const required=items.filter(x=>x.status==='missing')
+  const dependencies=required.filter(x=>!x.root).map(key)
   const blocked=items.some(x=>x.status==='forbidden'||x.status==='conflict')
-  const complete=required.every(x=>x.root||chosen.includes(key(x)))
+  const complete=dependencies.every(id=>chosen.has(id))
+  function selectDependencies(next:Set<string>){
+    choose(next)
+    setConsent(false)
+  }
   async function check(){
-    fail('');choose([]);setConsent(false);setBusy('checking');setItems([])
+    fail('');selectDependencies(new Set());setBusy('checking');setItems([])
     try{
-      const {items}=await call<{items:Check[]}>('preflight',ref(spec))
-      if(!items.some(x=>x.root&&key(x)===key(spec)))throw Error('未找到所选版本，请重新检查。')
-      setItems(items)
+      const unique=new Map<string,Check>(),batch:UploadPlan[]=[]
+      for(const root of roots){
+        if(closed.current)return
+        if(roots.length>1)setProgress((batch.length+1)+' / '+roots.length)
+        const {items}=await call<{items:Check[]}>('preflight',ref(root))
+        if(!items.some(x=>x.root&&key(x)===key(root)))throw Error('未找到所选版本，请重新检查。')
+        for(const item of items){
+          const previous=unique.get(key(item))
+          if(previous&&(previous.hash!==item.hash||previous.status!==item.status))throw Error('依赖状态已变更，请重新检查。')
+          unique.set(key(item),item)
+        }
+        batch.push({root,missing:items.filter(item=>item.status==='missing')})
+      }
+      setPlans(batch);setItems([...unique.values()])
     }catch(e){fail(message(e))}
     finally{setBusy('')}
   }
-  useEffect(()=>{void check()},[])
+  useEffect(()=>{void check();return ()=>{closed.current=true}},[])
   async function upload(){
     if(busy||!required.length||!complete||!consent||blocked)return
     setBusy('uploading');fail('')
+    let uploaded=0,id='',completed=0
     try{
-      const selected=required.map(x=>({...ref(x),hash:x.hash}))
-      finish(await call<Uploaded>('upload',{...ref(spec),selected}))
-    }catch(e){fail(message(e));setConsent(false)}
+      // Each root keeps its own reviewed dependency hashes. The server reuses
+      // shared dependencies already uploaded by an earlier root in this batch.
+      for(const {root,missing} of plans){
+        if(closed.current)return
+        if(roots.length>1)setProgress((completed+1)+' / '+roots.length)
+        if(missing.length){
+          const selected=missing.map(x=>({...ref(x),hash:x.hash}))
+          const result=await call<Uploaded>('upload',{...ref(root),selected})
+          uploaded+=result.uploaded;id=result.id
+        }
+        completed++
+      }
+      finish({id,uploaded,reused:items.length-uploaded})
+    }catch(e){
+      fail((roots.length>1?'已处理 '+completed+' / '+roots.length+' 项，在「'+plans[completed].root.name+'」处停止。':'')+message(e))
+      setConsent(false);setItems([])
+    }
     finally{setBusy('')}
   }
   return <Dialog title={done?'上传完成':'上传到服务器'} busy={busy==='uploading'} close={close}>
-    <h3>{spec.name} <code>v{spec.version}</code></h3>
+    <h3>{roots.length>1?'已选 '+roots.length+' 个'+kinds[roots[0].kind]:<>{roots[0].name} <code>v{roots[0].version}</code></>}</h3>
     {done?<div className="transfer-success" role="status">
       <CheckCircle2/>已上传 {done.uploaded} 个版本，复用 {done.reused} 个版本。新版本通过管理员审核后，可在共享库中授权。
     </div>:<>
-      {busy==='checking'&&<div className="skeleton" role="status">正在检查所选版本及其引用…</div>}
+      {busy==='checking'&&<div className="skeleton" role="status">正在检查所选版本及其引用… {progress}</div>}
       {items.length>0&&<>
-        <p>本次涉及 {items.length} 个版本，需上传 {required.length} 个。请逐项勾选缺少的依赖，已有版本直接复用。</p>
-        <div className="transfer-items">
+        <p>共 {items.length} 个版本，需上传 {required.length} 个。已有版本自动复用，后台按同名分类归组。</p>
+        {dependencies.length>0&&<label className="transfer-row transfer-select-all">
+          <input type="checkbox" aria-label="全选缺失依赖" disabled={!!busy||blocked} checked={complete}
+            ref={el=>{if(el)el.indeterminate=chosen.size>0&&!complete}}
+            onChange={e=>selectDependencies(new Set(e.target.checked?dependencies:[]))}/>
+          全选缺失依赖
+          <small aria-live="polite">已选 {chosen.size} / {dependencies.length}</small>
+        </label>}
+        <div className="transfer-items upload-items">
           {items.map(x=><div key={key(x)} className="transfer-item">
             <label className="transfer-row">
-              {x.status==='missing'&&<input type="checkbox" checked={x.root||chosen.includes(key(x))} disabled={x.root||!!busy}
-                onChange={()=>{choose(toggled(chosen,key(x)));setConsent(false)}}/>}
+              {x.status==='missing'&&<input type="checkbox" checked={x.root||chosen.has(key(x))} disabled={x.root||!!busy||blocked}
+                onChange={e=>{
+                  const next=new Set(chosen)
+                  if(e.target.checked)next.add(key(x))
+                  else next.delete(key(x))
+                  selectDependencies(next)
+                }}/>}
               <span className="grow">{x.root?'所选':''}{kinds[x.kind]} · {x.name}</span>
+              {categoryName(x.spec.category)&&<span className="transfer-category">{categoryName(x.spec.category)}</span>}
               <code>v{x.version}</code><span className={'transfer-badge '+x.status}>{badges[x.status]}</span>
             </label>
             <Preview item={x}/>
@@ -132,7 +219,7 @@ function UploadDialog({spec,close,onShared}:UploadProps & {close:()=>void}){
       {done&&onShared&&<button className="primary" onClick={()=>{close();onShared(done.id)}}>前往共享库</button>}
       {!done&&(error||blocked)&&<button onClick={check} disabled={!!busy}><RefreshCw/>重新检查</button>}
       {!done&&!blocked&&required.length>0&&<button className="primary" onClick={upload} disabled={!!busy||!consent||!complete}>
-        <CloudUpload/>{busy==='uploading'?'上传中…':'确认上传'}</button>}
+        <CloudUpload/>{busy==='uploading'?'上传中… '+progress:'确认上传'}</button>}
     </footer>
   </Dialog>
 }
@@ -334,7 +421,7 @@ function DownloadDialog({item,close,done}:{item:RemoteItem;close:()=>void;done:(
 
 type LibraryProps={onDownloaded:(item:Ref & {kind:Kind})=>void;focusId?:string}
 function category(item:RemoteItem){
-  return !item.category||item.category==='general'?'通用':item.category
+  return categoryName(item.category)
 }
 type CardProps={
   item:RemoteItem;focused:boolean;search:(tag:string)=>void
@@ -343,7 +430,7 @@ type CardProps={
 function SharedCard({item,focused,search,manage,download}:CardProps){
   const [expanded,toggle]=useState(false)
   const Icon=icons[item.kind],ready=available(item)
-  const meta=[kinds[item.kind],item.owned?'我上传的':item.owner_name,category(item)].join(' · ')
+  const meta=[kinds[item.kind],item.owned?'我上传的':item.owner_name,category(item)].filter(Boolean).join(' · ')
   const tags=item.tags??[]
   const badge=ready?'reuse':item.review==='pending'&&item.status==='ready'?'missing':'conflict'
   return <article className={'sheet transfer-card'+(focused?' transfer-focus':'')} data-expanded={expanded} aria-label={item.name}>
@@ -407,7 +494,7 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
   })
   if(focusId)visible.sort((a,b)=>Number(b.id===focusId)-Number(a.id===focusId))
   const pages=Math.max(1,Math.ceil(visible.length/20)),activePage=Math.min(page,pages)
-  const groups=Array.from(new Set(list.map(category))).sort()
+  const groups=categoryOptions(list)
   return <main className="sharing-library"><section>
     <header>
       <div className="grow">
@@ -427,9 +514,9 @@ export function SharedLibrary({onDownloaded,focusId}:LibraryProps){
       <select value={kind} aria-label="资源类型" onChange={e=>filter(e.target.value)}>
         <option value="">全部类型</option>{Object.entries(kinds).map(([id,name])=><option key={id} value={id}>{name}</option>)}
       </select>
-      <select value={group} aria-label="资源分类" onChange={e=>groupBy(e.target.value)}>
-        <option value="">全部分类</option>{groups.map(name=><option key={name}>{name}</option>)}
-      </select>
+      {!!groups.length&&<select value={group} aria-label="资源分类" onChange={e=>groupBy(e.target.value)}>
+        <option value="">全部分类</option>{groups.map(name=><option key={name} value={name}>{name}</option>)}
+      </select>}
     </div>
     {error?<div className="error" role="alert">{user.offline?'当前离线，请恢复网络后重试。':error.includes('403')?'没有访问权限，请联系资源所有者。':'LIBRARY · '+error}<button onClick={refresh}>重试</button></div>:busy?<div role="status" className="skeleton">正在读取共享库…</div>:
       !visible.length?<div className="sheet"><p>{list.length?'没有匹配的资源，请调整筛选条件。':'暂无可见资源。可从本地资源详情选择上传，或请资源所有者向你共享。'}</p>{!!list.length&&<button onClick={()=>{filter('');setScope('');search('');groupBy('')}}>清空筛选</button>}</div>:

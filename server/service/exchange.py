@@ -99,7 +99,6 @@ def library(p):
                     for _, obj in walk(spec, p.repo.load)
                 ),
                 owner_name=p.r.get("user", row["owner"]).display_name,
-                category=spec.get("category", "general"),
                 tags=spec.get("tags", []),
                 scenarios=spec["scenarios"],
                 input_schema=spec["input_schema"],

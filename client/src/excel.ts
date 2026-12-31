@@ -4,7 +4,6 @@ export const excelStep = {
   name:'清理 Excel 首张工作表',
   description:'读取首张工作表，去除文本首尾空白并跳过空行，另存为新的 .xlsx。公式按纯文本保留，不计算。仅复制数据，不保留格式、其他工作表、宏或外链。',
   scenarios:['整理导出的 Excel 明细表，保留列顺序、数值和日期，并统计清理结果。'],
-  category:'办公自动化',
   tags:['Excel','清理空行','文本整理'],
   dependencies:[{name:'openpyxl',version:'3.1.5'}],
   capabilities:['file_read','file_write'],

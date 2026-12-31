@@ -185,6 +185,36 @@ class ExchangeTests(unittest.TestCase):
         statuses = self.action("reader", "preflight", **self.root)["items"]
         self.assertTrue(all(row["status"] == "forbidden" for row in statuses))
 
+    def test_category_groups_across_types_and_survives_shared_download(self):
+        category = "报表  汇总"
+        labels = [category, " " + category, category, category + " "]
+        ref = dict(self.root, version="2.0.0")
+        for spec, label in zip(self.items, labels):
+            spec.update(category=label, version=ref["version"])
+            for node in spec.get("nodes", []):
+                node["version"] = ref["version"]
+            self.action("author", "save", spec=spec)
+
+        vid = self.publish(ref)["id"]
+        expected = {s["uuid"]: category for s in self.items}
+        for rows in (self.action("author", "list"), self.admin.call("resources")["items"],
+                     self.action("author", "library")):
+            self.assertEqual({r["uuid"]: r["category"] for r in rows}, expected)
+        db = self.app.db
+        with db.session() as session:
+            self.assertEqual(session.query(db.tables["t_category"]).one().code, category)
+
+        self.approve()
+        info = self.action("author", "share", id=vid, user_ids=[self.user["reader"]["id"]], revoke=False)
+        self.action("author", "delegate", id=vid, paths=[p["path"] for p in info["paths"]], revoke=False)
+        self.action("reader", "download", id=vid)
+        # Grouping grants no visibility to dependency-only resources.
+        for action in ("library", "list"):
+            row, = self.action("reader", action)
+            self.assertEqual((row["uuid"], row["category"]), (ref["uuid"], category))
+        self.assertEqual(self.action("reader", "get", **ref), self.items[-1])
+        self.assertEqual(self.publish(ref)["uploaded"], 0)
+
     def test_resource_visibility_is_batched_and_uses_latest_review_and_hash(self):
         author = Remote(**self.connections["author"])
         reader = Remote(**self.connections["reader"])
