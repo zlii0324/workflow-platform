@@ -53,6 +53,7 @@ test('助手生成与 OpenCode 说明周期检查绑定下游和脚本监听的�
     assert.match(text,/从循环起点的第一步重新执行/)
     assert.match(text,/助手画布设置，不要在方案中输出 conditions、end_round/)
     assert.match(text,/「本轮结束」不停止持续循环/)
+    assert.match(text,/有数据的分支仍按连线条件执行.*全为空.*「始终执行」.*跳过/)
     assert.match(text,/定时查邮件/)
     assert.match(text,/普通节点省略 loop/)
     assert.doesNotMatch(text,/恰好三个字段/)

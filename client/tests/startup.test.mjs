@@ -93,6 +93,7 @@ test('循环确认区分本轮结束、退出整个助手和只调试一轮',asy
   const manual=loopNotice({loops,hasRoundEnd:true},true)
   assert.match(manual,/未设置退出条件.*持续循环.*手动停止/)
   assert.match(manual,/「本轮结束」.*不会退出循环/)
+  assert.match(manual,/有数据的分支仍按连线条件执行.*全为空.*「始终执行」.*跳过/)
   const review={loops,hasLoopExit:true}
   assert.match(loopNotice(review,true),/任一退出条件满足.*整个助手退出循环/)
   assert.doesNotMatch(loopNotice(review,true),/未设置退出条件/)

@@ -234,37 +234,48 @@ class _WorkflowRounds:
         # End only the innermost owning loop(s). A join may belong to two
         # parallel clocks, whereas an unrelated loop must remain independent.
         owners = {root for root, scope in self.regions.items() if key in scope}
+        now = time.monotonic()
         for root in owners:
             if (owners - {root}) & self.regions[root]:
                 continue
             self.ending.add(root)
-            # Release existing inner waits now. A future retry after a finite
-            # parent is exhausted must still respect its own interval.
+            # A sleeping inner loop has already processed this input. Cancel
+            # its queued retry without suppressing new work on other edges.
             for pending in self.due.keys() & self.regions[root]:
-                del self.due[pending]
-
-    def ending_early(self, key):
-        return any(key in self.regions[root] for root in self.ending)
+                if self.due[pending] > now:
+                    del self.due[pending]
+                    self.skipped[pending] = "round_ended"
 
     def skip_reason(self, node, parents, completed):
-        if self.ending_early(node["id"]) or self.end_sources & parents:
-            return "round_ended"
+        if node["id"] in self.skipped:
+            return self.skipped[node["id"]]
         # Only real edges carry data. Group barriers control timing, not routing.
         for parent in sorted(parents):
             if parent in self.skipped:
                 return self.skipped[parent]
             output = completed[parent]
             rule = node.get("conditions", {}).get(parent)
-            if rule is not None:
-                if not _matches(rule, output):
-                    return "condition_unmet"
-            elif parent in self.labels:
+            # Closing a round still delivers its data. An explicit condition
+            # can opt into empty inputs only when the source did not close it.
+            closing = parent in self.end_sources
+            if closing or (rule is None and parent in self.labels):
                 # Count, timestamp and other unrelated metadata must not wake a
                 # consumer bound only to an empty list of messages.
                 paths = [b.get("path", "") for b in node.get("bindings", {}).values()
                          if b["source"] == "node" and b["node"] == parent]
                 if not any(_has_data(_read_field(output, path)) for path in paths or [""]):
-                    return "no_output"
+                    return "round_ended" if closing else "no_output"
+            if rule is not None and not _matches(rule, output):
+                return "condition_unmet"
+
+    def omit_output(self, binding, completed):
+        if binding["source"] != "node":
+            return False
+        key = binding["node"]
+        return key in self.skipped or (
+            key in self.end_sources
+            and not _has_data(_read_field(completed[key], binding.get("path", "")))
+        )
 
     def begin(self, key, reason):
         self.due.pop(key, None)
@@ -277,9 +288,10 @@ class _WorkflowRounds:
         return self.labels.get(key), self.directories.get(key)
 
     def _inactive(self, key):
-        return (key not in self.ending and self.ending_early(key)) or all(
-            n in self.skipped for n in self.members[key]
-        )
+        # Finish processing the current input before advancing a closing
+        # parent. Do not start another inner iteration on the same input.
+        closing_parent = any(root != key and key in self.regions[root] for root in self.ending)
+        return closing_parent or all(n in self.skipped for n in self.members[key])
 
     def _can_repeat(self, key):
         count = self.nodes[key]["loop"]["count"]
@@ -325,7 +337,8 @@ class _WorkflowRounds:
                     active = self.scopes[key] - self.skipped.keys()
                     empty = (not any(_has_data(completed[n]) for n in active)
                              or (len(active) == 1 and any(
-                                 self.skipped.get(n) == "no_output" for n in self.scopes[key]
+                                 self.skipped.get(n) in ("no_output", "round_ended")
+                                 for n in self.scopes[key]
                              )))
                     flags = {}
                     if empty:
@@ -961,16 +974,13 @@ class Runner:
         bindings = spec.get("outputs", {})
         schema = spec["output_schema"]
         if rounds:
-            # Omit only inactive branches. The remaining output contract stays
-            # strict, including required fields produced by an active branch.
-            inactive = rounds.skipped.keys() | rounds.end_sources
-            omitted = {name for name, binding in bindings.items()
-                       if binding["source"] == "node" and binding["node"] in inactive}
+            # A closing workflow can publish some fields and leave others empty.
+            omitted = {name for name, binding in bindings.items() if rounds.omit_output(binding, completed)}
             if omitted:
                 bindings = {k: v for k, v in bindings.items() if k not in omitted}
                 schema = dict(schema, required=[k for k in schema.get("required", []) if k not in omitted])
         result = _map(bindings, inputs, completed, schema)
-        if rounds and not _has_data(result) and (inactive or any(
+        if rounds and not _has_data(result) and (rounds.skipped or rounds.end_sources or any(
             not _has_data(completed[k]) for k in rounds.labels
         )):
             self._no_output = True

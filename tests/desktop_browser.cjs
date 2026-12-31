@@ -919,6 +919,12 @@ async function checkResident(){
     await shot('round-end-condition')
     await btn('应用条件',endRound).click()
     await board.locator('.wire.end-round').waitFor()
+    // End every round, including both rounds with mail. Only the empty
+    // second round should skip the two analyses and their join.
+    await btn('设置本轮结束条件 n1',board).click()
+    assert.equal(await endRound.getByLabel('判断对象').inputValue(),'/text')
+    await endRound.getByLabel('执行条件').selectOption('always')
+    await btn('应用条件',endRound).click()
     assert.equal(await board.locator('.bookend.end').count(),0)
     const exitLoop=page.getByRole('dialog',{name:'退出循环条件',exact:true})
     const exitValue='stop-1'
@@ -1003,7 +1009,7 @@ async function checkResident(){
     for(const n of saved.nodes){
       assert.deepEqual(n.loop,n.id==='merge'?undefined:{group:'g1',count:0,interval_seconds:10})
       assert.deepEqual(n.conditions,n.id==='topic'?{n1:{op:'not_empty',path:'/text'}}:undefined)
-      assert.deepEqual(n.end_round,n.id==='n1'?{op:'empty',path:'/text'}:undefined)
+      assert.deepEqual(n.end_round,n.id==='n1'?{op:'always'}:undefined)
       assert.deepEqual(n.exit_loop,n.id==='n1'?{op:'eq',path:'/text',value:exitValue}:undefined)
     }
     background.version=active.version
@@ -1040,8 +1046,10 @@ async function checkResident(){
     const finish=job.events.find(e=>e.name===analysis.name&&e.status==='success'&&e.iteration===1)
     const restart=job.events.find(e=>e.name===poll.name&&e.status==='running'&&e.iteration===2)
     assert(restart.at-finish.at>=9900)
-    const empty=job.events.find(e=>e.status==='loop_wait'&&e.iteration===2)
-    assert.equal(empty.round_ended,true)
+    const waits=job.events.filter(e=>e.status==='loop_wait')
+    assert.deepEqual(waits.map(e=>[e.iteration,e.round_ended,!!e.no_output]),
+      [[3,true,false],[2,true,true],[1,true,false]])
+    const empty=waits[1]
     assert.equal(job.status,'running')
     const retry=job.events.find(e=>e.name===poll.name&&e.status==='running'&&e.iteration===3)
     assert(retry.at-empty.at>=9900)

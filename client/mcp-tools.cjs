@@ -128,8 +128,9 @@ function loopNotice(loops){
     const label=group?'循环组 '+group+'（流程 '+nodes.join('、')+'）':'流程 '+node
     return label+' '+(count?'循环 '+count+' 次':'持续循环')+'，间隔 '+interval_seconds+' 秒。'
   }).join('')+'默认在本轮无产出时自动跳过依赖该结果的下游流程。设有连线条件时按条件执行。'+
+    '命中本轮结束条件后，有数据的分支仍按连线条件执行。若传递的字段全为空，即使设为「始终执行」也会跳过该分支。'+
     (loops.some(l=>!l.count)?'持续循环只在手动停止或满足退出条件时结束。请在助手画布设置退出条件。':
-      '空轮也计数。若还有下一轮，即使命中本轮结束条件，也会等待指定间隔后从循环起点重新执行。')
+      '空轮也计数。若还有下一轮，下游处理完才开始计时，等待指定间隔后从循环起点重新执行。')
 }
 function reviewDefinition(payload,reused){
   const scripts=[payload.spec,...payload.generatedSteps??[]].filter(item=>item.kind==='step')

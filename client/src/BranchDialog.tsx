@@ -31,11 +31,11 @@ function fields(schema:InputRule,prefix='',sensitive=false):Choice[]{
 }
 
 type Props={
-  from:string;to:string;schema?:Schema;initial?:BranchCondition;join:boolean;loadError?:string
+  from:string;to:string;schema?:Schema;initial?:BranchCondition;join:boolean;loadError?:string;hasRoundEnd?:boolean
   round?:{action:'end_round'|'exit_loop';id:string;options:{id:string;name:string}[];select:(id:string)=>void}
   apply:(rule?:BranchCondition)=>void;close:()=>void;disconnect:()=>void
 }
-export function BranchDialog({from,to,schema,initial,join,round,loadError,apply,close,disconnect}:Props){
+export function BranchDialog({from,to,schema,initial,join,round,hasRoundEnd,loadError,apply,close,disconnect}:Props){
   const dialog=useRef<HTMLDialogElement>(null)
   const suggestions=useId()
   const [op,setOp]=useState<Operator>(initial?.op??(round?'empty':'default'))
@@ -116,11 +116,12 @@ export function BranchDialog({from,to,schema,initial,join,round,loadError,apply,
       </label>}
       {round&&<p>{exiting?
         '任一退出条件满足时，整个助手不再启动新流程或下一轮。已启动的并行流程会执行完毕。退出循环优先于本轮结束。':
-        '条件满足时，跳过本轮尚未开始的流程。已启动的流程完成后，按设定间隔继续下一轮。要停止整个助手，请设置「退出循环」条件或手动停止。'}</p>}
+        '命中后，有数据的分支仍按连线条件执行。某条连线传递的字段全为空时，即使选了「始终执行」也会跳过该分支。下游处理完再按间隔继续下一轮。'}</p>}
       {(!round||op!=='always')&&<p>{op==='default'?'上游成功后继续。循环时，若传给下游的字段都为空，则跳过该分支。没有字段映射时检查全部输出。':
-        op==='always'?'上游成功后，即使输出为空也继续。下游仍需满足输入要求。':
+        op==='always'?'上游成功后允许传递空值。下游仍需满足输入要求。':
         compare?'比较值按所选字段的类型保存。敏感字段和文件只能判断是否为空。':
         (round?'':'仅当判断对象满足条件时才执行下游。')+'空数组、空文本和空对象都算空，0 和 false 算有值。'}
+        {hasRoundEnd&&op!=='default'&&'若上游命中「本轮结束」且这条连线传递的字段全为空，仍会跳过该分支。'}
         {join&&'汇合时，所有上游连线的条件都要满足。'}</p>}
       {issue&&<p role="status">{issue}</p>}
       <footer>

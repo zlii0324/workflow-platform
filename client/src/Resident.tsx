@@ -238,7 +238,7 @@ function Detail({job,now,close}:{job:Job;now:number;close:()=>void}){
       <p>{job.status==='exiting'?'已命中退出条件。等待已启动的流程结束，不再进入下一轮。':
         job.hasLoopExit?'任一退出条件满足时，整个助手退出循环。也可在列表中点击「停止」。':
         '未设置退出条件，助手将持续循环。可在列表中点击「停止」。'}</p>
-      {job.events.some(e=>e.round_ended)&&<p>「本轮结束」只跳过本轮剩余流程，不会退出循环。</p>}
+      {job.events.some(e=>e.round_ended)&&<p>命中「本轮结束」后，有数据的分支仍按连线条件执行。下游处理完再等待下一轮。</p>}
     </div>}
     <p>已运行 {duration(job,now)}　启动时间 {date(job.startedAt)}</p>
     <p>最近更新 {date(job.updatedAt)}</p>

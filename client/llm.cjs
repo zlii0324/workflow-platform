@@ -10,7 +10,7 @@ const MAX_REPLY_BYTES=8*1024*1024
 const requireThat=(value,msg)=>{if(!value)throw Error(msg)}
 const text=value=>typeof value==='string'&&value.trim().length>0
 const object=value=>value&&typeof value==='object'&&!Array.isArray(value)
-const {layers,abilities,instruction,planningInstruction,implementationInstruction}=require('./prompts.cjs')
+const {layers,abilities,instruction,planningInstruction,implementationInstruction,roundEndRule}=require('./prompts.cjs')
 const MAX_NEW_STEPS=12
 const portTypes=['string','number','integer','boolean','array','object','null']
 const fields=['name','description','scenarios','category','tags']
@@ -424,8 +424,9 @@ const guide=[
   '收到的是用户按顺序提出的需求，结合补充说明，以最新需求为准。遇到使用问题直接回答，缺少关键信息时最多提一个明确问题。',
   'action 取值：reply 普通答复，run 运行已有助手，assistant 创建助手，workflow 创建流程，step 创建步骤，resident 管理长期运行助手，opencode 通过 OpenCode CLI 操作电脑或其他应用。',
   '助手由流程编排，流程包含步骤，创建时平台可逐步补齐缺失的依赖。创建循环或监听助手用 assistant。助手画布中，单个流程点「添加循环」，多个流程一起重复时点「组合循环」，选中流程卡片后点「应用循环」。默认持续循环，间隔 10 秒，可调整间隔。组内按依赖执行，全组完成后再触发组外下游。启动已有循环助手用 run。脚本自行持续监听时提示用户从助手库点击「启动监听」。查看或停止已启动的后台任务用 resident。',
-  '循环默认持续到手动停止或满足退出条件。在助手画布点击流程输出口并连接「退出循环」，设置按流程输出退出整个助手的条件。「本轮结束」只跳过当前轮的剩余流程。若某个前驱本轮供下游读取的字段全为空，默认跳过依赖它的流程，独立分支照常执行。空轮仍按设定间隔继续。定时查邮件时只给检查流程添加循环，分析流程只映射邮件列表，无新邮件时让检查流程在输出中提供空列表。数字 0 和布尔值 false 都是有效数据。异常仍会报错。',
+  '循环默认持续到手动停止或满足退出条件。在助手画布点击流程输出口并连接「退出循环」，设置按流程输出退出整个助手的条件。若某个前驱本轮供下游读取的字段全为空，默认跳过依赖它的流程，独立分支照常执行。空轮仍按设定间隔继续。定时查邮件时只给检查流程添加循环，分析流程只映射邮件列表，无新邮件时让检查流程在输出中提供空列表。数字 0 和布尔值 false 都是有效数据。异常仍会报错。',
   '需要条件分支时，提示用户在助手画布点击两个流程间的连线，选择「执行条件」，再点「应用条件」。可选始终执行、为空、不为空、等于、不等于。自定义条件覆盖该连线的默认判断。多条分支可以同时命中，汇合需要全部满足。AI 编排和 OpenCode 工具不直接创建连线条件。',
+  roundEndRule,
   '你看不到本机资源或运行结果。只建议下一步，所有操作都需用户确认。不得声称已执行，不输出命令或代码，不索要凭据。'
 ].join('\n')
 async function assist(req,env,isCurrent,signal){

@@ -63,7 +63,7 @@ class EmptyRoundTests(unittest.TestCase):
         self.bot["nodes"].append(node)
         self.bot["outputs"] = dict(emails=output(name))
 
-    def run_bot(self, *, continuous=False, **responses):
+    def run_bot(self, *, continuous=False, draft=False, **responses):
         # A source returns one scripted packet per round. Other nodes just
         # forward their inputs, so stale packets are visible at the join.
         self.step["code"] = '''def execute(inputs, context):
@@ -95,6 +95,7 @@ class EmptyRoundTests(unittest.TestCase):
                 action="run", uuid=self.bot["uuid"], version=self.bot["version"],
                 inputs={}, confirmed=True, interactive=True, _control=control,
                 _on_event=track, **({"loop": True} if continuous else {}),
+                **({"draft": self.bot} if draft else {}),
             ), confirm=lambda _: True)
         finally:
             timeout.cancel()
@@ -155,7 +156,7 @@ class EmptyRoundTests(unittest.TestCase):
         self.assertEqual(self.events[-1]["status"], "success")
         self.assertTrue(self.events[-1]["loop_exited"])
 
-    def test_explicit_round_end_precedes_always_and_restarts_the_whole_group(self):
+    def test_round_end_checks_mapped_data_even_on_always_and_restarts_the_group(self):
         self.add("start", count=2, group="mail")
         self.add("poll", "start", count=2, group="mail")
         self.bot["nodes"][-1]["end_round"] = dict(op="eq", path="/count", value=0)
@@ -164,7 +165,7 @@ class EmptyRoundTests(unittest.TestCase):
         packet = {"emails": ["message"]}
         self.assertEqual(self.run_bot(
             start=[packet, packet], independent=[packet, packet],
-            poll=[{"emails": ["ignore"], "count": 0}, dict(packet, count=1)],
+            poll=[{"emails": [], "count": 0}, dict(packet, count=0)],
         ), packet)
         wait, = self.events_for("start", "loop_wait")
         self.assertTrue(wait["round_ended"])
@@ -176,6 +177,64 @@ class EmptyRoundTests(unittest.TestCase):
         self.assertEqual([e["iteration"] for e in self.events_for("process", "running")], [2])
         self.assertGreaterEqual(self.events_for("start", "running")[1]["seen"]
                                 - self.events_for("poll", "success")[0]["seen"], 1)
+
+    def test_round_end_delivers_each_packet_before_waiting_and_omits_empty_fields(self):
+        self.add("poll", count=3)
+        self.bot["nodes"][-1]["end_round"] = dict(op="always")
+        self.add("topic", "poll")
+        self.add("priority", "poll", condition=dict(op="not_empty", path="/emails"))
+        self.add("filtered", "poll", condition=dict(op="eq", path="/count", value=42))
+        self.add("join", "topic", other="priority")
+        self.bot["outputs"].update(raw=output("poll"), unread=output("poll", "unread"))
+        schema = self.bot["output_schema"]
+        schema["properties"].update(raw=schema["properties"]["emails"],
+                                    unread=self.flow["output_schema"]["properties"]["unread"])
+        schema["required"].extend(["raw", "unread"])
+        packets = [{"emails": ["first"], "count": 1}, {"emails": [], "count": 0},
+                   {"emails": ["third"], "count": 1}]
+        result = self.run_bot(poll=packets)
+        self.assertEqual(result, {"raw": ["third"], "emails": ["third", "third"]})
+        self.assertEqual([(e["iteration"], e["outputs"]["emails"])
+                          for e in self.events_for("join", "success")],
+                         [(1, ["first", "first"]), (3, ["third", "third"])])
+        for node in ("topic", "priority", "join"):
+            skipped, = self.events_for(node, "skipped")
+            self.assertTrue(skipped["round_ended"])
+            self.assertEqual(skipped["iteration"], 2)
+        self.assertFalse(self.events_for("filtered", "running"))
+        self.assertTrue(self.events_for("filtered", "skipped")[0]["condition_unmet"])
+        waits = self.events_for("poll", "loop_wait")
+        self.assertTrue(all(e["round_ended"] for e in waits))
+        self.assertFalse(waits[0].get("no_output"))
+        self.assertTrue(waits[1]["no_output"])
+        self.assertGreaterEqual(self.events_for("poll", "running")[1]["seen"]
+                                - self.events_for("join", "success")[0]["seen"], 1)
+
+    def test_empty_round_end_on_one_member_does_not_block_a_sibling_output(self):
+        self.add("poll", count=0, group="mail")
+        self.add("empty", count=0, group="mail")
+        self.bot["nodes"][-1]["end_round"] = dict(op="empty", path="/emails")
+        self.add("parse", "poll")
+        self.add("join", "poll", other="empty")
+        self.bot["outputs"] = dict(emails=output("parse"))
+        packet = {"emails": ["new"]}
+        self.assertEqual(self.run_bot(draft=True, poll=[packet], empty=[{"emails": []}]), packet)
+        self.assertEqual(self.events_for("parse", "running")[0]["inputs"], packet)
+        self.assertTrue(self.events_for("join", "skipped")[0]["round_ended"])
+
+    def test_matched_round_end_checks_each_output_path_including_zero_and_false(self):
+        self.add("poll", count=0)
+        self.bot["nodes"][-1]["end_round"] = dict(op="empty", path="/emails")
+        self.add("parse", "poll", condition=dict(op="always"))
+        self.add("totals", "poll", field="count")
+        self.add("flags", "poll", field="unread")
+        self.bot["outputs"] = {name: output("poll", name) for name in ("emails", "count", "unread")}
+        self.bot["output_schema"] = self.flow["output_schema"]
+        result = self.run_bot(draft=True, poll=[{"emails": [], "count": 0, "unread": False}])
+        self.assertEqual(result, {"count": 0, "unread": False})
+        self.assertFalse(self.events_for("parse", "running"))
+        self.assertEqual(self.events_for("totals", "running")[0]["inputs"], {"count": 0})
+        self.assertEqual(self.events_for("flags", "running")[0]["inputs"], {"unread": False})
 
     def test_end_round_in_follower_skips_nested_loop_and_publishes_no_stale_result(self):
         self.add("poll", count=2)

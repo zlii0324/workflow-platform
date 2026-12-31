@@ -128,9 +128,9 @@ function loopNotice({loops,hasRoundEnd,hasLoopExit},background){
   if(loops.some(row=>row.group))schedule.push('组内按依赖执行，整组结束后再处理组外下游。')
   if(hasLoopExit)schedule.push('任一退出条件满足时，跳过尚未开始的流程。已启动的并行流程结束后，整个助手退出循环。')
   else if(background&&loops.some(row=>!row.count))schedule.push('未设置退出条件，助手将持续循环，直到手动停止。')
-  if(hasRoundEnd)schedule.push('「本轮结束」只跳过本轮剩余流程，不会退出循环。')
-  schedule.push('默认跳过本轮无产出的相关下游。设置了分支条件的连线按条件执行。'+(loops.some(row=>row.count)?'空轮也计入次数。':'')+
-    '写文件、发送消息等操作可能重复执行，请检查去重规则。')
+  schedule.push('默认跳过本轮无产出的相关下游。设置了分支条件的连线按条件执行。'+(loops.some(row=>row.count)?'空轮也计入次数。':''))
+  if(hasRoundEnd)schedule.push('命中「本轮结束」不会退出循环。有数据的分支仍按连线条件执行。若传递的字段全为空，即使设为「始终执行」也会跳过该分支。')
+  schedule.push('写文件、发送消息等操作可能重复执行，请检查去重规则。')
   return schedule.join('\n')+'\n'
 }
 const residents=createResidents({

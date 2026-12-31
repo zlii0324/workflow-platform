@@ -90,7 +90,7 @@ const loopActions=['end_round','exit_loop'] as const
 type LoopAction=(typeof loopActions)[number]
 const targets={
   end_round:{name:'本轮结束',detail:'等待下一轮',Icon:CornerDownLeft,wire:'end-round',
-    hint:'跳过本轮尚未开始的流程，按间隔继续下一轮。'},
+    hint:'有数据的分支仍按连线条件执行，处理完再等待下一轮。'},
   exit_loop:{name:'退出循环',detail:'停止整个助手',Icon:CircleStop,wire:'exit-loop',
     hint:'任一退出条件满足时，整个助手停止循环。未设置时需手动停止。'}
 }
@@ -192,7 +192,7 @@ function Board({editLoops,groupDraft,editGroup,cards,library,zoom,selected,sourc
                 onClick={()=>{if(origin)editEnd(action,origin)}}>
                 {label}
               </button>:<div className="round-end">{label}</div>}
-              {!lines.length&&<span>{action==='exit_loop'?'未设置，需手动停止':editEnd?'连接输出口设置条件':'未设置提前结束条件'}</span>}
+              {!lines.length&&<span>{action==='exit_loop'?'未设置，需手动停止':editEnd?'连接输出口设置条件':'未设置本轮结束条件'}</span>}
             </div>
           })}
           <svg width={w} height={h} className="board-links">
@@ -571,7 +571,7 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
       {groupIssue||'下游全部完成后，整组等待 '+groupDraft.settings.interval_seconds+' 秒。点击「应用循环」保存到画布。'}
     </div>:<div className={'board-hint '+(warning?'bad':'')} role="status">
       {warning|| (source?'从 '+source+' 连线中。点击目标节点左侧圆点'+(repeated.has(source)?'、「本轮结束」或「退出循环」':'')+'，点击空白处取消。':
-        repeated.size?'从流程输出口连至「本轮结束」可跳过本轮剩余流程，连至「退出循环」可设置整个助手的退出条件。':
+        repeated.size?'从输出口连至「本轮结束」，有数据的分支仍按条件执行。连至「退出循环」可设置整个助手的退出条件。':
         '拖动卡片调整位置，从右侧圆点连至下游左侧圆点。'+(assistant?'点击连线设置条件或断开。点击「添加循环」设置间隔。':'点击连线可断开。'))}
     </div>}
     {!groupDraft&&!!invalidEnds.length&&<div className="notice invalid-round" role="alert">
@@ -659,7 +659,7 @@ export const Canvas=forwardRef<{compile:()=>Promise<object>},Props>(function Can
     {selection&&upstream&&<BranchDialog
       from={upstream.id+' · '+(loaded[key(upstream)]?.name??'上游流程')} to={selected+' · '+(current?.name??'下游流程')}
       schema={loaded[key(upstream)]?.output_schema} loadError={warning} join={selection.depends_on.length>1}
-      initial={condition(selection,upstream.id)} apply={applyCondition} close={()=>setBranchFrom('')}
+      initial={condition(selection,upstream.id)} hasRoundEnd={!!upstream.end_round} apply={applyCondition} close={()=>setBranchFrom('')}
       disconnect={()=>disconnect(upstream.id,selected)}/>}
     {selection&&action&&<BranchDialog key={selected}
       from={selected+' · '+(current?.name??'当前流程')} to={targets[action].name} schema={current?.output_schema}

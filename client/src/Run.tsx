@@ -258,8 +258,9 @@ export function Run({spec,local,close,draft=false,onResidentStarted,...proposed}
       {loops.some(loop=>loop.group)&&<p>组内按依赖执行，整组结束后再处理组外下游。</p>}
       {hasLoopExit?<p>任一退出条件满足时，跳过尚未开始的流程。已启动的并行流程结束后，整个助手退出循环。</p>:
         background&&<p>未设置退出条件，助手将持续循环，直到手动停止。</p>}
-      {spec.nodes?.some(n=>n.end_round&&(!scope||scope.active.has(n.id)))&&<p>「本轮结束」只跳过本轮剩余流程，不会退出循环。</p>}
-      <p>默认跳过本轮无产出的相关下游。设置了分支条件的连线按条件执行。{loops.some(loop=>loop.count>0)&&'空轮也计入次数。'}写文件、发送消息等操作可能重复执行，请检查去重规则。</p>
+      <p>默认跳过本轮无产出的相关下游。设置了分支条件的连线按条件执行。{loops.some(loop=>loop.count>0)&&'空轮也计入次数。'}</p>
+      {spec.nodes?.some(n=>n.end_round&&(!scope||scope.active.has(n.id)))&&<p>命中「本轮结束」不会退出循环。有数据的分支仍按连线条件执行。若传递的字段全为空，即使设为「始终执行」也会跳过该分支。</p>}
+      <p>写文件、发送消息等操作可能重复执行，请检查去重规则。</p>
       {background&&<p>{local?'可在「长期运行助手」中查看进度或手动停止。':'持续循环仅支持在本机创建的助手。'}</p>}
     </div>}
     {nodes.length>0&&<div className="debug-mode">
